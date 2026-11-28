@@ -1,4 +1,5 @@
 [
+  { "skill": "agy-consult", "executable": "agy" },
   { "skill": "codegraph", "executable": "codegraph" },
   { "piCommand": "codegraph", "executable": "codegraph" },
   { "piCommand": "serena", "executable": "serena" },
