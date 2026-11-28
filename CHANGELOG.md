@@ -1,5 +1,9 @@
 # Kitto
 
+## Unreleased
+
+- Skills: add `agy-consult`, a read-only wrapper that asks the local Antigravity CLI (`agy`, Gemini 4 Neon) for an independent plan, a second opinion or a diff review on the operator's signed-in subscription, plus one shared rule on keeping that second opinion independent. `kitto deps` lists a missing `agy` executable. The shared rule text is unverified: the scenario dry run had no deployed `agy-consult`, so the trigger rows could not reach the skill.
+
 ## 0.7.0
 
 - Routing: add the adaptive pre-flight surface. `kitto route probe` writes one snapshot with UTC pricing windows and per-pool health; `kitto route resolve` picks routes from it; `kitto route report-failure` and `kitto route clear-pool` maintain a multi-pool health ledger under `$KITTO_HOME/routing-v2`. Probing is layered instead of uniform: `opencode-go`, `deepseek-official` and `openrouter` get an active zero-inference `GET` under `--allow-network`, while `openai-codex` and `anthropic` stay passive (ledger plus an optional local burn-rate against `poolSoftBudgets`). See [ADR 011](docs/adr/011-adaptive-routing-and-pool-health.md).
