@@ -6,6 +6,7 @@
 - `kitto versions` only suggests verifying MCP tools for shared skill dependencies with an active MCP reason.
 - Maintenance: include `skills/**/*.ts` in strict TypeScript checking and fix skill script types.
 - Maintenance: cover `skills/` scripts with `oxlint` through `npm run check`.
+- Skills: replace brittle Hindsight shell snippets with deterministic TypeScript storage, recall, and search commands.
 
 ## 0.7.0
 
