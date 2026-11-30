@@ -36,8 +36,8 @@ function temporaryHome(t: TestContext, files: Record<string, string> = {}): stri
   return home;
 }
 
-test('supported upstreams cover codex, go, deepseek, anthropic and openrouter', () => {
-  assert.deepEqual(SUPPORTED_UPSTREAMS, ['openai-codex', 'opencode-go', 'deepseek-official', 'anthropic', 'openrouter']);
+test('supported upstreams cover codex, go, deepseek, anthropic, openrouter and antigravity', () => {
+  assert.deepEqual(SUPPORTED_UPSTREAMS, ['openai-codex', 'opencode-go', 'deepseek-official', 'anthropic', 'openrouter', 'antigravity']);
   for (const upstream of SUPPORTED_UPSTREAMS) assert.equal(isSupportedUpstream(upstream), true);
   assert.equal(isSupportedUpstream('xai'), false);
   assert.equal(isSupportedUpstream(42), false);
