@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Tests: add `scripts/rule-eval.ts` for deterministic scratch-home rule scenarios with stub-call and output assertions.
+- Orchestration: add a deterministic headless Pi/Codex worker launcher and fast unit/integration test commands.
 - Skills: add `agy-consult` for independent plans and reviews through the local Antigravity CLI. It runs through `kitto-node`, accepts piped context and effort-suffixed model IDs, and sets explicit read-only permission rules by default. `kitto deps` lists a missing `agy` executable.
 - Diagnostics: add deterministic handoffs, a GitHub classic-Projects `gh-doctor` advisory, and `kitto status` launcher drift checks.
 - `kitto versions` only suggests verifying MCP tools for shared skill dependencies with an active MCP reason.

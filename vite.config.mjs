@@ -5,6 +5,12 @@ import oxlint from './.oxlintrc.json' with { type: 'json' };
 
 const { $schema: _schema, ...lintRules } = oxlint;
 
+const availableWorkers = availableParallelism();
+const configuredWorkers = process.env.KITTO_TEST_WORKERS?.trim();
+const testWorkers = configuredWorkers === undefined ? undefined : Number(configuredWorkers);
+if (configuredWorkers !== undefined && (!/^[1-9]\d*$/u.test(configuredWorkers) || !Number.isSafeInteger(testWorkers)))
+  throw new Error('KITTO_TEST_WORKERS must be a positive integer');
+const defaultTestWorkers = process.env.CI ? availableWorkers : Math.max(1, availableWorkers - 1);
 export default defineConfig({
   lint: { ...lintRules, options: { typeAware: true, typeCheck: true } },
   fmt: {
@@ -37,7 +43,7 @@ export default defineConfig({
     include: ['tests/**/*.test.ts'],
     pool: 'forks',
     isolate: false,
-    maxWorkers: process.env.CI ? availableParallelism() : Math.max(1, Math.floor(availableParallelism() / 2)),
+    maxWorkers: testWorkers ?? defaultTestWorkers,
     testTimeout: 240_000,
     hookTimeout: 60_000,
   },

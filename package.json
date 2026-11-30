@@ -32,6 +32,8 @@
     "lint:comments": "node scripts/check-comments.ts",
     "lint:versions": "node scripts/check-version-literals.ts",
     "test": "vp test run",
+    "test:unit": "vp test run --exclude 'tests/ci-install-native.test.ts' --exclude 'tests/dsh-native-discovery.test.ts' --exclude 'tests/dsh-routing.test.ts' --exclude 'tests/gh-doctor.test.ts' --exclude 'tests/kitto-*.test.ts' --exclude 'tests/native.test.ts' --exclude 'tests/pi-openrouter-live.test.ts' --exclude 'tests/scope-*.test.ts' --exclude 'tests/setup-wizard.test.ts' --exclude 'tests/task-route-hosts.test.ts' --exclude 'tests/worktree-*.test.ts' --exclude 'tests/codex-mcp.test.ts'",
+    "test:integration": "vp test run tests/ci-install-native.test.ts tests/dsh-native-discovery.test.ts tests/dsh-routing.test.ts tests/gh-doctor.test.ts tests/kitto-*.test.ts tests/native.test.ts tests/pi-openrouter-live.test.ts tests/scope-*.test.ts tests/setup-wizard.test.ts tests/task-route-hosts.test.ts tests/worktree-*.test.ts tests/codex-mcp.test.ts",
     "build": "vp pack",
     "prepublishOnly": "npm run build && npm test",
     "release": "node scripts/release.ts"
