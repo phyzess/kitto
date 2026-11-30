@@ -44,17 +44,52 @@ test('kitto --help documents top-level maintenance and adaptive routing commands
     'kitto route resolve',
     'kitto route report-failure',
     'kitto route clear-pool',
+    'kitto worktree start|finish|apply',
   ]) {
     assert.ok(result.stdout.includes(snippet), `missing ${snippet} in --help`);
   }
 });
 
-test('top-level maintenance commands and kitto maintain accept --help', () => {
-  for (const command of ['status', 'sync', 'deps', 'versions', 'export', 'remove', 'recover', 'state-rollback', 'maintain']) {
-    const result = runCli([command, '--help']);
-    assert.equal(result.status, 0, `${command} --help failed: ${result.stderr}`);
+test('top-level commands including setup and maintain subcommands accept --help', () => {
+  for (const args of [
+    ['setup', '--help'],
+    ['setup', '-h'],
+    ['update', '--help'],
+    ['hosts', '--help'],
+    ['status', '--help'],
+    ['sync', '--help'],
+    ['deps', '--help'],
+    ['versions', '--help'],
+    ['export', '--help'],
+    ['remove', '--help'],
+    ['recover', '--help'],
+    ['state-rollback', '--help'],
+    ['maintain', '--help'],
+    ['maintain', 'sync', '--help'],
+  ]) {
+    const result = runCli(args);
+    assert.equal(result.status, 0, `${args.join(' ')} failed: ${result.stderr}`);
     assert.match(result.stdout, /kitto status/u);
   }
+});
+
+test('kitto maintain update accepts --include-private and --no-include-private flags', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'kitto-cli-maintain-update-'));
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+  const result = runCli(['maintain', 'update', '--no-include-private'], { KITTO_HOME: home });
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(result.stderr, /Unsupported maintenance operation or flag/u);
+});
+
+test('kitto route resolve warns on stderr when local routing overrides are invalid', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'kitto-cli-invalid-overrides-'));
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(join(home, 'routing-profiles.json'), '{not-json');
+  const result = runCli(['route', 'resolve', '--role', 'implementer', '--tier', 'T1', '--host', 'pi', '--no-auto-probe'], {
+    KITTO_HOME: home,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /local-overrides-invalid:/u);
 });
 
 test('kitto status and kitto maintain status execute maintain() against KITTO_HOME', (t) => {
