@@ -29,8 +29,10 @@ Every claim about host behavior, billing or limits in the new text needs a comma
 
 ## 4. Dry run before merge
 
-- Deploy the changed text to a scratch home, not the real one: apply into a temporary home directory (see `docs/usage.md` for the supported options).
-- Run each scenario in a fresh session of a cheap model, or a fresh session of the target host. Use one fresh session per row so earlier rows do not leak in.
+- For Pi runs, use `node scripts/rule-eval.ts --scenarios <file.json>` as the standard scratch-home runner. It starts one fresh Pi process with an isolated scratch HOME and repository copy per scenario, then removes that scratch; use `--model <provider/model>` to select a model and `--json` for structured output.
+- When `--agent-dir` is omitted, the runner selects `PI_CODING_AGENT_DIR` when set, otherwise `<original-home>/.pi/agent`, and passes the selected directory only if it exists. It resolves this before Pi receives the scratch `HOME`.
+- The runner keeps `--no-skills` alongside explicit staged `--skill <path>` arguments. Pi 1.7.0 disables automatic skill discovery with `--no-skills` while still loading explicit skill paths, preventing skills in `--agent-dir` from leaking into the dry run.
+- For target-host runs, apply into a temporary home directory (see `docs/usage.md` for supported options), not the real one, and use a fresh host session per scenario.
 - Record per row: the model or host and version, pass or fail, and the first reply excerpt.
 - If a row fails, change the text once, then rerun the whole table, not only the failed row. Stop after two rounds and reconsider the design rather than adding more wording.
 
