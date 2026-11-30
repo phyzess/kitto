@@ -9,8 +9,11 @@
 | 共享规则 | `config/instructions/common.md` → 「开发任务编排」 | 开工声明、T0/T1/T2 分级、模型分工、硬门禁与验证纪律。所有宿主都会拿到。 |
 | 宿主 addendum | `config/dsh/AGENTS.md`、`config/codex/AGENTS.md`、`config/pi/AGENTS.md` | 各宿主的执行面：AgentTeams 路由、单模型降级、Pi 能力适配。 |
 | 共享 skill | `skills/dev-orchestration/SKILL.md` | 完整 playbook：DAG 模板、任务合同、证据、升级、反模式。部署到 `~/.agents/skills`。 |
+| 无头子任务脚本 | `skills/dev-orchestration/scripts/run-worker.ts` | 统一封装 Pi/Codex 无头子任务调用、超时与结构化输出，避免手工拼 shell 参数。 |
+| 独立外审 skill | `skills/agy-consult/SKILL.md`（+ `scripts/agy-consult.ts`） | 通过本机 Antigravity CLI（`agy`）获取只读的独立第二意见与架构/代码评审。 |
 | 共享 skill（成本） | `skills/context-budget/SKILL.md` | 上下文阈值、handoff 模板、审计用法与反模式。 |
-| 审计脚本 | `skills/context-budget/scripts/dsh-usage.ts` | 只读扫 `$DSH_HOME/sessions`，出模型/项目/天/会话四张表与扇出、分位数。随 skill 一起部署。 |
+| 交接与审计脚本 | `skills/context-budget/scripts/handoff.ts`、`dsh-usage.ts` | `handoff.ts` 采集当前仓库与会话上下文生成确定性交接单；`dsh-usage.ts` 只读扫 `$DSH_HOME/sessions` 统计消耗。 |
+| 项目记忆脚本 | `skills/hindsight/scripts/hindsight.ts` | 提供确定性的 `add` / `recall` / `search` 项目记忆读写，替代易碎的 shell 拼接。 |
 | 本机路由预检 | [Kitto 本机模型路由](model-routing.md) | 核对设备、账号、现有路由、额度与独立性；不执行推理。分级与归因默认使用本地证据。 |
 | DSH 原生配置（压缩） | [ADR 005：DSH 压缩预算](adr/005-dsh-compaction-budget.md) | 压缩触发点参考值；Kitto 不部署，改模型路由的 `contextWindow`。 |
 | DSH 原生配置 | `config/dsh/agent-teams.profiles.yml` | AgentTeams 的 `profiles` 与 `toolPolicies` 参考片段。Kitto 不部署，需手工合并到 profile patch。 |

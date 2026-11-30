@@ -66,7 +66,7 @@ Pi 的 `$PI_CODING_AGENT_DIR/AGENTS.md`（默认 `~/.pi/agent/AGENTS.md`）由 K
 
 ### Pi 环境变量与凭据
 
-私有服务器使用 [mcp.private.example.json](../config/pi/mcp.private.example.json) 作为模板，保存为同目录的 `mcp.private.json`；其中的 `${VAR}` 从 Pi 进程的环境变量读取。同步仅在 `~/.pi-agent-env` 不存在时把 [环境变量模板](../config/env.example) 复制过去，已有文件和本机值不覆盖。GitLab、Atlassian（Confluence、Jira）和 Figma 的模板赋值只是占位符，只在本机替换实际使用的值，不要提交凭据。
+私有服务器使用 [mcp.private.example.json](../config/pi/mcp.private.example.json) 作为模板，保存为同目录的 `mcp.private.json`；其中的 `${VAR}` 从 Pi 进程的环境变量读取。私有规则或内部 MCP 端点提示不要写入公共的 `config/pi/AGENTS.md`，请参考 [AGENTS.private.example.md](../config/pi/AGENTS.private.example.md) 保留在本地或私有 overlay 中。同步仅在 `~/.pi-agent-env` 不存在时把 [环境变量模板](../config/env.example) 复制过去，已有文件和本机值不覆盖。GitLab、Atlassian（Confluence、Jira）和 Figma 的模板赋值只是占位符，只在本机替换实际使用的值，不要提交凭据。
 
 在启动 Pi 的 Bash 或 Zsh 中，把相应变量导出到环境。若用 `~/.pi-agent-env` 保存赋值，可在 `~/.bashrc` 或 `~/.zshrc` 中用以下方式加载（Zsh 配了 `ZDOTDIR` 时使用相应目录）。同步只检查并提示，不自动修改启动文件。
 
