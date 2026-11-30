@@ -1,5 +1,9 @@
 # Kitto
 
+## Unreleased
+
+- Release: `npm run release -- <version> --publish` also creates the GitHub Release from the version's `CHANGELOG.md` section and marks it latest, and it fails before pushing tags when `gh` is not authenticated.
+
 ## 0.9.0
 
 - Docs: correct the `agy-ask.ts` filename, the tool-node status states, and the `pi-sync` reference across README and the guides.

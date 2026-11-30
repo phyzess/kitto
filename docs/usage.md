@@ -349,8 +349,8 @@ kitto maintain state-rollback --apply    # 把 state.json 写回 schema 1，并�
 ## 发布新版本
 
 1. 在同一个 PR 里更新 `package.json`、`package-lock.json` 和 `integration/plugin.json` 的 `version`，并在 `CHANGELOG.md` 顶部新增对应小节，例如 `## 0.2.1`。发布脚本接受 `主版本.次版本.补丁版本` 格式的正式版本。
-2. 等 PR 合入、CI 通过，在干净的工作树上切到最新的 `origin/main`。使用与 CI 一致的 Node.js 26，版本记录在 [`.node-version`](../.node-version)。还需要 npm、Git 和 Bash（检查 `setup.sh` 语法）。正式发布时，当前账号需要能向 `origin` 推送 tag，并能向 npm 发布 `@phyzess/kitto`。
-3. 在仓库根目录执行下面的命令。第一条从提交快照运行检查并生成临时 npm 包，第二条重复检查，随后推送 `v0.2.1` 并把同一份包发布到 npm `latest`。
+2. 等 PR 合入、CI 通过，在干净的工作树上切到最新的 `origin/main`。使用与 CI 一致的 Node.js 26，版本记录在 [`.node-version`](../.node-version)。还需要 npm、Git 和 Bash（检查 `setup.sh` 语法）。正式发布时，当前账号需要能向 `origin` 推送 tag、向 npm 发布 `@phyzess/kitto`，并已用 `gh auth login` 登录到能创建 GitHub Release 的账号。
+3. 在仓库根目录执行下面的命令。第一条从提交快照运行检查并生成临时 npm 包，第二条重复检查，随后推送 `v0.2.1`、把同一份包发布到 npm `latest`，并用该版本的 `CHANGELOG.md` 小节创建 GitHub Release 并标为 latest。`gh` 未登录时脚本会在推送前失败。
 
    ```bash
    npm run release -- 0.2.1
@@ -362,7 +362,7 @@ kitto maintain state-rollback --apply    # 把 state.json 写回 schema 1，并�
    直接用那一份包发布；摘要对不上（例如 tarball 被删或换过）会自动退回完整校验。要强制重跑完整校验，
    加 `--re-verify`（必须与 `--publish` 同时使用）。
 
-如果 tag 已推送、npm 发布中断，回到同一个提交并用同一工具链重跑第二条。远端 tag 指向同一提交时可以继续发布。npm 上已有同版本时，脚本核对包的完整性摘要，吻合便视为已发布。
+如果 tag 已推送、npm 发布中断，回到同一个提交并用同一工具链重跑第二条。远端 tag 指向同一提交时可以继续发布。npm 上已有同版本时，脚本核对包的完整性摘要，吻合便视为已发布。GitHub Release 已存在时同样跳过，所以重跑只会补上缺的那一步。
 
 发布后的校验会轮询 registry（最多 24 次、每次 15 秒，约 6 分钟），因为 npm 确认 publish 之后还需要一段时间才对外提供该版本；只读一次会把成功的发布误报成 `Cannot verify`。拿到与本地 tarball 相同的 `dist.integrity` 即通过，读到不同的摘要则立刻失败。
 
