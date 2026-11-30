@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Docs: sync `docs/model-routing.md`, `docs/orchestration.md`, `docs/pi.md`, `docs/usage.md`, and `AGENTS.md` with the latest routing, diagnostics, private-overlay, and test-split additions.
 - Docs: rewrite `README.md` with capability overview, CLI quick reference, and complete doc navigation.
 - Tests: add `scripts/rule-eval.ts` for deterministic scratch-home rule scenarios with stub-call and output assertions.
 - Orchestration: add a deterministic headless Pi/Codex worker launcher and fast unit/integration test commands.

@@ -111,18 +111,19 @@ Kitto 不提供写入迁移命令。撤销真实部署需操作者关闭 `routeD
 ```sh
 kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--now ISO] [--no-cache] [--json]
 kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]
-kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--window 5h|rolling|weekly|monthly|balance|unknown] [--resets-at ISO] [--reason TEXT] [--now ISO]
-kitto route clear-pool --pool POOL --upstream UPSTREAM [--reason TEXT] [--now ISO]
+kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh [--exclude-family FAMILY] [--probe FILE] [--policy ...]
+kitto route report-failure --pool POOL --upstream UPSTREAM [--model MODEL] --kind quota|rate_limit|outage|auth [--window 5h|rolling|weekly|monthly|balance|unknown] [--resets-at ISO] [--reason TEXT] [--now ISO]
+kitto route clear-pool --pool POOL --upstream UPSTREAM [--model MODEL] [--reason TEXT] [--now ISO]
 ```
 
-- `probe` 输出 `schema: 1` 快照（`observedAt`、`networkUsed`、`pricingWindows`、`pools`、`warnings`），并默认写入 `$KITTO_HOME/routing-v2/probe-cache.json`；`--no-cache` 只读不写。未给 `--pools` 时覆盖 `opencode-go`、`openai-codex`、`deepseek-official`、`anthropic`、`openrouter` 五个默认池。
-- `resolve` 优先用 `--probe` 指定的快照，否则读 5 分钟内的本机缓存；缓存过期或缺失时自动跑一次离线 probe（`--no-auto-probe` 关闭该行为）。结果尾部附 `decisionPrompt`，`status` 为 `invalid`/`unavailable`/`pending` 时退出码为 2。
-- `report-failure` 与 `clear-pool` 写本机池健康账本，不联网。
+- `probe` 输出 `schema: 1` 快照（`observedAt`、`networkUsed`、`pricingWindows`、`pools`、`warnings`），并默认写入 `$KITTO_HOME/routing-v2/probe-cache.json`；`--no-cache` 只读不写。未给 `--pools` 时覆盖 `opencode-go`、`openai-codex`、`deepseek-official`、`anthropic`、`openrouter`、`antigravity` 六个默认池（其中 `antigravity` 收录本地 Antigravity CLI 可用的 Gemini 目录条目，默认按被动池处理）。
+- `resolve` 支持 `--input FILE` 完整任务输入，也支持 `--role` + `--tier` + `--host`（可选 `--exclude-family` 排除同家族模型以保证审查独立性）的单角色快捷解析。两者都优先用 `--probe` 指定的快照，否则读 5 分钟内的本机缓存；缓存过期或缺失时自动跑一次离线 probe（`--no-auto-probe` 关闭该行为）。结果尾部附 `decisionPrompt`，`status` 为 `invalid`/`unavailable`/`pending` 时退出码为 2。
+- `report-failure` 与 `clear-pool` 写本机池健康账本，不联网；传入 `--model` 时仅隔离或恢复该具体模型（例如 `opencode-go` 中单一地区受限模型），不影响同一池内其他模型。
 
 ### 分层探测（诚实区分主动与被动）
 
-- **主动、零推理 GET**：`opencode-go` 读官方 usage，`deepseek-official` 读余额，`openrouter` 读 key 额度。只有 `--allow-network` 才会联网；凭据只从 `KITTO_GO_METADATA_KEY`/`OPENCODE_GO_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY` 读取，缺失即 `missing-credential`，不发请求。请求固定 `GET`、`redirect: 'error'`、`credentials: 'omit'`、5 秒上限、512 KiB 上限、无重试。
-- **被动**：`openai-codex` 与 `anthropic` 没有零推理额度接口，只读本机账本里的既有记录；可选按 `$KITTO_HOME/routing-profiles.json` 的 `poolSoftBudgets` 做本地 burn-rate 判断（5h/周 USD 或请求数达到软预算 80% 记为 `tight`）。这不代表上游实际余量。
+- **主动、零推理 GET**：`opencode-go` 读官方 usage，`deepseek-official` 读余额，`openrouter` 读 key 额度。只有 `--allow-network` 才会联网；凭据优先读取环境变量（`KITTO_GO_METADATA_KEY`/`OPENCODE_API_KEY`/`OPENCODE_GO_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`），环境变量未设置时按只读顺序回退到本机 Pi `auth.json` 与 DSH `.credentials.yaml`（仅接受 `version: 1` 且格式合法的标量引用），仍缺失则记为 `missing-credential`，不发请求。请求固定 `GET`、`redirect: 'error'`、`credentials: 'omit'`、5 秒上限、512 KiB 上限、无重试。
+- **被动**：`openai-codex`、`anthropic` 与 `antigravity` 没有零推理额度接口，只读本机账本里的既有记录；可选按 `$KITTO_HOME/routing-profiles.json` 的 `poolSoftBudgets` 做本地 burn-rate 判断（5h/周 USD 或请求数达到软预算 80% 记为 `tight`）。这不代表上游实际余量。
 - 快照把探测失败与探测成功分开：`probe-error`、`probe-timeout`、`probe-http-auth-error` 不会伪装成健康，凭据错误写入 `auth-broken`。
 
 ### UTC 价格窗口
