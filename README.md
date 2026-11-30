@@ -1,5 +1,8 @@
 # Kitto
 
+> [!NOTE]
+> 这是个人自用的 AI 编程配置与工具集，规则、skills 和默认策略会随日常使用体验持续调整，不承诺向后兼容。欢迎参考或 fork 后按自己的习惯改造。
+
 Kitto 把一套统一的工作规则、确定性 skills 和自适应模型路由带到 **Pi**、**Codex** 和 **DeepSeek Harness（DSH）**。每台机器配置一次，之后直接从项目目录启动 agent，或在 DSH Web 中打开项目即可生效。
 
 ## Kitto 提供什么
