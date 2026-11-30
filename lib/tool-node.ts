@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -32,6 +32,14 @@ export interface ToolNodePlan {
 export interface LauncherRemovalPlan {
   target: string;
   action: 'absent' | 'remove' | 'keep';
+}
+
+export type ToolNodeStatusState = 'ready' | 'missing' | 'unmanaged' | 'stale';
+
+export interface ToolNodeStatus {
+  target: string;
+  state: ToolNodeStatusState;
+  remediation?: string;
 }
 
 interface ResolveOptions {
@@ -131,6 +139,33 @@ async function liveLauncher(state: State, target: string): Promise<{ stat: Stats
   const live = stat.isFile() ? await readFile(target, 'utf8') : undefined;
   const owned = live !== undefined && get(state, 'launcher', 'shared', LAUNCHER_NAME)?.hash === hashOf(live);
   return { stat, live, owned };
+}
+
+function isExecutable(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const toolNodeRemediation = 'Run kitto sync --apply or kitto setup.';
+
+export async function toolNodeStatus(state: State): Promise<ToolNodeStatus> {
+  const target = launcherPath(stateHome(state, 'agentsHome'));
+  const live = await liveLauncher(state, target);
+  if (!live.stat) return { target, state: 'missing', remediation: toolNodeRemediation };
+  const entry = get(state, 'launcher', 'shared', LAUNCHER_NAME);
+  if (!entry || entry.status !== 'owned') return { target, state: 'unmanaged' };
+  if (!live.stat.isFile() || !live.owned || (live.stat.mode & 0o111) === 0) {
+    return { target, state: 'stale', remediation: toolNodeRemediation };
+  }
+  const recordedNode = state.toolNode?.path;
+  if (recordedNode && (!existsSync(recordedNode) || !isExecutable(recordedNode))) {
+    return { target, state: 'stale', remediation: toolNodeRemediation };
+  }
+  return { target, state: 'ready' };
 }
 
 export async function planToolNode(state: State, resolved: ToolNode | undefined = undefined): Promise<ToolNodePlan> {

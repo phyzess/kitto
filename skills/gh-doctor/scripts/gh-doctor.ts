@@ -58,9 +58,16 @@ type ProjectCheckResult = {
   message?: string;
 };
 
+type DoctorAdvisories = {
+  prEditWorkaround?: string;
+};
+
 type DoctorReport = {
   ok: boolean;
   diagnosis: ProbeCode;
+  repo?: string;
+  ghVersion?: string;
+  advisories: DoctorAdvisories;
   host: string;
   auth: {
     loggedIn: boolean;
@@ -378,6 +385,22 @@ function runGh(args: readonly string[]) {
   });
 }
 
+function parseGhVersion(text: string): string | undefined {
+  const match = text.match(/\bgh version\s+([^\s]+)/i);
+  return match?.[1];
+}
+
+function hasClassicProjectsDeprecation(text: string): boolean {
+  return /projectCards|projects\s*\(classic\).*deprecated|classic\s+projects.*deprecated/i.test(text);
+}
+
+function addAdvisories(report: DoctorReport): void {
+  if (!report.repo) return;
+  const checks = JSON.stringify(report.checks);
+  if (!hasClassicProjectsDeprecation(checks)) return;
+  report.advisories.prEditWorkaround = `Use gh api -X PATCH repos/${report.repo}/pulls/<number> -F body=@<file> or upgrade gh before retrying gh pr edit.`;
+}
+
 function tryParseJsonObject(text: string): Record<string, unknown> | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
@@ -579,6 +602,8 @@ function formatHumanReport(report: DoctorReport): string {
   if (report.auth.missingAccountField) {
     lines.push('warning: gh_config entry is missing account field');
   }
+  if (report.ghVersion) lines.push(`gh.version: ${report.ghVersion}`);
+  if (report.advisories.prEditWorkaround) lines.push(`advisory.prEditWorkaround: ${report.advisories.prEditWorkaround}`);
   if (report.auth.envOverride.present) {
     lines.push(`envOverride: ${report.auth.envOverride.variables.join(',')} (${report.auth.envOverride.tokenType})`);
   }
@@ -610,6 +635,7 @@ function formatHumanReport(report: DoctorReport): string {
 }
 
 function finalizeReport(report: DoctorReport, jsonMode: boolean, envSecrets: readonly string[]): never {
+  addAdvisories(report);
   report.diagnosis = selectDiagnosis(report.checks);
   report.ok = report.diagnosis === 'ok';
   report.remediation = buildRemediation(report);
@@ -777,6 +803,7 @@ function main(): void {
     ok: false,
     diagnosis: 'ok',
     host: opts.host,
+    repo: opts.repo,
     auth: {
       loggedIn: false,
       account: null,
@@ -797,10 +824,13 @@ function main(): void {
         httpStatus: null,
       },
     },
+    advisories: {},
     remediation: [],
   };
 
   const versionRes = runGh(['--version']);
+  const ghVersion = parseGhVersion(`${versionRes.stdout ?? ''}\n${versionRes.stderr ?? ''}`);
+  if (ghVersion) report.ghVersion = ghVersion;
   if (versionRes.error || versionRes.status !== 0) {
     report.checks.auth = {
       ok: false,

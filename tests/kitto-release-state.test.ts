@@ -241,6 +241,14 @@ test('setup records the tool node and deploys the launcher only on apply; remove
   assert.match(status.stdout, /"toolNode"/);
   assert.match(status.stdout, /launcher same: /);
 
+  assert.match(status.stdout, /tool-node ready: .*kitto-node/);
+  const staleState = readJson(statePath);
+  staleState.toolNode.path = join(f.home, 'missing-tool-node');
+  writeFileSync(statePath, JSON.stringify(staleState, null, 2) + '\n');
+  const staleStatus = f.maintain('status');
+  good(staleStatus);
+  assert.match(staleStatus.stdout, /tool-node stale: .*kitto-node/);
+  assert.match(staleStatus.stdout, /tool-node remediation: Run kitto sync --apply or kitto setup\./);
   good(f.maintain('remove', '--apply'));
   assert.equal(existsSync(launcher), false);
   const detached = readJson(statePath);
