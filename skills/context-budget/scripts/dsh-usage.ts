@@ -259,7 +259,6 @@ const human = (n: number) => {
 const usd = (n: number) => (Number.isFinite(n) ? `$${n < 10 ? n.toFixed(2) : n.toFixed(0)}` : '-');
 const percent = (part: number, whole: number) => (whole ? `${((100 * part) / whole).toFixed(1)}%` : '-');
 const quantile = (sorted: number[], p: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] : 0);
-const mean = (values: number[]) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0);
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const pad = (text: string | number, width: number) => String(text).padEnd(width);
 const lpad = (text: string | number, width: number) => String(text).padStart(width);
