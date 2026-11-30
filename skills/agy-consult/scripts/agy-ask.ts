@@ -28,6 +28,7 @@ Exit codes: 0 answer, 1 agy failure or empty answer, 2 bad usage, 64 unknown fla
 const MODEL = process.env.AGY_ASK_MODEL || 'gemini-4-neon';
 const EFFORT = process.env.AGY_ASK_EFFORT || 'high';
 const TIMEOUT = process.env.AGY_ASK_TIMEOUT || '15m';
+const MAX_PROMPT_BYTES = 100 * 1024;
 
 const READ_RULES = [
   'read_file(*)',
@@ -103,6 +104,9 @@ const DENY_RULES = [
   'command(git apply)',
   'command(git restore)',
   'command(git config)',
+  'command(git diff --output)',
+  'command(git log --output)',
+  'command(git show --output)',
 ];
 const READ_SETTINGS = JSON.stringify({ permissions: { allow: READ_RULES, deny: DENY_RULES } });
 
@@ -284,6 +288,12 @@ function jsonDocument(output: string): AgyDocument | undefined {
 }
 
 function run(options: Options): void {
+  if (!options.selftest && Buffer.byteLength(options.prompt, 'utf8') > MAX_PROMPT_BYTES) {
+    fail(
+      `prompt exceeds ${MAX_PROMPT_BYTES} bytes (${Buffer.byteLength(options.prompt, 'utf8')} bytes); narrow the piped diff or let agy read files directly via -C`,
+    );
+  }
+
   const workdir = workingDirectory(options.dir);
   const { normalized, durationMs } = parseDuration(options.timeout);
   const includeEffort = options.effortExplicit || !/-(low|medium|high|xhigh|max)$/.test(options.model);
@@ -355,7 +365,6 @@ function run(options: Options): void {
 }
 
 function readPipedStdin(): string {
-  if (process.stdin.isTTY) return '';
   const stat = fstatSync(0);
   if (!stat.isFIFO() && !stat.isFile()) return '';
   return readFileSync(0, 'utf8');
