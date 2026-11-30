@@ -2,6 +2,7 @@ import { lstat, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { sameLocation } from './paths.ts';
+import { HOST_NAMES, isHostName } from './hosts/registry.ts';
 import { kittoHome } from './kitto-home.ts';
 import { createRoutingStore } from './routing-state.ts';
 import { createPoolHealthStore, readProbeCache } from './routing-pool-health.ts';
@@ -35,7 +36,7 @@ interface CommandOutput {
 
 const help = `Usage: kitto route plan|check|resolve --input FILE
        kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]
-       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh [--exclude-family FAMILY] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]
+       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]
        kitto route go-metadata --input FILE --allow-network
        kitto route permit|record-quota|release-pool --input FILE --operator
        kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--now ISO] [--no-cache] [--json]
@@ -49,7 +50,7 @@ const failureUsage =
   'Usage: kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--model ID] [--window WINDOW] [--resets-at ISO] [--reason TEXT] [--now ISO]';
 const clearUsage = 'Usage: kitto route clear-pool --pool POOL --upstream UPSTREAM [--model ID] [--reason TEXT] [--now ISO]';
 const resolveUsage =
-  'Usage: kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]\n       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh [--exclude-family FAMILY] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]';
+  'Usage: kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]\n       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]';
 const policies: readonly RoutingPolicyMode[] = ['balanced', 'cost-first', 'quality-first'];
 const failureKinds: readonly FailureKind[] = ['quota', 'rate_limit', 'outage', 'auth'];
 const quotaWindows: readonly QuotaWindowKind[] = ['5h', 'rolling', 'weekly', 'monthly', 'balance', 'unknown'];
@@ -211,7 +212,12 @@ function catalogResolveRoutes(host: 'pi' | 'codex' | 'dsh'): HostRoute[] {
     if (!isSupportedUpstream(provider)) return [];
     const canonical = CANONICAL_MODELS.get(canonicalId);
     if (!canonical) return [];
-    const billing = provider === 'opencode-go' ? 'go-included' : provider === 'deepseek-official' ? 'metered' : 'subscription';
+    const billing =
+      provider === 'opencode-go'
+        ? 'go-included'
+        : provider === 'deepseek-official' || provider === 'openrouter'
+          ? 'metered'
+          : 'subscription';
     return [
       {
         provider,
@@ -239,7 +245,7 @@ function shortcutResolveInput(role: string, tier: string, host: string, excludeF
   const minTier = tiers[tier.toUpperCase()];
   if (!routeId(role)) throw new Error(`Invalid --role "${role}": expected a valid route identifier.`);
   if (minTier === undefined) throw new Error(`Invalid --tier "${tier}": expected T0, T1, or T2.`);
-  if (!['pi', 'codex', 'dsh'].includes(host)) throw new Error(`Invalid --host "${host}": expected pi, codex, or dsh.`);
+  if (!isHostName(host)) throw new Error(`Invalid --host "${host}": expected ${HOST_NAMES.join(', ')}.`);
   if (excludeFamily !== undefined && (!routeId(excludeFamily) || excludeFamily.includes('/')))
     throw new Error(`Invalid --exclude-family "${excludeFamily}": expected a family name without "/".`);
   if (excludeFamily !== undefined && !role.toLowerCase().includes('review'))
@@ -319,6 +325,7 @@ async function resolveOperation(args: string[]): Promise<void> {
     }
   }
   const loaded = loadLocalRoutingOverrides(local);
+  if (loaded.status === 'invalid') console.error(`local-overrides-invalid:${loaded.reason}`);
   const input = { ...request, ...(policy !== undefined && { policy }) } as unknown as ResolvePlanInput;
   const { resolveTaskRoutes } = await import('./routing-resolver.ts');
   const result = resolveTaskRoutes(input, { probe, overrides: loaded.status === 'ok' ? loaded.overrides : null, now });

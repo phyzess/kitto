@@ -60,6 +60,8 @@ const help = `Kitto — portable personal agent configuration
                                       to an exact version instead of its baseline.
   kitto worktree audit [--workspace PATH] [--json]
                               Inventory Git worktrees by estimated size, without writing or cleaning
+  kitto worktree start|finish|apply ...
+                              Preview or apply managed task worktree lifecycle operations (see kitto worktree --help)
   kitto scope list [--json]   Show global, workspace and workspace-parent scope registrations
   kitto scope remove --global
   kitto scope remove --workspace PATH
@@ -247,10 +249,11 @@ try {
     if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) console.log(help);
     else await maintain([command, ...args]);
   } else if (command === 'maintain') {
-    if (!args.length || (args.length === 1 && (args[0] === '--help' || args[0] === '-h'))) console.log(help);
+    if (!args.length || args.includes('--help') || args.includes('-h')) console.log(help);
     else await maintain(args);
   } else if (command === 'setup') {
-    if ((args.length === 0 && process.stdin.isTTY && process.stdout.isTTY) || (args.length === 1 && args[0] === '--interactive')) {
+    if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) console.log(help);
+    else if ((args.length === 0 && process.stdin.isTTY && process.stdout.isTTY) || (args.length === 1 && args[0] === '--interactive')) {
       const { runWizard } = await import('../lib/setup-wizard.ts');
       await runWizard();
     } else await setup(parseOptions(args));

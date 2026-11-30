@@ -756,7 +756,7 @@ export async function maintain(args: string[]): Promise<void> {
     status: [],
     versions: ['--online'],
     sync: ['--apply'],
-    update: ['--check', '--apply'],
+    update: ['--check', '--apply', '--include-private', '--no-include-private'],
     export: ['--apply'],
     deps: ['--apply'],
     recover: ['--apply'],
