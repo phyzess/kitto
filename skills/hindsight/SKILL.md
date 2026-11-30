@@ -5,57 +5,50 @@ description: Agent-curated project memory — retain and recall key insights acr
 
 # Hindsight — Agent-Curated Project Memory
 
-Persistent, agent-curated memory for this project. Hindsight is **active curation**, not passive capture: the agent decides what is worth remembering and writes it down. If the host auto-loads skills, it can be loaded next session; otherwise load it at session start and run the recall command below.
+Hindsight is persistent, agent-curated memory for this project. It stores one JSON object per line at `<project_root>/.pi/hindsight.jsonl`; it does not require the Pi hindsight extension.
 
-## Memory Store
-
-This skill uses a project file and shell commands. It does not require the Pi hindsight extension. For compatibility with existing entries, memory is stored per-project at `<project_root>/.pi/hindsight.jsonl`. One JSON object per line:
 ```json
-{"timestamp": "2026-07-15T10:00:00Z", "context": "refactoring auth module", "insight": "JWT validation happens in middleware/auth.ts:42, secret comes from env.JWT_SECRET", "tags": ["auth", "jwt", "middleware"], "file_paths": ["src/middleware/auth.ts", ".env.example"]}
+{"timestamp":"2026-07-15T10:00:00.000Z","context":"refactoring auth module","insight":"JWT validation happens in middleware/auth.ts:42","tags":["auth","jwt"],"file_paths":["src/middleware/auth.ts"]}
 ```
 
-## When to RETAIN (write a memory)
+## When to RETAIN
 
-Write a memory entry whenever you discover something that:
-1. **Took non-trivial effort** to figure out (hidden dependency, undocumented convention, tricky call chain)
-2. **Would save a future agent significant time** (key architecture decisions, non-obvious file relationships)
-3. **Is a project-specific convention** (naming patterns, error handling style, test patterns)
-4. **Resolved a confusing issue** (root cause of a bug, why a previous fix worked)
+Write a memory when you discover something that took non-trivial effort, will save a future agent significant time, records a project-specific convention, or explains a confusing fix. Do not retain obvious facts that grep or the code graph reveals quickly.
 
-Do NOT retain obvious things (file paths, library names) or things easily discovered via codegraph/grep.
-
-### How to write
 ```bash
-echo '{"timestamp":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","context":"<brief context>","insight":"<the insight>","tags":["<tag1>","<tag2>"],"file_paths":["<path1>"]}' >> .pi/hindsight.jsonl
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts add \
+  --context '<brief context>' \
+  --insight '<the insight>' \
+  --tags 'tag1,tag2' \
+  --files 'path/to/file.ts'
 ```
 
-## When to RECALL (load memories)
+The `--tags` and `--files` values are comma-separated; empty items are ignored. Add `--json` when the written entry is needed as machine-readable output.
 
-At session start (and whenever memory may be relevant), load the last 20 entries:
+## When to RECALL
+
+At session start, and whenever memory may be relevant, load the latest 20 entries:
+
 ```bash
-tail -20 .pi/hindsight.jsonl 2>/dev/null
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts recall --limit 20
 ```
 
-When solving a task in a specific area, search relevant memories:
+For a specific area, search the context, insight, tags, and file paths:
+
 ```bash
-grep -i '<keyword>' .pi/hindsight.jsonl | tail -10
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts search '<keyword>' --limit 10
 ```
 
-## When to REFLECT (synthesize)
+Both commands default to the nearest ancestor of the current directory containing a `.git` entry (file or directory); if none exists, they use the current directory. Use `--dir <repo>` to override this. Missing memory is an empty result, and damaged lines are skipped with a stderr warning.
 
-After completing a significant piece of work, take 30 seconds to reflect:
-1. What did you learn that wasn't obvious?
-2. What would have made this task faster if you knew it upfront?
-3. Retain the top 1-2 insights.
+## When to REFLECT
 
-## 与其他记忆层的关系
+After significant work, ask:
 
-以下 `atlas/` 层是可选的；工作区没有 `atlas/` 时，Hindsight 只使用 `.pi/hindsight.jsonl`。
+1. What did I learn that was not obvious?
+2. What would have made this task faster to understand?
+3. Which one or two insights should be retained?
 
-Hindsight 存的是**需要判断力**的战略性洞察。另外三层负责别的,不要重复写:
+## Relationship to `atlas/`
 
-- `atlas/session-notes/`(`session-notes.ts` 归档)—— 各 harness 压缩时生成的会话摘要:自动、量大、未筛选。
-- `atlas/BOOTSTRAP.md` §5「记忆摘要」—— 如果存在，会在开局自动装配最近的 hindsight 条目，写进来的洞察下一轮就会读到；这是有 atlas 时的**主要出口**。
-- `atlas/scripts/task-registry.ts` —— 跨 harness 的任务身份与恢复候选,回答「上次在做哪个工单」。
-
-分工的理由:自动捕获的事件量会淹没重点,而 Hindsight 由 agent 决定「什么值得记」—— 这是它不可替代的地方,也是它必须**少而精**的原因。
+`atlas/` is optional. Hindsight stores judged, strategic insights; `atlas/session-notes/` stores automatic session summaries; `atlas/BOOTSTRAP.md` can load recent Hindsight entries; and `atlas/scripts/task-registry.ts` tracks task identity and recovery candidates. Do not duplicate the roles.
