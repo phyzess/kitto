@@ -1,6 +1,6 @@
 # Kitto
 
-## Unreleased
+## 0.8.0
 
 - Docs: sync `docs/model-routing.md`, `docs/orchestration.md`, `docs/pi.md`, `docs/usage.md`, and `AGENTS.md` with the latest routing, diagnostics, private-overlay, and test-split additions.
 - Docs: rewrite `README.md` with capability overview, CLI quick reference, and complete doc navigation.
