@@ -417,3 +417,151 @@ test('host adapters pass resolve mode through with a supplied probe', () => {
   const firstRow = dsh.rows?.[0] as unknown as Json;
   assert.ok(Array.isArray(firstRow.fallbackChain));
 });
+
+test('a model-scoped hold excludes one candidate and preserves a healthy sibling in the same pool', () => {
+  const model = 'deepseek-v4.1-flash';
+  const modelHealth = {
+    pool: 'opencode-go',
+    upstream: 'opencode-go',
+    model,
+    status: 'held-outage',
+    available: false,
+    tight: false,
+    needsReprobe: false,
+    reason: 'upstream-outage',
+  };
+  const entry = {
+    ...poolEntry('opencode-go', 'opencode-go', 'healthy'),
+    modelHealth: { [model]: modelHealth },
+  };
+  const result = resolveTaskRoutes(plan([role('batch-1')], [deepseekFlash, glmFlash], {}, offPeak), {
+    now: offPeak,
+    probe: probe({ 'opencode-go': entry }),
+  });
+  const row = rowOf(result, 'batch-1');
+  assert.equal(row.status, 'ready');
+  assert.equal(row.route?.model, 'glm-5.3-flash');
+  assert.ok(row.trace.includes(`model-held:${model}`));
+  assert.ok(row.rejected.some((item) => item.model === model && item.reason === `model-held:${model}`));
+});
+
+test('model-scoped failure and clear CLI flags isolate and restore one catalog route', (t) => {
+  const home = temporaryHome(t);
+  const env = { ...process.env, HOME: home, KITTO_HOME: home };
+  const run = (...args: string[]) =>
+    spawnSync(process.execPath, [requireCliBin(), 'route', ...args], { encoding: 'utf8', env, timeout: 60_000 });
+  const model = 'deepseek-v4.1-flash';
+  const recorded = run(
+    'report-failure',
+    '--pool',
+    'opencode-go',
+    '--upstream',
+    'opencode-go',
+    '--kind',
+    'quota',
+    '--model',
+    model,
+    '--now',
+    iso(peak),
+  );
+  assert.equal(recorded.status, 0, recorded.stderr);
+  assert.equal(json(recorded.stdout).record.model, model);
+  const inputFile = join(home, 'model-plan.json');
+  const probeFile = join(home, 'model-probe.json');
+  writeFileSync(inputFile, JSON.stringify(plan([role('batch-1')], [deepseekFlash, glmFlash], {}, offPeak)));
+  const initialProbe = run('probe', '--now', iso(peak), '--no-cache');
+  assert.equal(initialProbe.status, 0, initialProbe.stderr);
+  const heldSnapshot = json(initialProbe.stdout);
+  assert.equal(heldSnapshot.pools['opencode-go'].health.available, true);
+  assert.equal(heldSnapshot.pools['opencode-go'].modelHealth[model].available, false);
+  writeFileSync(probeFile, initialProbe.stdout);
+  const heldResolve = run('resolve', '--input', inputFile, '--probe', probeFile, '--now', iso(offPeak));
+  assert.equal(heldResolve.status, 0, heldResolve.stderr);
+  const heldPlan = json(heldResolve.stdout);
+  assert.equal(heldPlan.rows[0].route.model, 'glm-5.3-flash');
+  assert.ok(heldPlan.rows[0].trace.includes(`model-held:${model}`));
+  const cleared = run(
+    'clear-pool',
+    '--pool',
+    'opencode-go',
+    '--upstream',
+    'opencode-go',
+    '--model',
+    model,
+    '--reason',
+    'model-restored',
+    '--now',
+    iso(peak + 60_000),
+  );
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.equal(json(cleared.stdout).record.model, model);
+  const healthyProbe = run('probe', '--now', iso(offPeak), '--no-cache');
+  assert.equal(healthyProbe.status, 0, healthyProbe.stderr);
+  const healthySnapshot = json(healthyProbe.stdout);
+  assert.equal(healthySnapshot.pools['opencode-go'].modelHealth[model].available, true);
+  writeFileSync(probeFile, healthyProbe.stdout);
+  const restoredResolve = run('resolve', '--input', inputFile, '--probe', probeFile, '--now', iso(offPeak));
+  assert.equal(restoredResolve.status, 0, restoredResolve.stderr);
+  assert.equal(json(restoredResolve.stdout).rows[0].route.model, model);
+});
+
+test('resolve role shortcut builds host plans and excludes the reviewer family', (t) => {
+  const home = temporaryHome(t);
+  const env = { ...process.env, HOME: home, KITTO_HOME: home };
+  const run = (...args: string[]) =>
+    spawnSync(process.execPath, [requireCliBin(), 'route', ...args], { encoding: 'utf8', env, timeout: 60_000 });
+  for (const host of ['pi', 'codex', 'dsh']) {
+    const resolved = run(
+      'resolve',
+      '--role',
+      'reviewer',
+      '--tier',
+      'T1',
+      '--host',
+      host,
+      '--exclude-family',
+      'openai',
+      '--policy',
+      'balanced',
+      '--now',
+      iso(offPeak),
+      '--no-auto-probe',
+      '--json',
+    );
+    assert.equal(resolved.status, 0, resolved.stderr);
+    const output = json(resolved.stdout);
+    assert.equal(output.status, 'ready');
+    assert.equal(output.rows.length, 1);
+    assert.equal(output.rows[0].status, 'ready');
+    assert.notEqual(output.rows[0].route.family, 'openai');
+    assert.ok(output.rows[0].route.canonicalModel);
+    assert.ok(output.rows[0].fallbackChain.every((option: Json) => option.family !== 'openai'));
+    assert.deepEqual(output.decisionPrompt, []);
+  }
+});
+
+test('resolve role shortcut reports targeted validation diagnostics', (t) => {
+  const home = temporaryHome(t);
+  const env = { ...process.env, HOME: home, KITTO_HOME: home };
+  const run = (...args: string[]) =>
+    spawnSync(process.execPath, [requireCliBin(), 'route', ...args], { encoding: 'utf8', env, timeout: 60_000 });
+  const cases: Array<{ args: string[]; diagnostic: RegExp }> = [
+    { args: ['resolve', '--role', 'not a role', '--tier', 'T1', '--host', 'pi'], diagnostic: /Invalid --role/ },
+    { args: ['resolve', '--role', 'reviewer', '--tier', 'T9', '--host', 'pi'], diagnostic: /Invalid --tier/ },
+    { args: ['resolve', '--role', 'reviewer', '--tier', 'T1', '--host', 'unknown'], diagnostic: /Invalid --host/ },
+    {
+      args: ['resolve', '--role', 'implementer', '--tier', 'T1', '--host', 'pi', '--exclude-family', 'openai'],
+      diagnostic: /--exclude-family is only supported for review roles/,
+    },
+    {
+      args: ['resolve', '--role', 'reviewer', '--tier', 'T1', '--host', 'pi', '--exclude-family', 'openai/family'],
+      diagnostic: /Invalid --exclude-family/,
+    },
+  ];
+  for (const item of cases) {
+    const result = run(...item.args);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, item.diagnostic);
+    assert.doesNotMatch(result.stderr, /Usage: kitto route resolve/);
+  }
+});

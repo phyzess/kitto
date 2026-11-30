@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { routeId } from './routing-policy.ts';
 
-export type UpstreamId = 'openai-codex' | 'opencode-go' | 'deepseek-official' | 'anthropic' | 'openrouter';
+export type UpstreamId = 'openai-codex' | 'opencode-go' | 'deepseek-official' | 'anthropic' | 'openrouter' | 'antigravity';
 export type ModelTier = 0 | 1 | 2;
 export type PriceTriple = readonly [number, number, number];
 
@@ -43,7 +43,14 @@ export interface LocalRoutingOverrides {
   poolSoftBudgets?: Record<string, PoolSoftBudget>;
 }
 
-export const SUPPORTED_UPSTREAMS: readonly UpstreamId[] = ['openai-codex', 'opencode-go', 'deepseek-official', 'anthropic', 'openrouter'];
+export const SUPPORTED_UPSTREAMS: readonly UpstreamId[] = [
+  'openai-codex',
+  'opencode-go',
+  'deepseek-official',
+  'anthropic',
+  'openrouter',
+  'antigravity',
+];
 
 const FAMILY_NAMES = [
   'openai',
@@ -171,6 +178,33 @@ const CANONICAL_ENTRIES: readonly CanonicalModelEntry[] = [
     capabilities: { tools: true, reasoning: true, vision: true },
     pricing: { longContextThreshold: 200_000, base: [15, 1.5, 75], long: [30, 3, 112.5] },
   },
+  {
+    canonicalId: 'google/gemini-4-neon',
+    family: 'google',
+    tier: 2,
+    premium: true,
+    contextWindow: 1_000_000,
+    capabilities: { tools: true, reasoning: true, vision: true },
+    pricing: { longContextThreshold: Number.POSITIVE_INFINITY, base: [0, 0, 0], long: [0, 0, 0] },
+  },
+  {
+    canonicalId: 'google/gemini-4-hydrogen',
+    family: 'google',
+    tier: 1,
+    premium: false,
+    contextWindow: 1_000_000,
+    capabilities: { tools: true, reasoning: true, vision: true },
+    pricing: { longContextThreshold: Number.POSITIVE_INFINITY, base: [0, 0, 0], long: [0, 0, 0] },
+  },
+  {
+    canonicalId: 'google/gemini-3.8-flash',
+    family: 'google',
+    tier: 0,
+    premium: false,
+    contextWindow: 1_000_000,
+    capabilities: { tools: true, reasoning: true, vision: true },
+    pricing: { longContextThreshold: Number.POSITIVE_INFINITY, base: [0, 0, 0], long: [0, 0, 0] },
+  },
 ];
 
 export const CANONICAL_MODELS: ReadonlyMap<string, CanonicalModelEntry> = new Map(
@@ -192,6 +226,9 @@ const ROUTES: readonly (readonly [string, string])[] = [
   ['deepseek-official/deepseek-v4-pro', 'deepseek/deepseek-v4-pro'],
   ['anthropic/claude-sonnet-5-5', 'anthropic/claude-sonnet-5-5'],
   ['anthropic/claude-opus-4-6', 'anthropic/claude-opus-4-6'],
+  ['antigravity/gemini-4-neon', 'google/gemini-4-neon'],
+  ['antigravity/gemini-4-hydrogen', 'google/gemini-4-hydrogen'],
+  ['antigravity/gemini-3.8-flash', 'google/gemini-3.8-flash'],
 ];
 
 export const BUILTIN_ROUTE_CANONICAL: ReadonlyMap<string, string> = new Map(ROUTES);
