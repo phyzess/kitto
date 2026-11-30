@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import type { Readable, Writable } from 'node:stream';
 import type { HostName } from '../types/kitto.d.ts';
 import type { SetupPlan } from './environment-setup.ts';
+import { HOST_NAMES, HOST_SPECS } from './hosts/registry.ts';
 
 export interface WizardEnvironment {
   available: string[];
@@ -20,8 +21,9 @@ interface WizardPlan extends SetupPlan {
   routingBoundary?: string;
 }
 
-const agents: HostName[] = ['pi', 'codex', 'dsh'];
-const names: Record<string, string> = { pi: 'Pi', codex: 'Codex', dsh: 'DeepSeek Harness (DSH)' };
+const agents = HOST_NAMES;
+const names: Record<string, string> = Object.fromEntries(HOST_NAMES.map((name) => [name, HOST_SPECS[name].label] as const));
+const dshHost = HOST_SPECS.dsh.name;
 const serviceUnit = 'dsh.service';
 const exec = promisify(execFile);
 
@@ -69,13 +71,13 @@ async function configure({
   try {
     const { available, pnpmAvailable, serviceActive, canConfigureService } = environment;
     const serviceAvailable = serviceActive && canConfigureService;
-    const defaults = agents.filter((agent) => available.includes(agent) || (agent === 'dsh' && serviceAvailable));
+    const defaults = agents.filter((agent) => available.includes(agent) || (agent === dshHost && serviceAvailable));
     print('Kitto 环境安装向导');
     print('为选中的宿主配置当前账号的共享规则与 skills。按 Ctrl+C 可取消。');
     const hostOptions = agents.map((value) => ({
       value,
       label: names[value],
-      hint: value === 'dsh' && serviceAvailable ? serviceUnit : available.includes(value) ? '已安装 CLI' : '未检测到 CLI',
+      hint: value === dshHost && serviceAvailable ? serviceUnit : available.includes(value) ? '已安装 CLI' : '未检测到 CLI',
     }));
     if (serviceActive) {
       print('检测到正在运行的系统服务 dsh.service。' + (canConfigureService ? '可以配置服务账号。' : '需要 root 权限才能配置服务账号。'));
@@ -91,13 +93,13 @@ async function configure({
       if (!selected?.length) return undefined;
 
       unit = undefined;
-      if (selected.includes('dsh') && serviceAvailable) {
+      if (selected.includes(dshHost) && serviceAvailable) {
         const useService = await yesNo('配置 dsh.service 使用的 DSH 账号？', true);
         if (useService === undefined) return undefined;
         if (useService) unit = serviceUnit;
       }
 
-      if (selected.includes('dsh') && !dshProfileAsked) {
+      if (selected.includes(dshHost) && !dshProfileAsked) {
         const answer = await text('DSH 配置档名称（desktop 由 Desktop 应用管理，仅部署全局规则/skills）', {
           initialValue: 'web',
           validate: (value) => {
@@ -113,9 +115,9 @@ async function configure({
         }
       }
 
-      const desktopDsh = selected.includes('dsh') && isDesktopProfile(dshProfile);
-      const missing = selected.filter((agent) => !available.includes(agent) && !(agent === 'dsh' && (unit || desktopDsh)));
-      if (desktopDsh && !available.includes('dsh')) {
+      const desktopDsh = selected.includes(dshHost) && isDesktopProfile(dshProfile);
+      const missing = selected.filter((agent) => !available.includes(agent) && !(agent === dshHost && (unit || desktopDsh)));
+      if (desktopDsh && !available.includes(dshHost)) {
         print('DSH Desktop 不要求本机 dsh CLI：Kitto 不会用 npm 补装它。');
       }
       installAgents = false;
@@ -144,13 +146,13 @@ async function configure({
       );
       if (sourceChoice === undefined || sourceChoice === '0') return;
 
-      if (sourceChoice === '3' && isDesktopProfile(dshProfile) && selected.includes('dsh')) {
+      if (sourceChoice === '3' && isDesktopProfile(dshProfile) && selected.includes(dshHost)) {
         print('DSH Desktop 需要配置来源才能部署全局规则与 skills，不能选择「仅配置共享规则与 skills」。请选择 1 或 2，或改用 web 配置档。');
         continue;
       }
 
       const needsPnpm =
-        sourceChoice !== '3' && selected.includes('dsh') && !unit && !isDesktopProfile(dshProfile) && pnpmAvailable === false;
+        sourceChoice !== '3' && selected.includes(dshHost) && !unit && !isDesktopProfile(dshProfile) && pnpmAvailable === false;
       if (needsPnpm) {
         const installPnpm = await yesNo('本机 DSH 的完整配置需要 pnpm。允许补装 pnpm？', true);
         if (installPnpm === undefined) return;
@@ -200,7 +202,7 @@ async function configure({
       unit,
       dshProfile,
     };
-    if (selected.includes('dsh') && !unit && !isDesktopProfile(dshProfile) && source !== false) {
+    if (selected.includes(dshHost) && !unit && !isDesktopProfile(dshProfile) && source !== false) {
       plan.routingBoundary = await select(
         '确认本机模型路由边界（仅本机预检，不改 DSH 权限）',
         [
@@ -224,20 +226,20 @@ async function configure({
         });
         if (plan.routingRoutes === undefined) return;
       }
-    } else if (selected.includes('dsh')) print('本次跳过模型路由边界：服务账号、Desktop 和仅范围安装不继承个人确认。');
+    } else if (selected.includes(dshHost)) print('本次跳过模型路由边界：服务账号、Desktop 和仅范围安装不继承个人确认。');
     if (serviceInstallAgents) plan.serviceInstallAgents = true;
     print('安装计划');
     if (plan.routingBoundary) print(`  本机模型路由边界  ${plan.routingBoundary}${plan.routingRoutes ? `（${plan.routingRoutes}）` : ''}`);
     print(`  宿主  ${selected.map((agent) => names[agent]).join('、')}`);
     print(`  配置来源  ${source === false ? '仅配置共享规则与 skills' : (source ?? '默认 Kitto 配置')}`);
     print('  共享范围  全局' + (plan.workspace ? `，以及工作区 ${plan.workspace}` : ''));
-    if (selected.includes('dsh')) {
+    if (selected.includes(dshHost)) {
       print(
         `  DSH  ${unit ?? '当前账号'}，配置档 ${dshProfile}${isDesktopProfile(dshProfile) ? '（由 App 管理，仅全局规则/skills）' : ''}`,
       );
     }
     print(`  补装缺少的宿主和必需工具  ${installAgents ? '是' : '否'}`);
-    if (selected.includes('dsh') && isDesktopProfile(dshProfile)) {
+    if (selected.includes(dshHost) && isDesktopProfile(dshProfile)) {
       print('  DSH Desktop 不检查、也不补装本机 dsh CLI（由 App 管理）。');
     }
     if (serviceInstallAgents) print(`  为 ${unit} 的账号补装 pnpm  是`);

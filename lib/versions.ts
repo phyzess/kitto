@@ -10,6 +10,7 @@ import { readVersion } from './version-order.ts';
 import type { HostName, State } from '../types/kitto.d.ts';
 import type { HostPin } from './host-pins.ts';
 import { stateHome } from './state-homes.ts';
+import { HOST_SPECS } from './hosts/registry.ts';
 
 export interface VersionRow {
   kind: string;
@@ -46,8 +47,8 @@ async function resources(
 
 async function piVersions(state: State, revision: string | null): Promise<VersionRow[]> {
   const rows: VersionRow[] = [];
-  const settings = await optionalJson(join(state.source, 'config/pi/settings.json'));
-  const machine = await optionalJson(join(stateHome(state, 'piHome'), 'settings.json'), settings);
+  const settings = await optionalJson(join(state.source, HOST_SPECS.pi.configDir, 'settings.json'));
+  const machine = await optionalJson(join(stateHome(state, HOST_SPECS.pi.homeKey), 'settings.json'), settings);
   const specs = new Map<string, string | null>();
   for (const list of [settings.packages || [], machine.packages || []]) {
     for (const entry of list) {
@@ -61,7 +62,7 @@ async function piVersions(state: State, revision: string | null): Promise<Versio
     }
   }
   for (const [name, target] of specs) {
-    const manifest = await optionalJson(join(stateHome(state, 'piHome'), 'npm/node_modules', name, 'package.json'));
+    const manifest = await optionalJson(join(stateHome(state, HOST_SPECS.pi.homeKey), 'npm/node_modules', name, 'package.json'));
     rows.push({ kind: 'npm', name, target, installed: manifest.version || null });
   }
   for (const [id, server] of Object.entries(await piServers(state))) {
@@ -69,7 +70,7 @@ async function piVersions(state: State, revision: string | null): Promise<Versio
     if (name) rows.push({ kind: 'npm', name, target, installed: null, mcp: id, note: 'Version resolved by npx at launch.' });
     else rows.push({ kind: 'external', name: server.command, mcp: id, path: executable(server.command) || null });
   }
-  const extensions = join(state.source, 'config/pi/extensions');
+  const extensions = join(state.source, HOST_SPECS.pi.configDir, 'extensions');
   for (const file of await entries(extensions)) {
     if (!file.isFile() || !file.name.endsWith('.ts')) continue;
     rows.push({
@@ -81,28 +82,28 @@ async function piVersions(state: State, revision: string | null): Promise<Versio
         .digest('hex'),
     });
   }
-  return rows.map((row) => ({ ...row, owner: 'pi' }));
+  return rows.map((row) => ({ ...row, owner: HOST_SPECS.pi.name }));
 }
 
 async function codexVersions(state: State): Promise<VersionRow[]> {
-  const output = query('codex', ['plugin', 'list', '--json'], { ...process.env, CODEX_HOME: state.codexHome });
-  if (!output) return [{ kind: 'inventory', owner: 'codex', note: 'Native plugin inventory unavailable.' }];
+  const output = query(HOST_SPECS.codex.name, ['plugin', 'list', '--json'], { ...process.env, CODEX_HOME: state.codexHome });
+  if (!output) return [{ kind: 'inventory', owner: HOST_SPECS.codex.name, note: 'Native plugin inventory unavailable.' }];
   try {
     return JSON.parse(output).installed.map((plugin: any) => ({
       kind: 'plugin',
-      owner: 'codex',
+      owner: HOST_SPECS.codex.name,
       name: plugin.pluginId,
       installed: plugin.version || null,
       enabled: plugin.enabled,
     }));
   } catch {
-    return [{ kind: 'inventory', owner: 'codex', note: 'Unrecognized native plugin inventory.' }];
+    return [{ kind: 'inventory', owner: HOST_SPECS.codex.name, note: 'Unrecognized native plugin inventory.' }];
   }
 }
 
 async function dshVersions(state: State): Promise<VersionRow[]> {
   const profile = state.dshProfile || 'web';
-  const root = join(stateHome(state, 'dshHome'), 'profiles', profile);
+  const root = join(stateHome(state, HOST_SPECS.dsh.homeKey), 'profiles', profile);
   const manifest = await optionalJson(join(root, 'package.json'));
   const rows: VersionRow[] = [];
   for (const name of manifest.dsh?.profile?.bundles || []) {
@@ -111,7 +112,7 @@ async function dshVersions(state: State): Promise<VersionRow[]> {
     const installed = bundled ? {} : await optionalJson(join(root, 'node_modules', name, 'package.json'));
     rows.push({
       kind: bundled ? 'bundle' : 'npm',
-      owner: 'dsh',
+      owner: HOST_SPECS.dsh.name,
       profile,
       name,
       target: target || null,
@@ -162,16 +163,22 @@ export async function versionReport(
       tested: hosts[name].version,
     });
   }
-  if (state.agents.includes('dsh') && !isDesktopProfile(state.dshProfile))
-    rows.push({ kind: 'npm', owner: 'dsh', name: 'pnpm', installed: readVersion(query('pnpm', ['--version'])), tested: pnpmVersion });
+  if (state.agents.includes(HOST_SPECS.dsh.name) && !isDesktopProfile(state.dshProfile))
+    rows.push({
+      kind: 'npm',
+      owner: HOST_SPECS.dsh.name,
+      name: 'pnpm',
+      installed: readVersion(query('pnpm', ['--version'])),
+      tested: pnpmVersion,
+    });
   const revision = query('git', ['-C', state.source, 'rev-parse', 'HEAD']);
-  if (state.agents.includes('pi')) rows.push(...(await piVersions(state, revision)));
-  if (state.agents.includes('codex')) rows.push(...(await codexVersions(state)));
-  if (state.agents.includes('dsh')) {
+  if (state.agents.includes(HOST_SPECS.pi.name)) rows.push(...(await piVersions(state, revision)));
+  if (state.agents.includes(HOST_SPECS.codex.name)) rows.push(...(await codexVersions(state)));
+  if (state.agents.includes(HOST_SPECS.dsh.name)) {
     if (isDesktopProfile(state.dshProfile)) {
       rows.push({
         kind: 'inventory',
-        owner: 'dsh',
+        owner: HOST_SPECS.dsh.name,
         profile: state.dshProfile,
         note: 'DSH desktop profile is app-managed; Kitto does not manage its bundles, patch or pnpm.',
       });

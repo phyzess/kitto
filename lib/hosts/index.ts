@@ -1,5 +1,5 @@
 import { isDesktopProfile } from '../dsh-profile.ts';
-import { hosts } from '../host-pins.ts';
+import { HOST_NAMES } from './registry.ts';
 import { createCodexAdapter } from './codex.ts';
 import { createDshDesktopAdapter } from './dsh-desktop.ts';
 import { createDshWebAdapter } from './dsh-web.ts';
@@ -31,7 +31,7 @@ export function adapterFor(state: State, name: HostName, deps: HostAdapterDeps =
 export const selectedAdapters = (state: State, deps: HostAdapterDeps = {}): HostAdapter[] =>
   state.agents.map((name) => adapterFor(state, name, deps));
 
-const hostOrder = Object.keys(hosts);
+const hostOrder = HOST_NAMES;
 const byHostOrder = (left: HostAction, right: HostAction) => hostOrder.indexOf(left.host) - hostOrder.indexOf(right.host);
 
 export function planDeploy(state: State, { deps = undefined }: { deps?: HostAdapterDeps } = {}): DeployPlan {
