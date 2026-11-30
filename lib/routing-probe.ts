@@ -1,3 +1,7 @@
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { isMap, isScalar, parseDocument } from 'yaml';
 import { goMeter, timestamp } from './go-allowance.ts';
 import { kittoHome } from './kitto-home.ts';
 import { BUILTIN_PRICING_SCHEDULES, evaluatePricingWindow } from './routing-pricing.ts';
@@ -24,6 +28,7 @@ export interface PoolProbeEntry {
   upstream: UpstreamId;
   probeMode: PoolProbeMode;
   health: EffectivePoolHealth;
+  modelHealth?: Record<string, EffectivePoolHealth>;
   goMeter?: GoMeter;
   balanceAvailable?: boolean;
   creditRemainingRatio?: number;
@@ -47,6 +52,9 @@ export interface ProbePoolTarget {
 
 export interface RunProbeOptions {
   kittoHomePath?: string;
+  homeDir?: string;
+  piAgentDir?: string;
+  dshHome?: string;
   pools?: readonly ProbePoolTarget[];
   allowNetwork?: boolean;
   writeCache?: boolean;
@@ -76,6 +84,8 @@ interface PoolContext {
   now: number;
   fetcher: Fetcher;
   env: Record<string, string | undefined>;
+  piAgentDir: string;
+  dshHome: string;
   timeoutMs: number;
 }
 
@@ -85,9 +95,10 @@ const DEFAULT_POOLS: readonly ProbePoolTarget[] = [
   { pool: 'deepseek-official', upstream: 'deepseek-official' },
   { pool: 'anthropic', upstream: 'anthropic' },
   { pool: 'openrouter', upstream: 'openrouter' },
+  { pool: 'antigravity', upstream: 'antigravity' },
 ];
 
-const PASSIVE_UPSTREAMS: ReadonlySet<UpstreamId> = new Set(['openai-codex', 'anthropic']);
+const PASSIVE_UPSTREAMS: ReadonlySet<UpstreamId> = new Set(['openai-codex', 'anthropic', 'antigravity']);
 const GO_USAGE_URL = 'https://opencode.ai/inference/go/v1/usage';
 const DEEPSEEK_BALANCE_URL = 'https://api.deepseek.com/user/balance';
 const OPENROUTER_KEY_URL = 'https://openrouter.ai/api/v1/auth/key';
@@ -194,16 +205,101 @@ async function readJson(fetcher: Fetcher, url: string, headers: Record<string, s
   }
 }
 
-function credential(env: Record<string, string | undefined>, upstream: UpstreamId): string | null {
-  const raw =
+const MAX_CREDENTIAL_FILE_BYTES = 1024 * 1024;
+
+function readCredentialFile(path: string): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    const stats = fstatSync(fd);
+    if (!stats.isFile() || stats.size > MAX_CREDENTIAL_FILE_BYTES || (process.platform !== 'win32' && (stats.mode & 0o077) !== 0))
+      return null;
+    const bytes = readFileSync(fd);
+    if (bytes.byteLength > MAX_CREDENTIAL_FILE_BYTES) return null;
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function credentialValue(value: unknown): string | null {
+  const record = asRecord(value);
+  const candidates: unknown[] = [value, record?.key, record?.apiKey, record?.token];
+  for (const raw of candidates) if (typeof raw === 'string' && CREDENTIAL.test(raw)) return raw;
+  return null;
+}
+
+function piCredential(piAgentDir: string, upstream: UpstreamId): string | null {
+  const text = readCredentialFile(join(piAgentDir, 'auth.json'));
+  if (text === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const auth = asRecord(parsed);
+  if (!auth) return null;
+  const providers =
     upstream === 'opencode-go'
-      ? (env.KITTO_GO_METADATA_KEY ?? env.OPENCODE_GO_API_KEY)
+      ? ['opencode-go', 'opencode']
       : upstream === 'deepseek-official'
-        ? env.DEEPSEEK_API_KEY
+        ? ['deepseek']
         : upstream === 'openrouter'
-          ? env.OPENROUTER_API_KEY
-          : undefined;
-  return typeof raw === 'string' && CREDENTIAL.test(raw) ? raw : null;
+          ? ['openrouter']
+          : [];
+  for (const provider of providers) {
+    const key = credentialValue(auth[provider]);
+    if (key) return key;
+  }
+  return null;
+}
+
+function dshCredential(dshHome: string, upstream: UpstreamId): string | null {
+  const text = readCredentialFile(join(dshHome, '.credentials.yaml'));
+  if (text === null) return null;
+  const names =
+    upstream === 'opencode-go'
+      ? ['OPENCODE_API_KEY', 'OPENCODE_GO_API_KEY']
+      : upstream === 'deepseek-official'
+        ? ['DEEPSEEK_API_KEY']
+        : upstream === 'openrouter'
+          ? ['OPENROUTER_API_KEY']
+          : [];
+  try {
+    const document = parseDocument(text);
+    if (document.errors.length || document.warnings.length) return null;
+    if (document.get('version') !== 1) return null;
+    const refs = document.get('refs', true);
+    if (!isMap(refs)) return null;
+    for (const name of names) {
+      const ref = refs.get(name, true);
+      if (isScalar(ref) && typeof ref.value === 'string' && CREDENTIAL.test(ref.value)) return ref.value;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function credential(env: Record<string, string | undefined>, upstream: UpstreamId, piAgentDir: string, dshHome: string): string | null {
+  const candidates =
+    upstream === 'opencode-go'
+      ? [env.KITTO_GO_METADATA_KEY, env.OPENCODE_API_KEY, env.OPENCODE_GO_API_KEY]
+      : upstream === 'deepseek-official'
+        ? [env.DEEPSEEK_API_KEY]
+        : upstream === 'openrouter'
+          ? [env.OPENROUTER_API_KEY]
+          : [];
+  const raw = candidates.find((value) => value !== undefined && value.trim().length > 0);
+  if (raw !== undefined) return CREDENTIAL.test(raw) ? raw : null;
+  return piCredential(piAgentDir, upstream) ?? dshCredential(dshHome, upstream);
 }
 
 function goWindowPercent(usage: unknown, name: string): number | undefined {
@@ -324,7 +420,7 @@ function invalidPayload(context: PoolContext, reason: string): ProbeOutcome {
 }
 
 async function activeProbe(context: PoolContext): Promise<ProbeOutcome> {
-  const key = credential(context.env, context.upstream);
+  const key = credential(context.env, context.upstream, context.piAgentDir, context.dshHome);
   if (!key) return { probeMode: 'missing-credential', networkUsed: false, extra: {}, warnings: [] };
   const headers = { Accept: 'application/json', Authorization: `Bearer ${key}` };
   const url =
@@ -397,6 +493,15 @@ function verifiedPools(pools: readonly ProbePoolTarget[], recorded: EffectivePoo
   return targets;
 }
 
+function poolModelHealth(target: ProbePoolTarget, rows: readonly EffectivePoolHealth[]): Record<string, EffectivePoolHealth> | undefined {
+  const models: Record<string, EffectivePoolHealth> = {};
+  for (const health of rows) {
+    if (health.pool !== target.pool || health.upstream !== target.upstream || health.model === undefined) continue;
+    models[health.model] = health;
+  }
+  return Object.keys(models).length ? models : undefined;
+}
+
 function poolKeys(targets: readonly ProbePoolTarget[]): Map<string, string> {
   const keys = new Map<string, string>();
   const used = new Set<string>();
@@ -431,24 +536,37 @@ export async function runRoutingProbe(options: RunProbeOptions = {}): Promise<Pr
     poolSoftBudgets = loaded.overrides.poolSoftBudgets ?? {};
   }
   const store = createPoolHealthStore(local);
-  const targets = verifiedPools(options.pools ?? defaultPools(), store.listAll(now));
+  const recorded = store.listAll(now);
+  const targets = verifiedPools(options.pools ?? defaultPools(), recorded);
   const keys = poolKeys(targets);
+  const env = options.env ?? process.env;
+  const homeDir = options.homeDir?.trim() ? options.homeDir : homedir();
+  const piAgentDir = options.piAgentDir?.trim()
+    ? options.piAgentDir
+    : env.PI_CODING_AGENT_DIR?.trim()
+      ? env.PI_CODING_AGENT_DIR
+      : join(homeDir, '.pi', 'agent');
+  const dshHome = options.dshHome?.trim() ? options.dshHome : env.DSH_HOME?.trim() ? env.DSH_HOME : join(homeDir, '.dsh');
   const contextBase = {
     store,
     now,
     fetcher: options.fetcher ?? globalThis.fetch,
-    env: options.env ?? process.env,
+    env,
+    piAgentDir,
+    dshHome,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   };
   const results = await Promise.all(
     targets.map(async (target: ProbePoolTarget) => {
       const context: PoolContext = { ...contextBase, pool: target.pool, upstream: target.upstream };
       const probed = await probePool(context, allowNetwork);
+      const modelHealth = poolModelHealth(target, recorded);
       const entry: PoolProbeEntry = {
         pool: target.pool,
         upstream: target.upstream,
         probeMode: probed.outcome.probeMode,
         health: probed.health,
+        ...(modelHealth && { modelHealth }),
         ...probed.entry,
       };
       return {

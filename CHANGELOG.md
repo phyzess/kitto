@@ -11,6 +11,7 @@
 - Maintenance: include `skills/**/*.ts` in strict TypeScript checking and fix skill script types.
 - Maintenance: cover `skills/` scripts with `oxlint` through `npm run check`.
 - Skills: replace brittle Hindsight shell snippets with deterministic TypeScript storage, recall, and search commands.
+- Routing: add Pi/DSH credential fallback, model-scoped holds, Antigravity catalog entries, and direct role/tier/host resolve shortcuts.
 
 ## 0.7.0
 

@@ -5,7 +5,7 @@ import { sameLocation } from './paths.ts';
 import { kittoHome } from './kitto-home.ts';
 import { createRoutingStore } from './routing-state.ts';
 import { createPoolHealthStore, readProbeCache } from './routing-pool-health.ts';
-import { isSupportedUpstream, loadLocalRoutingOverrides } from './routing-catalog.ts';
+import { BUILTIN_ROUTE_CANONICAL, CANONICAL_MODELS, isSupportedUpstream, loadLocalRoutingOverrides } from './routing-catalog.ts';
 import { routeId } from './routing-policy.ts';
 import { routeQuestions } from './task-route-questions.ts';
 import { timestamp } from './go-allowance.ts';
@@ -13,6 +13,7 @@ import type { PoolReleaseRequest, QuotaFailureEvidence } from './routing-state.t
 import type { FailureKind, QuotaWindowKind } from './routing-pool-health.ts';
 import type { ProbePoolTarget, ProbeSnapshot } from './routing-probe.ts';
 import type { ResolvePlanInput, RoutingPolicyMode } from './routing-resolver.ts';
+import type { HostRoute } from '../types/kitto.d.ts';
 
 interface CommandInput extends Record<string, unknown> {
   host?: {
@@ -32,15 +33,23 @@ interface CommandOutput {
   advisory?: unknown;
 }
 
-const help =
-  'Usage: kitto route plan|check|resolve --input FILE\n       kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]\n       kitto route go-metadata --input FILE --allow-network\n       kitto route permit|record-quota|release-pool --input FILE --operator\n       kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--now ISO] [--no-cache] [--json]\n       kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--window WINDOW] [--resets-at ISO] [--reason TEXT] [--now ISO]\n       kitto route clear-pool --pool POOL --upstream UPSTREAM [--reason TEXT] [--now ISO]\n       kitto route migrate --home DIRECTORY\nSupply sanitized JSON without prompts or credentials. Only go-metadata and probe --allow-network can access the network.';
+const help = `Usage: kitto route plan|check|resolve --input FILE
+       kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]
+       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh [--exclude-family FAMILY] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]
+       kitto route go-metadata --input FILE --allow-network
+       kitto route permit|record-quota|release-pool --input FILE --operator
+       kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--now ISO] [--no-cache] [--json]
+       kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--model ID] [--window WINDOW] [--resets-at ISO] [--reason TEXT] [--now ISO]
+       kitto route clear-pool --pool POOL --upstream UPSTREAM [--model ID] [--reason TEXT] [--now ISO]
+       kitto route migrate --home DIRECTORY
+Supply sanitized JSON without prompts or credentials. Only go-metadata and probe --allow-network can access the network.`;
 const operatorCommands = ['permit', 'record-quota', 'release-pool'];
 const probeUsage = 'Usage: kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--now ISO] [--no-cache] [--json]';
 const failureUsage =
-  'Usage: kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--window WINDOW] [--resets-at ISO] [--reason TEXT] [--now ISO]';
-const clearUsage = 'Usage: kitto route clear-pool --pool POOL --upstream UPSTREAM [--reason TEXT] [--now ISO]';
+  'Usage: kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--model ID] [--window WINDOW] [--resets-at ISO] [--reason TEXT] [--now ISO]';
+const clearUsage = 'Usage: kitto route clear-pool --pool POOL --upstream UPSTREAM [--model ID] [--reason TEXT] [--now ISO]';
 const resolveUsage =
-  'Usage: kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]';
+  'Usage: kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]\n       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh [--exclude-family FAMILY] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]';
 const policies: readonly RoutingPolicyMode[] = ['balanced', 'cost-first', 'quality-first'];
 const failureKinds: readonly FailureKind[] = ['quota', 'rate_limit', 'outage', 'auth'];
 const quotaWindows: readonly QuotaWindowKind[] = ['5h', 'rolling', 'weekly', 'monthly', 'balance', 'unknown'];
@@ -114,7 +123,16 @@ async function probeOperation(args: string[]): Promise<void> {
 function reportFailureOperation(args: string[]): void {
   const flags = parseFlags(
     args,
-    { pool: 'value', upstream: 'value', kind: 'value', window: 'value', 'resets-at': 'value', reason: 'value', now: 'value' },
+    {
+      pool: 'value',
+      upstream: 'value',
+      kind: 'value',
+      model: 'value',
+      window: 'value',
+      'resets-at': 'value',
+      reason: 'value',
+      now: 'value',
+    },
     failureUsage,
   );
   const pool = textFlag(flags.pool, failureUsage),
@@ -125,6 +143,8 @@ function reportFailureOperation(args: string[]): void {
   const window = textFlag(flags.window, failureUsage),
     resetsAt = textFlag(flags['resets-at'], failureUsage),
     reason = textFlag(flags.reason, failureUsage);
+  const model = textFlag(flags.model, failureUsage);
+  if (model !== undefined && !routeId(model)) throw new Error(failureUsage);
   if (window !== undefined && !(quotaWindows as readonly string[]).includes(window)) throw new Error(failureUsage);
   if (resetsAt !== undefined && !Number.isFinite(timestamp(resetsAt))) throw new Error(failureUsage);
   const now = clockFlag(flags.now, failureUsage);
@@ -132,6 +152,7 @@ function reportFailureOperation(args: string[]): void {
     {
       pool: target.pool,
       upstream: target.upstream,
+      ...(model !== undefined && { model }),
       kind: kind as FailureKind,
       ...(window !== undefined && { window: window as QuotaWindowKind }),
       ...(resetsAt !== undefined && { resetsAt }),
@@ -143,13 +164,16 @@ function reportFailureOperation(args: string[]): void {
 }
 
 function clearPoolOperation(args: string[]): void {
-  const flags = parseFlags(args, { pool: 'value', upstream: 'value', reason: 'value', now: 'value' }, clearUsage);
+  const flags = parseFlags(args, { pool: 'value', upstream: 'value', model: 'value', reason: 'value', now: 'value' }, clearUsage);
   const target = verifiedTarget(textFlag(flags.upstream, clearUsage), textFlag(flags.pool, clearUsage), clearUsage);
+  const model = textFlag(flags.model, clearUsage);
+  if (model !== undefined && !routeId(model)) throw new Error(clearUsage);
   const record = createPoolHealthStore(kittoHome()).clearPool(
     target.pool,
     target.upstream,
     textFlag(flags.reason, clearUsage),
     clockFlag(flags.now, clearUsage),
+    model,
   );
   console.log(JSON.stringify({ status: 'cleared', record }, null, 2));
 }
@@ -178,19 +202,111 @@ function verifiedProbe(value: Record<string, unknown>, message: string): ProbeSn
   return value as unknown as ProbeSnapshot;
 }
 
+function catalogResolveRoutes(host: 'pi' | 'codex' | 'dsh'): HostRoute[] {
+  return [...BUILTIN_ROUTE_CANONICAL].flatMap(([identity, canonicalId]) => {
+    const separator = identity.indexOf('/');
+    if (separator < 1) return [];
+    const provider = identity.slice(0, separator);
+    const model = identity.slice(separator + 1);
+    if (!isSupportedUpstream(provider)) return [];
+    const canonical = CANONICAL_MODELS.get(canonicalId);
+    if (!canonical) return [];
+    const billing = provider === 'opencode-go' ? 'go-included' : provider === 'deepseek-official' ? 'metered' : 'subscription';
+    return [
+      {
+        provider,
+        model,
+        canonicalModel: canonical.canonicalId,
+        family: canonical.family,
+        tier: canonical.tier,
+        upstream: provider,
+        account: `${host}-${provider}`,
+        billing,
+        pool: provider,
+        available: true,
+        accountVerified: true,
+        dataAllowed: true,
+        allowedData: ['public'],
+        dispatchable: true,
+        fallback: 'none',
+      },
+    ];
+  });
+}
+
+function shortcutResolveInput(role: string, tier: string, host: string, excludeFamily: string | undefined, now: number): ResolvePlanInput {
+  const tiers: Record<string, 0 | 1 | 2> = { T0: 0, T1: 1, T2: 2 };
+  const minTier = tiers[tier.toUpperCase()];
+  if (!routeId(role)) throw new Error(`Invalid --role "${role}": expected a valid route identifier.`);
+  if (minTier === undefined) throw new Error(`Invalid --tier "${tier}": expected T0, T1, or T2.`);
+  if (!['pi', 'codex', 'dsh'].includes(host)) throw new Error(`Invalid --host "${host}": expected pi, codex, or dsh.`);
+  if (excludeFamily !== undefined && (!routeId(excludeFamily) || excludeFamily.includes('/')))
+    throw new Error(`Invalid --exclude-family "${excludeFamily}": expected a family name without "/".`);
+  if (excludeFamily !== undefined && !role.toLowerCase().includes('review'))
+    throw new Error('--exclude-family is only supported for review roles.');
+  const hostKind = host as 'pi' | 'codex' | 'dsh';
+  const family = excludeFamily?.toLowerCase();
+  const excludedModel = family
+    ? ([...CANONICAL_MODELS.values()].find((entry) => entry.family === family)?.canonicalId ?? `${family}/excluded`)
+    : undefined;
+  return {
+    id: 'kitto-route-cli',
+    mode: 'resolve',
+    autoFailover: true,
+    host: {
+      kind: hostKind,
+      surface: hostKind === 'dsh' ? 'teams' : 'subagent',
+      session: 'kitto-route-cli',
+      observedAt: new Date(now).toISOString(),
+      routes: catalogResolveRoutes(hostKind),
+    },
+    roles: [
+      {
+        id: role,
+        workRevision: 'catalog-defaults',
+        data: 'public',
+        effects: 'read',
+        dependencies: [],
+        minTier,
+        allowAutoFailover: true,
+        allowMetered: false,
+        ...(family && excludedModel && { reviewGate: 'independent', implementers: [{ canonicalModel: excludedModel, family }] }),
+      },
+    ],
+  };
+}
+
 async function resolveOperation(args: string[]): Promise<void> {
   const flags = parseFlags(
     args,
-    { input: 'value', probe: 'value', policy: 'value', now: 'value', 'no-auto-probe': 'boolean' },
+    {
+      input: 'value',
+      probe: 'value',
+      policy: 'value',
+      now: 'value',
+      'no-auto-probe': 'boolean',
+      role: 'value',
+      tier: 'value',
+      host: 'value',
+      'exclude-family': 'value',
+      json: 'boolean',
+    },
     resolveUsage,
   );
   const path = textFlag(flags.input, resolveUsage);
-  if (!path) throw new Error(resolveUsage);
+  const role = textFlag(flags.role, resolveUsage);
+  const tier = textFlag(flags.tier, resolveUsage);
+  const host = textFlag(flags.host, resolveUsage);
+  const excludeFamily = textFlag(flags['exclude-family'], resolveUsage);
+  const shortcutRequested = role !== undefined || tier !== undefined || host !== undefined || excludeFamily !== undefined;
+  if ((path && shortcutRequested) || (!path && (!role || !tier || !host))) throw new Error(resolveUsage);
   const policy = textFlag(flags.policy, resolveUsage);
   if (policy !== undefined && !(policies as readonly string[]).includes(policy)) throw new Error(resolveUsage);
   const now = clockFlag(flags.now, resolveUsage) ?? Date.now();
   const local = kittoHome();
-  const request = await readJsonFile(path, 'Cannot read routing input as JSON.');
+  const request = path
+    ? await readJsonFile(path, 'Cannot read routing input as JSON.')
+    : shortcutResolveInput(role ?? '', tier ?? '', host ?? '', excludeFamily, now);
   const probePath = textFlag(flags.probe, resolveUsage);
   let probe: ProbeSnapshot | null = null;
   if (probePath)

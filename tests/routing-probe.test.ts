@@ -9,6 +9,7 @@ import { requireCliBin } from './helpers/kitto-fixture.ts';
 import { createPoolHealthStore, poolHealthKey, readProbeCache, writeProbeCache } from '../lib/routing-pool-health.ts';
 import { runRoutingProbe } from '../lib/routing-probe.ts';
 import type { ProbeSnapshot } from '../lib/routing-probe.ts';
+import { lookupBuiltinRoute, SUPPORTED_UPSTREAMS } from '../lib/routing-catalog.ts';
 import type { UpstreamId } from '../lib/routing-catalog.ts';
 
 const now = Date.parse('2026-11-23T02:00:00Z');
@@ -199,6 +200,8 @@ test('offline probe reports UTC pricing windows and ledger state without using t
   assert.equal(snapshot.pools['opencode-go'].probeMode, 'skipped-offline');
   assert.equal(snapshot.pools['openai-codex'].probeMode, 'passive-only');
   assert.equal(snapshot.pools['anthropic'].probeMode, 'passive-only');
+  assert.equal(snapshot.pools['antigravity'].probeMode, 'passive-only');
+  assert.equal(snapshot.pools['antigravity'].health.status, 'healthy');
   assert.equal(snapshot.pools['deepseek-official'].health.status, 'held-quota');
   assert.equal(snapshot.pools['deepseek-official'].health.available, false);
   assert.equal(snapshot.pools['deepseek-official'].health.window, 'balance');
@@ -455,4 +458,362 @@ test('route CLI records, probes and clears a pool hold end to end', (t) => {
   const badPools = run('probe', '--pools', 'not-a-real-upstream');
   assert.notEqual(badPools.status, 0);
   assert.match(badPools.stderr, /Usage: kitto route probe/);
+});
+
+function credentialResponse(upstream: UpstreamId): Response {
+  if (upstream === 'opencode-go') return Response.json(usage(10, 10, 10));
+  if (upstream === 'deepseek-official') return Response.json({ is_available: true });
+  return Response.json({ data: { limit: 100, limit_remaining: 50 } });
+}
+
+test('model-scoped pool failures and clears leave pool and sibling model health unchanged', (t) => {
+  const home = temporaryHome(t);
+  const store = createPoolHealthStore(home);
+  const model = 'deepseek-v4.1-flash';
+  const held = store.recordFailure({ pool: 'opencode-go', upstream: 'opencode-go', model, kind: 'quota' }, now);
+  assert.equal(held.model, model);
+  assert.equal(store.getEffective('opencode-go', 'opencode-go', now, model).available, false);
+  assert.equal(store.getEffective('opencode-go', 'opencode-go', now).available, true);
+  assert.equal(store.getEffective('opencode-go', 'opencode-go', now, 'glm-5.3-flash').available, true);
+  const cleared = store.clearPool('opencode-go', 'opencode-go', 'model-restored', now + 1_000, model);
+  assert.equal(cleared.model, model);
+  assert.equal(store.getEffective('opencode-go', 'opencode-go', now + 1_000, model).available, true);
+  assert.equal(store.getEffective('opencode-go', 'opencode-go', now + 1_000).available, true);
+});
+
+test('probe discovers Pi auth.json string and object credentials without exposing them', async (t) => {
+  const cases = [
+    {
+      upstream: 'opencode-go',
+      provider: 'opencode',
+      value: 'pi-go-string-synthetic',
+      secret: 'pi-go-string-synthetic',
+      location: 'env',
+    },
+    {
+      upstream: 'opencode-go',
+      provider: 'opencode-go',
+      value: { key: 'pi-go-object-synthetic' },
+      secret: 'pi-go-object-synthetic',
+      location: 'home',
+    },
+    {
+      upstream: 'deepseek-official',
+      provider: 'deepseek',
+      value: { token: 'pi-deepseek-synthetic' },
+      secret: 'pi-deepseek-synthetic',
+      location: 'explicit',
+    },
+    {
+      upstream: 'openrouter',
+      provider: 'openrouter',
+      value: { apiKey: 'pi-openrouter-synthetic' },
+      secret: 'pi-openrouter-synthetic',
+      location: 'home',
+    },
+  ] as const;
+  for (const item of cases) {
+    const home = temporaryHome(t);
+    const piAgentDir =
+      item.location === 'env' ? join(home, 'custom-pi') : item.location === 'home' ? join(home, '.pi', 'agent') : join(home, 'explicit-pi');
+    mkdirSync(piAgentDir, { recursive: true, mode: 0o700 });
+    const authPath = join(piAgentDir, 'auth.json');
+    writeFileSync(authPath, JSON.stringify({ [item.provider]: item.value }), { mode: 0o600 });
+    chmodSync(authPath, 0o600);
+    let authorization = '';
+    const snapshot = await runRoutingProbe({
+      kittoHomePath: join(home, 'kitto'),
+      homeDir: home,
+      ...(item.location === 'explicit' ? { piAgentDir } : {}),
+      pools: [{ pool: item.upstream, upstream: item.upstream }],
+      allowNetwork: true,
+      writeCache: false,
+      now,
+      env: item.location === 'env' ? { PI_CODING_AGENT_DIR: piAgentDir } : {},
+      fetcher: async (_url, init) => {
+        authorization = new Headers(init.headers).get('authorization') ?? '';
+        return credentialResponse(item.upstream);
+      },
+    });
+    assert.equal(snapshot.networkUsed, true);
+    assert.equal(snapshot.pools[item.upstream].probeMode, 'active-api');
+    assert.equal(authorization, `Bearer ${item.secret}`);
+    assert.equal(JSON.stringify(snapshot).includes(item.secret), false);
+    assert.equal(
+      snapshot.warnings.some((warning) => warning.includes(item.secret)),
+      false,
+    );
+  }
+});
+
+test('probe discovers DSH refs credentials from YAML without exposing them', async (t) => {
+  const cases = [
+    {
+      upstream: 'opencode-go',
+      name: 'OPENCODE_GO_API_KEY',
+      secret: 'dsh-go-key-synthetic',
+      location: 'home',
+    },
+    {
+      upstream: 'opencode-go',
+      name: 'OPENCODE_API_KEY',
+      secret: 'dsh-opencode-key-synthetic',
+      location: 'explicit',
+    },
+    {
+      upstream: 'deepseek-official',
+      name: 'DEEPSEEK_API_KEY',
+      secret: 'dsh-deepseek-key-synthetic',
+      location: 'env',
+    },
+    {
+      upstream: 'openrouter',
+      name: 'OPENROUTER_API_KEY',
+      secret: 'dsh-openrouter-key-synthetic',
+      location: 'home',
+    },
+  ] as const;
+  for (const item of cases) {
+    const home = temporaryHome(t);
+    const dshHome =
+      item.location === 'env' ? join(home, 'custom-dsh') : item.location === 'explicit' ? join(home, 'explicit-dsh') : join(home, '.dsh');
+    mkdirSync(dshHome, { recursive: true, mode: 0o700 });
+    const credentialPath = join(dshHome, '.credentials.yaml');
+    writeFileSync(credentialPath, `version: 1\nrefs:\n  ${item.name}: ${item.secret}\n`, { mode: 0o600 });
+    chmodSync(credentialPath, 0o600);
+    let authorization = '';
+    const snapshot = await runRoutingProbe({
+      kittoHomePath: join(home, 'kitto'),
+      homeDir: home,
+      piAgentDir: join(home, 'missing-pi'),
+      ...(item.location === 'explicit' ? { dshHome } : {}),
+      pools: [{ pool: item.upstream, upstream: item.upstream }],
+      allowNetwork: true,
+      writeCache: false,
+      now,
+      env: item.location === 'env' ? { DSH_HOME: dshHome } : {},
+      fetcher: async (_url, init) => {
+        authorization = new Headers(init.headers).get('authorization') ?? '';
+        return credentialResponse(item.upstream);
+      },
+    });
+    assert.equal(snapshot.networkUsed, true);
+    assert.equal(snapshot.pools[item.upstream].probeMode, 'active-api');
+    assert.equal(authorization, `Bearer ${item.secret}`);
+    assert.equal(JSON.stringify(snapshot).includes(item.secret), false);
+    assert.equal(
+      snapshot.warnings.some((warning) => warning.includes(item.secret)),
+      false,
+    );
+  }
+});
+
+test('opencode-go env credentials prefer OPENCODE_API_KEY over OPENCODE_GO_API_KEY', async (t) => {
+  const home = temporaryHome(t);
+  let authorization = '';
+  const snapshot = await runRoutingProbe({
+    kittoHomePath: join(home, 'kitto'),
+    homeDir: home,
+    piAgentDir: join(home, 'missing-pi'),
+    dshHome: join(home, 'missing-dsh'),
+    pools: [{ pool: 'opencode-go', upstream: 'opencode-go' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    env: {
+      OPENCODE_API_KEY: 'env-opencode-api-key-synthetic',
+      OPENCODE_GO_API_KEY: 'env-opencode-go-key-synthetic',
+    },
+    fetcher: async (_url, init) => {
+      authorization = new Headers(init.headers).get('authorization') ?? '';
+      return credentialResponse('opencode-go');
+    },
+  });
+  assert.equal(snapshot.pools['opencode-go'].probeMode, 'active-api');
+  assert.equal(authorization, 'Bearer env-opencode-api-key-synthetic');
+});
+
+test('opencode-go DSH refs prefer OPENCODE_API_KEY over OPENCODE_GO_API_KEY', async (t) => {
+  const home = temporaryHome(t);
+  const dshHome = join(home, 'dsh-home');
+  mkdirSync(dshHome, { recursive: true, mode: 0o700 });
+  const credentialPath = join(dshHome, '.credentials.yaml');
+  writeFileSync(
+    credentialPath,
+    `version: 1
+refs:
+  OPENCODE_GO_API_KEY: dsh-opencode-go-key-synthetic
+  OPENCODE_API_KEY: dsh-opencode-api-key-synthetic
+`,
+    { mode: 0o600 },
+  );
+  chmodSync(credentialPath, 0o600);
+  let authorization = '';
+  const snapshot = await runRoutingProbe({
+    kittoHomePath: join(home, 'kitto'),
+    homeDir: home,
+    piAgentDir: join(home, 'missing-pi'),
+    dshHome,
+    pools: [{ pool: 'opencode-go', upstream: 'opencode-go' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    env: {},
+    fetcher: async (_url, init) => {
+      authorization = new Headers(init.headers).get('authorization') ?? '';
+      return credentialResponse('opencode-go');
+    },
+  });
+  assert.equal(snapshot.pools['opencode-go'].probeMode, 'active-api');
+  assert.equal(authorization, 'Bearer dsh-opencode-api-key-synthetic');
+});
+
+test('empty opencode-go env vars fall back to Pi and DSH credentials', async (t) => {
+  const home = temporaryHome(t);
+  const piAgentDir = join(home, 'pi-agent');
+  mkdirSync(piAgentDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(piAgentDir, 'auth.json'), JSON.stringify({ opencode: 'pi-go-key-synthetic' }), { mode: 0o600 });
+  const dshHome = join(home, 'dsh-home');
+  mkdirSync(dshHome, { recursive: true, mode: 0o700 });
+  const credentialPath = join(dshHome, '.credentials.yaml');
+  writeFileSync(credentialPath, `version: 1\nrefs:\n  OPENCODE_API_KEY: dsh-go-key-synthetic\n`, { mode: 0o600 });
+  chmodSync(credentialPath, 0o600);
+  const probe = async (name: string, piDir: string, dshDir: string, env: Record<string, string>): Promise<string> => {
+    let authorization = '';
+    const snapshot = await runRoutingProbe({
+      kittoHomePath: join(home, `kitto-${name}`),
+      homeDir: home,
+      piAgentDir: piDir,
+      dshHome: dshDir,
+      pools: [{ pool: 'opencode-go', upstream: 'opencode-go' }],
+      allowNetwork: true,
+      writeCache: false,
+      now,
+      env,
+      fetcher: async (_url, init) => {
+        authorization = new Headers(init.headers).get('authorization') ?? '';
+        return credentialResponse('opencode-go');
+      },
+    });
+    assert.equal(snapshot.pools['opencode-go'].probeMode, 'active-api');
+    return authorization;
+  };
+  assert.equal(await probe('pi', piAgentDir, join(home, 'missing-dsh'), { OPENCODE_GO_API_KEY: '   ' }), 'Bearer pi-go-key-synthetic');
+  assert.equal(
+    await probe('dsh', join(home, 'missing-pi'), dshHome, {
+      KITTO_GO_METADATA_KEY: '',
+      OPENCODE_API_KEY: ' \t',
+      OPENCODE_GO_API_KEY: '',
+    }),
+    'Bearer dsh-go-key-synthetic',
+  );
+});
+
+test('probe rejects DSH credentials with a non-v1 version', async (t) => {
+  const home = temporaryHome(t);
+  const dshHome = join(home, 'dsh-home');
+  mkdirSync(dshHome, { recursive: true, mode: 0o700 });
+  const credentialPath = join(dshHome, '.credentials.yaml');
+  writeFileSync(
+    credentialPath,
+    `version: 2
+refs:
+  OPENCODE_API_KEY: invalid-version-key-synthetic
+`,
+    { mode: 0o600 },
+  );
+  chmodSync(credentialPath, 0o600);
+  let fetches = 0;
+  const snapshot = await runRoutingProbe({
+    kittoHomePath: join(home, 'kitto'),
+    homeDir: home,
+    piAgentDir: join(home, 'missing-pi'),
+    dshHome,
+    pools: [{ pool: 'opencode-go', upstream: 'opencode-go' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    env: {},
+    fetcher: async () => {
+      fetches += 1;
+      return credentialResponse('opencode-go');
+    },
+  });
+  assert.equal(snapshot.pools['opencode-go'].probeMode, 'missing-credential');
+  assert.equal(snapshot.networkUsed, false);
+  assert.equal(fetches, 0);
+});
+
+test('probe rejects Pi and DSH credential files with unsafe POSIX permissions', async (t) => {
+  if (process.platform === 'win32') return;
+  const cases = [
+    { source: 'pi', secret: 'unsafe-pi-key-synthetic' },
+    { source: 'dsh', secret: 'unsafe-dsh-key-synthetic' },
+  ] as const;
+  for (const item of cases) {
+    const home = temporaryHome(t);
+    const directory = join(home, item.source === 'pi' ? 'pi-agent' : 'dsh-home');
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const credentialPath = join(directory, item.source === 'pi' ? 'auth.json' : '.credentials.yaml');
+    const contents =
+      item.source === 'pi' ? JSON.stringify({ openrouter: item.secret }) : `version: 1\nrefs:\n  OPENROUTER_API_KEY: ${item.secret}\n`;
+    writeFileSync(credentialPath, contents, { mode: 0o600 });
+    chmodSync(credentialPath, 0o644);
+    assert.notEqual(statSync(credentialPath).mode & 0o077, 0);
+    let fetches = 0;
+    const snapshot = await runRoutingProbe({
+      kittoHomePath: join(home, 'kitto'),
+      homeDir: home,
+      ...(item.source === 'pi' ? { piAgentDir: directory } : { dshHome: directory }),
+      pools: [{ pool: 'openrouter', upstream: 'openrouter' }],
+      allowNetwork: true,
+      writeCache: false,
+      now,
+      env: {},
+      fetcher: async () => {
+        fetches += 1;
+        return Response.json({ data: { limit: 100, limit_remaining: 50 } });
+      },
+    });
+    assert.equal(snapshot.pools.openrouter.probeMode, 'missing-credential');
+    assert.equal(snapshot.networkUsed, false);
+    assert.equal(fetches, 0);
+    assert.equal(JSON.stringify(snapshot).includes(item.secret), false);
+  }
+});
+
+test('Antigravity catalog entries are Google-family subscription models and probe passively', async (t) => {
+  assert.ok(SUPPORTED_UPSTREAMS.includes('antigravity'));
+  const models: Array<readonly [string, string, 0 | 1 | 2]> = [
+    ['gemini-4-neon', 'google/gemini-4-neon', 2],
+    ['gemini-4-hydrogen', 'google/gemini-4-hydrogen', 1],
+    ['gemini-3.8-flash', 'google/gemini-3.8-flash', 0],
+  ];
+  for (const [model, canonicalId, tier] of models) {
+    const entry = lookupBuiltinRoute('antigravity', model);
+    assert.ok(entry);
+    assert.equal(entry.canonicalId, canonicalId);
+    assert.equal(entry.family, 'google');
+    assert.equal(entry.tier, tier);
+    assert.deepEqual(entry.capabilities, { tools: true, reasoning: true, vision: true });
+    assert.deepEqual(entry.pricing.base, [0, 0, 0]);
+    assert.deepEqual(entry.pricing.long, [0, 0, 0]);
+  }
+  let fetches = 0;
+  const snapshot = await runRoutingProbe({
+    kittoHomePath: temporaryHome(t),
+    pools: [{ pool: 'antigravity', upstream: 'antigravity' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    env: {},
+    fetcher: async () => {
+      fetches += 1;
+      return Response.json({});
+    },
+  });
+  assert.equal(fetches, 0);
+  assert.equal(snapshot.networkUsed, false);
+  assert.equal(snapshot.pools.antigravity.probeMode, 'passive-only');
+  assert.equal(snapshot.pools.antigravity.health.available, true);
 });

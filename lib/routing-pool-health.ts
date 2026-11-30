@@ -29,6 +29,7 @@ export interface PoolHealthRecord {
   schema: 1;
   pool: string;
   upstream: UpstreamId;
+  model?: string;
   status: PoolHealthStatus;
   updatedAt: string;
   observedAt: string;
@@ -43,6 +44,7 @@ export interface PoolHealthRecord {
 export interface EffectivePoolHealth {
   pool: string;
   upstream: UpstreamId;
+  model?: string;
   status: PoolHealthStatus;
   available: boolean;
   tight: boolean;
@@ -57,6 +59,7 @@ export interface EffectivePoolHealth {
 export interface PoolFailureInput {
   pool: string;
   upstream: UpstreamId;
+  model?: string;
   kind: FailureKind;
   window?: QuotaWindowKind;
   resetsAt?: string;
@@ -77,8 +80,8 @@ export interface PoolProbeResultInput {
 export interface PoolHealthStore {
   recordFailure(input: PoolFailureInput, now?: number): PoolHealthRecord;
   recordProbeResult(input: PoolProbeResultInput, now?: number): PoolHealthRecord;
-  clearPool(pool: string, upstream: UpstreamId, reason?: string, now?: number): PoolHealthRecord;
-  getEffective(pool: string, upstream: UpstreamId, now?: number): EffectivePoolHealth;
+  clearPool(pool: string, upstream: UpstreamId, reason?: string, now?: number, model?: string): PoolHealthRecord;
+  getEffective(pool: string, upstream: UpstreamId, now?: number, model?: string): EffectivePoolHealth;
   listAll(now?: number): EffectivePoolHealth[];
 }
 
@@ -92,9 +95,11 @@ const CLOCK_SKEW_MS = 60_000;
 const CACHE_TTL_MS = 300_000;
 const POOL_FILE = /^pool-[0-9a-f]{64}\.json$/;
 
-export function poolHealthKey(upstream: UpstreamId, pool: string): string {
-  if (!isSupportedUpstream(upstream) || !routeId(pool)) throw new Error('Unverified pool identity.');
-  return createHash('sha256').update(`${upstream}\0${pool}`).digest('hex');
+export function poolHealthKey(upstream: UpstreamId, pool: string, model?: string): string {
+  if (!isSupportedUpstream(upstream) || !routeId(pool) || (model !== undefined && !routeId(model)))
+    throw new Error('Unverified pool identity.');
+  const identity = model === undefined ? `${upstream}\0${pool}` : `${upstream}\0${pool}\0model\0${model}`;
+  return createHash('sha256').update(identity).digest('hex');
 }
 
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT';
@@ -115,9 +120,10 @@ const validWindow = (value: unknown): value is QuotaWindowKind =>
 const validFailureKind = (value: unknown): value is FailureKind =>
   typeof value === 'string' && (FAILURE_KINDS as readonly string[]).includes(value);
 
-const noRecord = (pool: string, upstream: UpstreamId): EffectivePoolHealth => ({
+const noRecord = (pool: string, upstream: UpstreamId, model?: string): EffectivePoolHealth => ({
   pool,
   upstream,
+  ...(model !== undefined && { model }),
   status: 'healthy',
   available: true,
   tight: false,
@@ -125,9 +131,10 @@ const noRecord = (pool: string, upstream: UpstreamId): EffectivePoolHealth => ({
   reason: 'no-recorded-issues',
 });
 
-const invalidState = (pool: string, upstream: UpstreamId): EffectivePoolHealth => ({
+const invalidState = (pool: string, upstream: UpstreamId, model?: string): EffectivePoolHealth => ({
   pool,
   upstream,
+  ...(model !== undefined && { model }),
   status: 'needs-reprobe',
   available: false,
   tight: false,
@@ -249,6 +256,7 @@ function parseRecord(raw: unknown): PoolHealthRecord | null {
   )
     return null;
   if (Object.hasOwn(row, 'failureKind') && !validFailureKind(row.failureKind)) return null;
+  if (Object.hasOwn(row, 'model') && !routeId(row.model)) return null;
   if (Object.hasOwn(row, 'window') && !validWindow(row.window)) return null;
   if (Object.hasOwn(row, 'resetsAt') && !finiteStamp(row.resetsAt)) return null;
   if (
@@ -261,6 +269,7 @@ function parseRecord(raw: unknown): PoolHealthRecord | null {
     schema: 1,
     pool: row.pool,
     upstream: row.upstream,
+    ...(row.model !== undefined && { model: row.model as string }),
     status: status as PoolHealthStatus,
     updatedAt: row.updatedAt,
     observedAt: row.observedAt,
@@ -298,6 +307,7 @@ function evaluate(record: PoolHealthRecord, now: number): EffectivePoolHealth {
   const base = {
     pool: record.pool,
     upstream: record.upstream,
+    ...(record.model !== undefined && { model: record.model }),
     observedAt: record.observedAt,
     source: record.source,
     ...(record.resetsAt !== undefined && { resetsAt: record.resetsAt }),
@@ -340,24 +350,33 @@ function resetStamp(value: unknown): string {
   return iso(time);
 }
 
-function verifiedIdentity(pool: unknown, upstream: unknown): { pool: string; upstream: UpstreamId } {
-  if (!routeId(pool) || !isSupportedUpstream(upstream)) throw new Error('Unverified pool identity.');
-  return { pool, upstream };
+function verifiedIdentity(pool: unknown, upstream: unknown, model?: unknown): { pool: string; upstream: UpstreamId; model?: string } {
+  if (!routeId(pool) || !isSupportedUpstream(upstream) || (model !== undefined && !routeId(model)))
+    throw new Error('Unverified pool identity.');
+  return { pool, upstream, ...(model !== undefined && { model }) };
 }
 
 export function createPoolHealthStore(kittoHomePath: string): PoolHealthStore {
-  const fileName = (upstream: UpstreamId, pool: string): string => `pool-${poolHealthKey(upstream, pool)}.json`;
+  const fileName = (upstream: UpstreamId, pool: string, model?: string): string => `pool-${poolHealthKey(upstream, pool, model)}.json`;
   return {
     recordFailure(input: PoolFailureInput, now: number = Date.now()): PoolHealthRecord {
-      const { pool, upstream } = verifiedIdentity(input.pool, input.upstream);
+      const { pool, upstream, model } = verifiedIdentity(input.pool, input.upstream, input.model);
       const kind = input.kind;
       if (!validFailureKind(kind)) throw new Error('Unsupported pool failure kind.');
       if (input.window !== undefined && !validWindow(input.window)) throw new Error('Unsupported quota window.');
       const observedAt = observation(input.observedAt, now);
       const resetsAt = input.resetsAt === undefined ? undefined : resetStamp(input.resetsAt);
-      return transaction(kittoHomePath, fileName(upstream, pool), (path: string) => {
+      return transaction(kittoHomePath, fileName(upstream, pool, model), (path: string) => {
         const previous = parseRecordQuietly(path);
-        const common = { schema: 1 as const, pool, upstream, updatedAt: iso(now), observedAt, failureKind: kind };
+        const common = {
+          schema: 1 as const,
+          pool,
+          upstream,
+          ...(model !== undefined && { model }),
+          updatedAt: iso(now),
+          observedAt,
+          failureKind: kind,
+        };
         let record: PoolHealthRecord;
         if (kind === 'auth') {
           record = { ...common, status: 'auth-broken', reason: input.reason ?? 'authentication-failed', source: 'report-failure' };
@@ -427,42 +446,44 @@ export function createPoolHealthStore(kittoHomePath: string): PoolHealthStore {
         return record;
       });
     },
-    clearPool(pool: string, upstream: UpstreamId, reason?: string, now: number = Date.now()): PoolHealthRecord {
-      const identity = verifiedIdentity(pool, upstream);
+    clearPool(pool: string, upstream: UpstreamId, reason?: string, now: number = Date.now(), model?: string): PoolHealthRecord {
+      const identity = verifiedIdentity(pool, upstream, model);
       if (!Number.isFinite(now)) throw new Error('Invalid pool health clock.');
       const record: PoolHealthRecord = {
         schema: 1,
         pool: identity.pool,
         upstream: identity.upstream,
+        ...(identity.model !== undefined && { model: identity.model }),
         status: 'healthy',
         updatedAt: iso(now),
         observedAt: iso(now),
         reason: reason ?? 'cleared-by-operator',
         source: 'manual-clear',
       };
-      return transaction(kittoHomePath, fileName(identity.upstream, identity.pool), (path: string) => {
+      return transaction(kittoHomePath, fileName(identity.upstream, identity.pool, identity.model), (path: string) => {
         writePrivate(path, record);
         return record;
       });
     },
-    getEffective(pool: string, upstream: UpstreamId, now: number = Date.now()): EffectivePoolHealth {
-      const identity = verifiedIdentity(pool, upstream);
+    getEffective(pool: string, upstream: UpstreamId, now: number = Date.now(), model?: string): EffectivePoolHealth {
+      const identity = verifiedIdentity(pool, upstream, model);
       let path: string | null;
       try {
-        path = unlockedPath(kittoHomePath, fileName(identity.upstream, identity.pool));
+        path = unlockedPath(kittoHomePath, fileName(identity.upstream, identity.pool, identity.model));
       } catch {
-        return invalidState(identity.pool, identity.upstream);
+        return invalidState(identity.pool, identity.upstream, identity.model);
       }
-      if (!path) return noRecord(identity.pool, identity.upstream);
+      if (!path) return noRecord(identity.pool, identity.upstream, identity.model);
       let record: PoolHealthRecord | null;
       try {
         record = readRecordFile(path);
       } catch {
-        return invalidState(identity.pool, identity.upstream);
+        return invalidState(identity.pool, identity.upstream, identity.model);
       }
-      if (!record) return noRecord(identity.pool, identity.upstream);
-      if (record.pool !== identity.pool || record.upstream !== identity.upstream) return invalidState(identity.pool, identity.upstream);
-      if (timestamp(record.observedAt) > now + CLOCK_SKEW_MS) return invalidState(identity.pool, identity.upstream);
+      if (!record) return noRecord(identity.pool, identity.upstream, identity.model);
+      if (record.pool !== identity.pool || record.upstream !== identity.upstream || record.model !== identity.model)
+        return invalidState(identity.pool, identity.upstream, identity.model);
+      if (timestamp(record.observedAt) > now + CLOCK_SKEW_MS) return invalidState(identity.pool, identity.upstream, identity.model);
       return evaluate(record, now);
     },
     listAll(now: number = Date.now()): EffectivePoolHealth[] {
@@ -478,9 +499,15 @@ export function createPoolHealthStore(kittoHomePath: string): PoolHealthStore {
       for (const name of names) {
         const record = parseRecordQuietly(join(root, name));
         if (!record) continue;
-        rows.push(timestamp(record.observedAt) > now + CLOCK_SKEW_MS ? invalidState(record.pool, record.upstream) : evaluate(record, now));
+        rows.push(
+          timestamp(record.observedAt) > now + CLOCK_SKEW_MS
+            ? invalidState(record.pool, record.upstream, record.model)
+            : evaluate(record, now),
+        );
       }
-      return rows.sort((a, b) => a.pool.localeCompare(b.pool) || a.upstream.localeCompare(b.upstream));
+      return rows.sort(
+        (a, b) => a.pool.localeCompare(b.pool) || a.upstream.localeCompare(b.upstream) || (a.model ?? '').localeCompare(b.model ?? ''),
+      );
     },
   };
 }

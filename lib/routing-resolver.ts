@@ -4,6 +4,7 @@ import { lookupBuiltinRoute, lookupCanonicalModel, parseCanonicalIdentity } from
 import { routeId, routeKey } from './routing-policy.ts';
 import type { LocalRoutingOverrides, ModelPricing, ModelTier } from './routing-catalog.ts';
 import type { PricingLabel, PricingWindowEvaluation } from './routing-pricing.ts';
+import type { EffectivePoolHealth } from './routing-pool-health.ts';
 import type { ProbeSnapshot, PoolProbeEntry } from './routing-probe.ts';
 import type { PlanChoice, PlanInput, PlanQuestion, PlanRole } from './task-route-plan.ts';
 import type { HostRoute, RouteRef, RouteSelection } from '../types/kitto.d.ts';
@@ -239,6 +240,22 @@ function canonicalInfo(route: HostRoute): CanonicalInfo {
     premium: entry?.premium ?? route.premium === true,
     pricing: entry?.pricing ?? null,
   };
+}
+
+function modelHealthFor(route: HostRoute, info: CanonicalInfo, entry: PoolProbeEntry | null): EffectivePoolHealth | null {
+  const models = entry?.modelHealth;
+  if (!models) return null;
+  const identities = [
+    route.model,
+    `${route.provider}/${route.model}`,
+    `${route.upstream ?? route.provider}/${route.model}`,
+    info.canonicalModel ?? '',
+  ];
+  for (const identity of identities) {
+    const health = identity ? models[identity] : undefined;
+    if (health) return health;
+  }
+  return null;
 }
 
 interface Candidate {
@@ -513,6 +530,14 @@ export function resolveTaskRoutes(
         else if (health.status === 'held-outage') reject('pool-held-outage');
         else if (health.status === 'held-quota') reject(`pool-held-quota:${health.window ?? 'unknown'}`);
         else reject('pool-unavailable');
+        continue;
+      }
+
+      const modelHealth = modelHealthFor(route, info, entry);
+      if (modelHealth?.available === false) {
+        const reason = `model-held:${route.model}`;
+        reject(reason);
+        row.trace.push(reason);
         continue;
       }
       if (route.billing === 'go-included') {
