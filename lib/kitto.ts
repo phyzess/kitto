@@ -12,7 +12,15 @@ import { printMcpParity } from './parity.ts';
 import { desktopProfileNotice, isDesktopProfile, probeDesktopProfile, reportDesktopProbe, validateDshProfile } from './dsh-profile.ts';
 import { versionReport } from './versions.ts';
 import type { ToolNodePlan } from './tool-node.ts';
-import { applyLauncherRemoval, applyToolNode, describeToolNode, launcherPath, planLauncherRemoval, planToolNode } from './tool-node.ts';
+import {
+  applyLauncherRemoval,
+  applyToolNode,
+  describeToolNode,
+  launcherPath,
+  planLauncherRemoval,
+  planToolNode,
+  toolNodeStatus,
+} from './tool-node.ts';
 
 import { hosts, pnpmVersion } from './host-pins.ts';
 import { hostsCommand } from './hosts.ts';
@@ -961,6 +969,9 @@ export async function maintain(args: string[]): Promise<void> {
         2,
       ),
     );
+    const toolStatus = await toolNodeStatus(state);
+    console.log(`tool-node ${toolStatus.state}: ${toolStatus.target}`);
+    if (toolStatus.remediation) console.log(`tool-node remediation: ${toolStatus.remediation}`);
     await configurationPlan(state);
     for (const tool of await dependencyPlan(state))
       console.log(`dependency ${tool.available ? 'available' : 'missing'}: ${tool.name} (${tool.reason})`);

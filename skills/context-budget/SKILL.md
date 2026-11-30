@@ -51,6 +51,7 @@ DSH 的会话日志是唯一事实来源，`assistant/message` 记录里带 `usa
 
 ## handoff 模板
 
+先运行 `~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/handoff.ts --dir <repo> --ticket <id> --goal "<目标>" --verify "<命令>" --out <路径>`，让分支、HEAD 和工作树事实由脚本填入。
 写到 `$DSH_HOME/handoffs/<工单>-<日期>.md`，或项目自己约定的位置：
 
 ```md

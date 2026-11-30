@@ -16,6 +16,7 @@ import {
   planLauncherRemoval,
   planToolNode,
   resolveToolNode,
+  toolNodeStatus,
 } from '../lib/tool-node.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -180,4 +181,44 @@ test('every command in skill text that runs Kitto-shipped Node code goes through
   const kitto = readFileSync(join(root, 'integration/skills/kitto/SKILL.md'), 'utf8');
   assert.match(kitto, /^KITTO_NODE KITTO_RUNNER status$/m);
   assert.match(kitto, /^KITTO_NODE KITTO_CLI route --help$/m);
+});
+
+test('toolNodeStatus reports launcher drift without writing', async (t) => {
+  const temp = scratch(t);
+  const agentsHome = join(temp, '.agents');
+  const state = partialState({ agentsHome });
+  const missing = await toolNodeStatus(state);
+  assert.equal(missing.state, 'missing');
+  assert.match(missing.remediation ?? '', /kitto sync|kitto setup/);
+
+  const toolNode: NonNullable<State['toolNode']> = { path: process.execPath, version: process.versions.node, source: 'execPath' };
+  const plan = await planToolNode(state, toolNode);
+  await applyToolNode(state, plan);
+  const ready = await toolNodeStatus(state);
+  assert.equal(ready.state, 'ready');
+  assert.equal(ready.target, plan.target);
+
+  state.toolNode = { ...toolNode, path: join(temp, 'deleted-node') };
+  const deleted = await toolNodeStatus(state);
+  assert.equal(deleted.state, 'stale');
+  assert.match(deleted.remediation ?? '', /kitto sync|kitto setup/);
+
+  const nonExecutable = join(temp, 'non-executable-node');
+  writeFileSync(nonExecutable, '#!/bin/sh\n');
+  chmodSync(nonExecutable, 0o644);
+  state.toolNode = { ...toolNode, path: nonExecutable };
+  const nonExecutableStatus = await toolNodeStatus(state);
+  assert.equal(nonExecutableStatus.state, 'stale');
+  assert.match(nonExecutableStatus.remediation ?? '', /kitto sync|kitto setup/);
+  state.toolNode = toolNode;
+  writeFileSync(plan.target, `${plan.content}# local edit\n`);
+  const stale = await toolNodeStatus(state);
+  assert.equal(stale.state, 'stale');
+  assert.match(stale.remediation ?? '', /kitto sync|kitto setup/);
+
+  const foreignAgentsHome = join(temp, 'foreign-agents');
+  mkdirSync(join(foreignAgentsHome, 'bin'), { recursive: true });
+  writeFileSync(join(foreignAgentsHome, 'bin', 'kitto-node'), '#!/bin/sh\necho mine\n', { mode: 0o755 });
+  const unmanaged = await toolNodeStatus(partialState({ agentsHome: foreignAgentsHome }));
+  assert.equal(unmanaged.state, 'unmanaged');
 });

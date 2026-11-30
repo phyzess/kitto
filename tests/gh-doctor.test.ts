@@ -188,6 +188,7 @@ test('oauth token with repo and project scopes passes all probes', (t) => {
   assert.equal(report.checks.checks.ok, true);
   assert.equal(report.checks.project.ok, true);
   assert.deepEqual(report.remediation, []);
+  assert.equal(report.advisories?.prEditWorkaround, undefined);
 
   const humanRes = f.run(args);
   assert.equal(humanRes.status, 0);
@@ -461,4 +462,26 @@ test('projectV2 null without auth errors reports project_not_found', (t) => {
   const report = JSON.parse(res.stdout);
   assert.equal(report.diagnosis, 'project_not_found');
   assert.equal(report.checks.project.code, 'project_not_found');
+});
+
+test('repo diagnosis keeps its code and reports the classic Projects PR edit workaround', (t) => {
+  const f = fixture(t, {
+    version: { status: 0, stdout: 'gh version legacy-build\n' },
+    authStatus: {
+      status: 0,
+      stdout: 'github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Token: gho_****\n',
+    },
+    user: httpReply(200, { login: 'octocat' }),
+    repo: httpReply(403, {
+      message: 'GraphQL: Projects (classic) is being deprecated ... (repository.pullRequest.projectCards)',
+    }),
+  });
+
+  const res = f.run(['--repo', 'octocat/example', '--json']);
+  assert.equal(res.status, 1);
+  const report = JSON.parse(res.stdout);
+  assert.equal(report.diagnosis, 'repo_forbidden');
+  assert.equal(report.checks.repo.code, 'repo_forbidden');
+  assert.match(report.advisories.prEditWorkaround, /gh api -X PATCH repos\/octocat\/example\/pulls\/<number> -F body=@<file>/);
+  assert.match(report.advisories.prEditWorkaround, /upgrade gh/);
 });
