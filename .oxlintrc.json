@@ -7,5 +7,5 @@
     "no-unused-vars": ["error", { "ignoreRestSiblings": true }]
   },
   "overrides": [{ "files": ["tests/**"], "rules": { "getter-return": "off" } }],
-  "ignorePatterns": ["node_modules", "config", "skills", ".agents"]
+  "ignorePatterns": ["node_modules", "config", ".agents"]
 }
