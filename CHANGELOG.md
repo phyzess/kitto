@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Docs: rewrite `README.md` with capability overview, CLI quick reference, and complete doc navigation.
 - Tests: add `scripts/rule-eval.ts` for deterministic scratch-home rule scenarios with stub-call and output assertions.
 - Orchestration: add a deterministic headless Pi/Codex worker launcher and fast unit/integration test commands.
 - Rules: trim duplicated shared and DSH prompt guidance while preserving hard gates and trigger wording.
