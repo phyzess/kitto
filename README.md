@@ -18,10 +18,11 @@ Kitto 把一套统一的工作规则、确定性 skills 和自适应模型路由
 
 前提：本机已安装 **Node.js 26+** 和 **Git**。
 
-### 1. 新机器首次安装
+### 1. 安装与首次配置
 
 ```bash
-npx --yes @phyzess/kitto@latest setup
+npm install -g @phyzess/kitto
+kitto setup
 ```
 
 按向导提示操作：用 ↑↓ 移动、空格勾选宿主（Pi / Codex / DSH）、Enter 确认。
@@ -30,24 +31,24 @@ npx --yes @phyzess/kitto@latest setup
 - **从源码安装**：已有源码时在根目录运行 `./setup.sh --source .`；已完成过 setup 的机器直接 `./setup.sh` 会复用 `state.json` 中记录的配置源。
 - **首次生效注意**：Codex 需在 `/hooks` 中信任 Kitto 的 SessionStart hook；正在运行的 DSH 非 Desktop 服务需重启对应 profile；宿主登录与私有 MCP 凭据由本机账号自行管理。
 
-### 2. 跨机器同步配置
+### 2. 跨机器同步与升级 Kitto
 
 在配置仓库修改、提交并推送后，到另一台机器执行：
 
 ```bash
-npx --yes @phyzess/kitto@latest update          # 预览变更，不写入
-npx --yes @phyzess/kitto@latest update --apply  # 拉取配置、刷新 runtime 并部署
+kitto update          # 预览变更，不写入
+kitto update --apply  # 拉取配置、刷新 runtime 并部署
 ```
 
-也可以在 agent 会话里直接说「用 Kitto 检查并同步配置」。
+升级 Kitto 本体时，先用 npm 升级全局包再刷新部署：`npm install -g @phyzess/kitto@latest && kitto update --apply`。也可以在 agent 会话里直接说「用 Kitto 检查并同步配置」。
 
 ### 3. 升级宿主 CLI（显式、只升到基线）
 
-`update` 不会自动升级 Pi / Codex / DSH；宿主升级通过独立命令显式执行，默认只升到 Kitto 已验证基线：
+`kitto update` 不会自动升级 Pi / Codex / DSH；宿主升级通过独立命令显式执行，默认只升到 Kitto 已验证基线：
 
 ```bash
-npx --yes @phyzess/kitto@latest hosts          # 查看当前版本、Kitto 基线与升级命令
-npx --yes @phyzess/kitto@latest hosts --apply  # 将低于基线的已选宿主升到基线
+kitto hosts          # 查看当前版本、Kitto 基线与升级命令
+kitto hosts --apply  # 将低于基线的已选宿主升到基线
 ```
 
 可用 `--host NAME` 限定单个宿主，`--version X.Y.Z` 显式覆盖版本（非基线版本会提示未经验证）。升级后重启宿主生效。
@@ -63,8 +64,6 @@ npx --yes @phyzess/kitto@latest hosts --apply  # 将低于基线的已选宿主�
 | `kitto deps` / `kitto versions` | 检查 skills/MCP 依赖的本机可执行文件与工具版本 |
 | `kitto route probe` / `resolve` | 采集池健康与价格窗口快照，并按角色/层级/宿主解析推荐路由 |
 | `kitto worktree` | 盘点、预览或管理任务级 Git worktree |
-
-> 未全局安装时，把上面命令里的 `kitto` 替换为 `npx --yes @phyzess/kitto@latest` 即可。
 
 ## 规则与工作区分层
 
@@ -86,7 +85,7 @@ DSH Desktop 独占 `desktop` 配置档。当前 v1 支持部署全局 `AGENTS.md
 先启动一次 Desktop 初始化 profile，完全退出 App 后运行：
 
 ```bash
-npx --yes @phyzess/kitto@latest setup --agents dsh --dsh-profile desktop
+kitto setup --agents dsh --dsh-profile desktop
 ```
 
 重新打开 Desktop 即可生效。需要完整 bundle、scoped 规则或 MCP 同步请改用 `--dsh-profile web`（切换 profile 前先执行维护 skill 的 `maintain remove --apply`）。详见 [使用指南](docs/usage.md#dsh-desktop-配置档v1仅全局规则与-skills) 与 [DSH Desktop roadmap](docs/roadmap.md)。

@@ -4,7 +4,7 @@
 
 ## 一次设置，自动发现之后新建的工作区
 
-在终端运行 `npx --yes @phyzess/kitto@latest setup`（已有源码时在源码根目录运行 `./setup.sh --source .`；本机已 setup 过则直接 `./setup.sh` 复用 state 中的配置源）。选择宿主、配置来源和可选依赖，在「工作区父目录」填入存放工作区的目录，例如 `/home/dsh/workspaces`。服务端和终端使用不同账号时，在向导中选择检测到的 DSH 系统服务。每个账号有自己的全局配置目录。要让终端和 DSH 服务读取同一份工作区文件，两边应使用相同的工作区绝对路径，并能读取其中的文件。`--dry-run` 只预览 Kitto setup 的计划，不写盘；旧版 Pi 的 `sync.sh` 预览路径已移除。
+先全局安装 `npm install -g @phyzess/kitto`，再在终端运行 `kitto setup`（已有源码时在源码根目录运行 `./setup.sh --source .`；本机已 setup 过则直接 `./setup.sh` 复用 state 中的配置源）。选择宿主、配置来源和可选依赖，在「工作区父目录」填入存放工作区的目录，例如 `/home/dsh/workspaces`。服务端和终端使用不同账号时，在向导中选择检测到的 DSH 系统服务。每个账号有自己的全局配置目录。要让终端和 DSH 服务读取同一份工作区文件，两边应使用相同的工作区绝对路径，并能读取其中的文件。`--dry-run` 只预览 Kitto setup 的计划，不写盘；旧版 Pi 的 `sync.sh` 预览路径已移除。
 
 ```text
 /home/dsh/workspaces/
@@ -69,7 +69,7 @@ DSH 的 `workspaceRegistry.archivedSessionIds` 是待查事实的持久化来源
 
 ## 共享工作区
 
-如果只需登记一个已有工作区，运行 `npx --yes @phyzess/kitto setup --workspace /path/to/workspace`。目录可以已经有多个独立 Git 仓库。Kitto 会保留已有的规则与 skill，创建缺少的目录和规则文件，并为当前账号能运行的宿主安装适配器。加 `--dry-run` 可以预览，`--agents pi,codex` 可选定宿主。
+如果只需登记一个已有工作区，运行 `kitto setup --workspace /path/to/workspace`。目录可以已经有多个独立 Git 仓库。Kitto 会保留已有的规则与 skill，创建缺少的目录和规则文件，并为当前账号能运行的宿主安装适配器。加 `--dry-run` 可以预览，`--agents pi,codex` 可选定宿主。
 
 ```text
 workspace/
@@ -101,7 +101,7 @@ description: 审查当前仓库的代码修改。
 如果 Pi、Codex 在当前账号下运行，DSH Web 则由另一账号的 Linux systemd 系统服务启动，可以在有权限的 root 终端指定服务一次：
 
 ```bash
-npx --yes @phyzess/kitto setup --workspace /home/dsh/workspace --dsh-service dsh.service
+kitto setup --workspace /home/dsh/workspace --dsh-service dsh.service
 ```
 
 这会把同一工作区登记到两个账号。服务账号需要能访问工作区，命令从正在运行的服务取得宿主环境。正式应用后，在合适的时候重启该服务，再在 Web 中选 repo。每个项目继续使用同一套工作区文件。
@@ -115,7 +115,7 @@ DeepSeek Harness Desktop 独占 `desktop` 配置档：npm 版 `dsh` CLI 会拒�
 3. 运行（向导里输入配置档时直接填 `desktop` 也可以）：
 
    ```bash
-   npx --yes @phyzess/kitto setup --agents dsh --dsh-profile desktop
+   kitto setup --agents dsh --dsh-profile desktop
    ```
 
 4. 重新打开 Desktop，加载 `$DSH_HOME/AGENTS.md`、`$DSH_HOME/skills` 和共享的 `~/.agents/skills`。
@@ -144,11 +144,11 @@ Desktop 的深度支持（受控写 `profiles/desktop/cordis.patch.yml` 中的 K
 `setup` 只会把 global、工作区和父目录登记到 Kitto 数据目录的 `scopes.json`（默认 `~/.local/share/kitto/scopes.json`）。下面的命令只读写这份登记，不安装或修改宿主：
 
 ```bash
-npx --yes @phyzess/kitto scope list
-npx --yes @phyzess/kitto scope list --json
-npx --yes @phyzess/kitto scope remove --global
-npx --yes @phyzess/kitto scope remove --workspace /path/to/workspace
-npx --yes @phyzess/kitto scope remove --workspace-parent /path/to/workspaces
+kitto scope list
+kitto scope list --json
+kitto scope remove --global
+kitto scope remove --workspace /path/to/workspace
+kitto scope remove --workspace-parent /path/to/workspaces
 ```
 
 `scope list` 只读；文件不存在时按空登记处理，不会创建文件。`--json` 输出 `version`、`global`、`workspaces`、`workspaceParents`，并保留文件中的未知顶层字段，方便脚本读取。
@@ -257,9 +257,11 @@ Pi 适配器是 Kitto 进程内的 JavaScript 模块（`lib/pi-adapter.ts`），
 在第一台机器上，告诉 Kitto 这次修改适用于哪些机器和 agent。检查配置仓库中的差异，提交并推送。到第二台机器，用一条命令更新配置源、已安装的 Kitto 程序和部署：
 
 ```bash
-npx --yes @phyzess/kitto@latest update          # 预览：远端提交、runtime 与部署计划，不写入
-npx --yes @phyzess/kitto@latest update --apply  # 拉取配置、刷新 runtime、部署
+kitto update          # 预览：远端提交、runtime 与部署计划，不写入
+kitto update --apply  # 拉取配置、刷新 runtime、部署
 ```
+
+需要同时升级 Kitto 本体时，先运行 `npm install -g @phyzess/kitto@latest`，再执行 `kitto update --apply`。
 
 `update` 默认只预览（`--check` 是同一预览的显式写法），不写任何文件；`--apply` 依次做三件事：
 
@@ -278,10 +280,10 @@ Kitto 要求 Node 26+。agent 在项目目录里直接运行 `node` 时，mise/n
 `update` 不会升级 Pi、Codex 或 DSH 的宿主 CLI，也不会在后台检查新版本。宿主升级是单独、显式的动作，目标只取 Kitto 已验证的基线（即代码中的 `hosts[name].version`），不追 npm `latest`，也不使用 `npx` 临时运行：
 
 ```bash
-npx --yes @phyzess/kitto@latest hosts          # 只读：当前版本、Kitto 基线、原生升级命令
-npx --yes @phyzess/kitto@latest hosts --check  # 同上，显式写法
-npx --yes @phyzess/kitto@latest hosts --apply  # 只把低于基线的已选宿主升到基线
-npx --yes @phyzess/kitto@latest hosts --host codex --version 0.170.0 --apply
+kitto hosts          # 只读：当前版本、Kitto 基线、原生升级命令
+kitto hosts --check  # 同上，显式写法
+kitto hosts --apply  # 只把低于基线的已选宿主升到基线
+kitto hosts --host codex --version 0.170.0 --apply
 ```
 
 `kitto hosts` 只处理 `state.json` 中已选的宿主，逐行显示当前 `--version`、Kitto 基线 `hosts[name].version` 和对应的原生管理命令。`--check`（默认行为）只读：不写宿主、不写 Kitto 状态；`--apply` 才执行 `npm install --global <包>@<版本>`。Pi 和 Codex 安装各自的 npm 全局包；DSH 安装 `@deepseek-ai/dsh@<基线>`，基线是 prerelease 时保留精确版本（例如 `0.2.2-rc.2`），不会替换成 `next` 或 `latest`。
@@ -367,5 +369,6 @@ kitto maintain state-rollback --apply    # 把 state.json 写回 schema 1，并�
 需要让某台机器复现这一版时，可以把程序和配置都固定到该版本：
 
 ```bash
-npx --yes @phyzess/kitto@0.2.1 setup --ref v0.2.1
+npm install -g @phyzess/kitto@0.2.1
+kitto setup --ref v0.2.1
 ```
