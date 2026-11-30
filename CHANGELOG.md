@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- CLI: expose `status`, `sync`, `deps`, `versions`, `export`, `remove`, `recover`, `state-rollback`, and `maintain` as top-level `kitto` commands and update `kitto --help` with adaptive routing subcommands.
 - Docs: switch CLI installation and usage examples from `npx --yes @phyzess/kitto@latest` to global `npm install -g @phyzess/kitto` and direct `kitto` commands.
 
 ## 0.8.0
