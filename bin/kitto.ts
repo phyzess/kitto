@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs';
 import { mkdir, realpath, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { allowStaleLockBreak, setup, parseOptions, update } from '../lib/kitto.ts';
+import { allowStaleLockBreak, maintain, parseOptions, setup, update } from '../lib/kitto.ts';
 import { worktreeCommand } from '../lib/worktree-audit.ts';
 import { hostsCommand } from '../lib/hosts.ts';
 import { readScopeRegistry, scopeHome, writeScopeRegistry, type ScopeRegistry } from '../lib/scopes.ts';
@@ -21,6 +21,14 @@ const help = `Kitto — portable personal agent configuration
               [--require-baseline]
               [--include-private|--no-include-private]
               [--routing-boundary personal|company|custom|skip] [--routing-routes PROVIDER/MODEL,...]
+  kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--no-cache] [--json]
+                               Collect zero-inference pool health and UTC pricing window evidence
+  kitto route resolve --input FILE | --role ROLE --tier T0|T1|T2 --host pi|codex|dsh [--exclude-family FAMILY]
+                               Resolve routes from probe evidence and local policy
+  kitto route report-failure --pool POOL --upstream UPSTREAM [--model MODEL] --kind quota|rate_limit|outage|auth
+                               Record a pool or model failure in the local health ledger
+  kitto route clear-pool --pool POOL --upstream UPSTREAM [--model MODEL]
+                               Clear a recorded failure hold from the local health ledger
   kitto route plan|check --input FILE
                                Offline task route planning and approval checks
   kitto route permit|record-quota|release-pool --input FILE --operator
@@ -35,6 +43,15 @@ const help = `Kitto — portable personal agent configuration
                                       Preview (the default; --check makes it explicit) or apply:
                                       fetch and fast-forward the configuration source, refresh the
                                       installed runtime copy, then deploy configuration, skills and MCP
+  kitto status                        Show deployed state, kitto-node launcher health and CodeGraph indexes
+  kitto sync [--apply]                Preview or apply local configuration, skills and MCP deployment
+  kitto deps [--apply]                Check or install missing skill and MCP executables
+  kitto versions [--online]           Inspect local (or online with --online) tool versions
+  kitto export [--apply]              Preview or export Pi configuration back to the source repository
+  kitto remove [--apply]              Preview or remove Kitto host integration
+  kitto recover [--apply]             Preview or restore the last working Kitto runtime
+  kitto state-rollback [--apply]      Preview or roll back state.json from schema 2 to schema 1
+  kitto maintain <operation> [flags]  Run any maintenance operation explicitly (same as top-level commands)
   kitto hosts [--check|--apply] [--host NAME] [--version VERSION]
                                       List selected host CLIs, their Kitto-validated baselines and the
                                       exact native-manager command. --check (the default) is read-only;
@@ -196,6 +213,8 @@ async function scopeCommand(args: string[]): Promise<void> {
   throw new Error(`Unknown scope command: ${operation}. Use kitto scope --help.`);
 }
 
+const MAINTAIN_COMMANDS = new Set(['status', 'versions', 'sync', 'export', 'deps', 'recover', 'remove', 'state-rollback']);
+
 try {
   const [command, ...args] = process.argv.slice(2);
   if (['setup', 'update'].includes(command) && args.includes('--break-lock')) {
@@ -224,6 +243,12 @@ try {
   } else if (command === 'hosts') {
     if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) console.log(help);
     else await hostsCommand(args);
+  } else if (MAINTAIN_COMMANDS.has(command)) {
+    if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) console.log(help);
+    else await maintain([command, ...args]);
+  } else if (command === 'maintain') {
+    if (!args.length || (args.length === 1 && (args[0] === '--help' || args[0] === '-h'))) console.log(help);
+    else await maintain(args);
   } else if (command === 'setup') {
     if ((args.length === 0 && process.stdin.isTTY && process.stdout.isTTY) || (args.length === 1 && args[0] === '--interactive')) {
       const { runWizard } = await import('../lib/setup-wizard.ts');
