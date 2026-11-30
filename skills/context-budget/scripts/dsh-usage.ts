@@ -1,10 +1,60 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import type { Dirent } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-const MODELS = {
+type ModelPrice = { at: number; base: number[]; long: number[] };
+type Options = {
+  limit: number;
+  prices: Record<string, ModelPrice>;
+  home?: string;
+  project?: string;
+  days?: number;
+  json?: boolean;
+};
+type SessionFile = { id: string; file: string };
+type SessionRecord = {
+  type?: unknown;
+  time?: unknown;
+  cwd?: unknown;
+  parentSession?: unknown;
+  delegationDepth?: unknown;
+  createdAt?: unknown;
+  data?: {
+    usage?: unknown;
+    message?: { source?: { provider?: unknown; model?: unknown } };
+    title?: unknown;
+    label?: unknown;
+  };
+};
+type Usage = { time: number; provider: string; model: string; input: number; cacheRead: number; output: number };
+type Session = {
+  usage: Usage[];
+  meta: { cwd?: string; parent?: string; depth: number; created?: number } | null;
+  title: string | null;
+  label: string | null | undefined;
+  malformedLines: number;
+  truncatedTails: number;
+};
+type UsageTotals = { requests: number; cacheRead: number; output: number; cost: number };
+type DayTotals = UsageTotals & { sessions: Set<string> };
+type ModelTotals = DayTotals & { input: number };
+type ProjectTotals = UsageTotals & { sessions: number; input: number };
+type SessionTotals = UsageTotals & {
+  id: string;
+  cwd: string;
+  model: Set<string>;
+  input: number;
+  promptSizes: number[];
+  parent: string | undefined;
+  depth: number;
+  created: number;
+  title: string;
+};
+
+const MODELS: Record<string, ModelPrice> = {
   'openai-codex/gpt-6.2-sol': { at: 272_000, base: [2, 0.1, 10], long: [4, 0.2, 15] },
   'openai-codex/gpt-6.2-astra': { at: 272_000, base: [2.4, 0.12, 12], long: [4.8, 0.24, 24] },
   'deepseek-official/deepseek-flash': { at: Infinity, base: [0.225, 0.0045, 0.9], long: [0.225, 0.0045, 0.9] },
@@ -24,13 +74,13 @@ const USAGE = `Usage: dsh-usage.ts [--home DIR] [--project PREFIX] [--days N] [-
 
 Exit codes: 0 complete, 1 partial (recoverable usage reported), 2 fatal.`;
 
-function fail(message) {
+function fail(message: string): never {
   console.error(`dsh-usage: ${message}`);
   process.exit(2);
 }
 
-function parseArgs(argv) {
-  const opts = { limit: 10, prices: { ...MODELS } };
+function parseArgs(argv: string[]) {
+  const opts: Options = { limit: 10, prices: { ...MODELS } };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const next = () => {
@@ -53,7 +103,7 @@ function parseArgs(argv) {
   return opts;
 }
 
-function parsePrice(spec) {
+function parsePrice(spec: string): Record<string, ModelPrice> {
   const at = spec.lastIndexOf('@');
   const threshold = at === -1 ? Infinity : Number(spec.slice(at + 1));
   const body = at === -1 ? spec : spec.slice(0, at);
@@ -70,13 +120,13 @@ function parsePrice(spec) {
   return { [body.slice(0, eq)]: { at: threshold, base, long } };
 }
 
-async function listSessionFiles(sessionsRoot) {
-  const files = [];
-  let projects;
+async function listSessionFiles(sessionsRoot: string) {
+  const files: SessionFile[] = [];
+  let projects: Dirent[];
   try {
     projects = await readdir(sessionsRoot, { withFileTypes: true });
   } catch (error) {
-    if (error.code === 'ENOENT') return files;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return files;
     throw error;
   }
   for (const project of projects) {
@@ -89,7 +139,7 @@ async function listSessionFiles(sessionsRoot) {
       try {
         if ((await stat(file)).isFile()) files.push({ id: session.name, file });
       } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
   }
@@ -97,20 +147,22 @@ async function listSessionFiles(sessionsRoot) {
 }
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const isTimestamp = (value) => Number.isFinite(value) && Number.isFinite(new Date(value).getTime());
-const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-const isString = (value) => typeof value === 'string';
-const isTokenCount = (value) => Number.isFinite(value) && value >= 0;
-const isDepth = (value) => Number.isSafeInteger(value) && value >= 0;
-const isOptional = (value, validate) => value === undefined || validate(value);
+const isTimestamp = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && Number.isFinite(new Date(value).getTime());
+const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isString = (value: unknown): value is string => typeof value === 'string';
+const isTokenCount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const isDepth = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const isOptional = <T>(value: unknown, validate: (value: unknown) => value is T): value is T | undefined =>
+  value === undefined || validate(value);
 
-function countBadRecord(session, terminated) {
+function countBadRecord(session: Session, terminated: boolean) {
   if (terminated) session.malformedLines += 1;
   else session.truncatedTails += 1;
 }
 
-function collectRecord(session, bytes, terminated) {
-  let record;
+function collectRecord(session: Session, bytes: Uint8Array, terminated: boolean) {
+  let record: SessionRecord | null;
   try {
     const line = utf8.decode(bytes);
     if (/^[\t\r ]*$/.test(line)) return;
@@ -127,7 +179,7 @@ function collectRecord(session, bytes, terminated) {
       return;
     }
     const { inputTokens: input = 0, cacheReadTokens: cacheRead = 0, outputTokens: output = 0 } = usage;
-    if (![input, cacheRead, output].every(isTokenCount)) {
+    if (!isTokenCount(input) || !isTokenCount(cacheRead) || !isTokenCount(output)) {
       countBadRecord(session, terminated);
       return;
     }
@@ -160,19 +212,21 @@ function collectRecord(session, bytes, terminated) {
   }
 }
 
-async function readSession(file) {
-  const session = { usage: [], meta: null, title: null, label: null, malformedLines: 0, truncatedTails: 0 };
+async function readSession(file: string) {
+  const session: Session = { usage: [], meta: null, title: null, label: null, malformedLines: 0, truncatedTails: 0 };
   const child = spawn('zstd', ['-dc', file], { stdio: ['ignore', 'pipe', 'ignore'] });
-  let spawnError;
-  child.once('error', (error) => {
+  let spawnError: NodeJS.ErrnoException | undefined;
+  child.once('error', (error: NodeJS.ErrnoException) => {
     spawnError = error;
   });
-  const closed = new Promise((resolve) => child.once('close', (code, signal) => resolve({ code, signal })));
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+    child.once('close', (code, signal) => resolve({ code, signal })),
+  );
 
-  const pending = [];
+  const pending: Uint8Array[] = [];
   let streamFailed = false;
   try {
-    for await (const chunk of child.stdout) {
+    for await (const chunk of child.stdout as AsyncIterable<Buffer>) {
       let start = 0;
       for (let end = chunk.indexOf(0x0a); end !== -1; end = chunk.indexOf(0x0a, start)) {
         const line = chunk.subarray(start, end);
@@ -188,27 +242,29 @@ async function readSession(file) {
   if (pending.length) collectRecord(session, Buffer.concat(pending), false);
 
   const { code, signal } = await closed;
-  session.missingDecompressor = spawnError?.code === 'ENOENT';
-  session.decompressionFailed = Boolean(spawnError || streamFailed || code !== 0 || signal);
-  return session;
+  return {
+    ...session,
+    missingDecompressor: spawnError?.code === 'ENOENT',
+    decompressionFailed: Boolean(spawnError || streamFailed || code !== 0 || signal),
+  };
 }
 
-const human = (n) => {
+const human = (n: number) => {
   if (!Number.isFinite(n)) return '-';
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
   if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
   return String(Math.round(n));
 };
-const usd = (n) => (Number.isFinite(n) ? `$${n < 10 ? n.toFixed(2) : n.toFixed(0)}` : '-');
-const percent = (part, whole) => (whole ? `${((100 * part) / whole).toFixed(1)}%` : '-');
-const quantile = (sorted, p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] : 0);
-const mean = (values) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0);
-const day = (ms) => new Date(ms).toISOString().slice(0, 10);
-const pad = (text, width) => String(text).padEnd(width);
-const lpad = (text, width) => String(text).padStart(width);
+const usd = (n: number) => (Number.isFinite(n) ? `$${n < 10 ? n.toFixed(2) : n.toFixed(0)}` : '-');
+const percent = (part: number, whole: number) => (whole ? `${((100 * part) / whole).toFixed(1)}%` : '-');
+const quantile = (sorted: number[], p: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] : 0);
+const mean = (values: number[]) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0);
+const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+const pad = (text: string | number, width: number) => String(text).padEnd(width);
+const lpad = (text: string | number, width: number) => String(text).padStart(width);
 
-function costOf(prices, model, input, cacheRead, output) {
+function costOf(prices: Options['prices'], model: string, input: number, cacheRead: number, output: number) {
   const price = prices[model];
   if (!price) return null;
   const long = input + cacheRead >= price.at;
@@ -216,8 +272,8 @@ function costOf(prices, model, input, cacheRead, output) {
   return (input * i + cacheRead * c + output * o) / 1e6;
 }
 
-async function mapLimit(items, limit, fn) {
-  const results = new Array(items.length);
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>) {
+  const results = new Array<R>(items.length);
   let cursor = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (cursor < items.length) {
@@ -235,7 +291,7 @@ async function main() {
   const home = opts.home || process.env.DSH_HOME || join(homedir(), '.dsh');
   const sessionsRoot = resolve(home, 'sessions');
 
-  let files;
+  let files: SessionFile[];
   try {
     files = await listSessionFiles(sessionsRoot);
   } catch {
@@ -257,17 +313,17 @@ async function main() {
   const status = diagnostics.affectedFiles ? 'partial' : 'complete';
   if (status === 'partial') process.exitCode = 1;
 
-  const sessions = [];
-  const models = new Map();
-  const projects = new Map();
-  const days = new Map();
+  const sessions: SessionTotals[] = [];
+  const models = new Map<string, ModelTotals>();
+  const projects = new Map<string, ProjectTotals>();
+  const days = new Map<string, DayTotals>();
   let totalInput = 0,
     totalCache = 0,
     totalOutput = 0,
     totalRequests = 0,
     totalCost = 0;
-  const promptSizes = [];
-  const allPromptSizes = [];
+  const promptSizes: number[] = [];
+  const allPromptSizes: number[] = [];
   let overThreshold = 0,
     tokensInOverThreshold = 0,
     tokensInAll = 0;
@@ -279,7 +335,7 @@ async function main() {
     const usage = session.usage.filter((u) => u.time >= threshold);
     if (!usage.length) return;
 
-    const row = {
+    const row: SessionTotals = {
       id: files[index].id,
       cwd,
       model: new Set(),
@@ -313,7 +369,7 @@ async function main() {
       const key = `${item.provider}/${item.model}`;
       row.model.add(key);
       const cost = costOf(opts.prices, key, item.input, item.cacheRead, item.output);
-      const modelRow = models.get(key) || { requests: 0, input: 0, cacheRead: 0, output: 0, cost: 0, sessions: new Set() };
+      const modelRow = models.get(key) || { requests: 0, input: 0, cacheRead: 0, output: 0, cost: 0, sessions: new Set<string>() };
       modelRow.requests += 1;
       modelRow.input += item.input;
       modelRow.cacheRead += item.cacheRead;
@@ -327,7 +383,7 @@ async function main() {
       models.set(key, modelRow);
 
       const d = day(item.time);
-      const dayRow = days.get(d) || { requests: 0, cacheRead: 0, output: 0, cost: 0, sessions: new Set() };
+      const dayRow = days.get(d) || { requests: 0, cacheRead: 0, output: 0, cost: 0, sessions: new Set<string>() };
       dayRow.requests += 1;
       dayRow.cacheRead += item.cacheRead;
       dayRow.output += item.output;

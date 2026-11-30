@@ -8,6 +8,8 @@ import { pathToFileURL } from 'node:url';
 
 const KEY_NAMES = ['OPENCODE_API_KEY', 'OPENCODE_GO_API_KEY'];
 const STORE_LIMIT = 1024 * 1024;
+type Options = { model: string; state?: string; questions?: string };
+type CredentialsModule = { parseCredentialsDocument?: (text: string, filename: string) => { refs: unknown } };
 const USAGE = `Usage: jev.ts --state <text|@file|@-> --questions <json|@file|@-> [--model <id>]
 
   --state      the text the model judges
@@ -18,13 +20,13 @@ const USAGE = `Usage: jev.ts --state <text|@file|@-> --questions <json|@file|@->
 
 Exit codes: 0 answered, 2 bad usage or missing key, 3 HTTP failure.`;
 
-function fail(code, message) {
+function fail(code: number, message: string): never {
   console.error(`jev: ${message}`);
   process.exit(code);
 }
 
-function parseArgs(argv) {
-  const opts = { model: 'jev-1.14' };
+function parseArgs(argv: string[]) {
+  const opts: Options = { model: 'jev-1.14' };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -41,22 +43,23 @@ function parseArgs(argv) {
     else if (arg === '--model') opts.model = value();
     else fail(2, `unknown argument ${arg}\n\n${USAGE}`);
   }
-  if (!opts.state) fail(2, 'missing --state');
-  if (!opts.questions) fail(2, 'missing --questions');
-  return opts;
+  const { state, questions, model } = opts;
+  if (!state) fail(2, 'missing --state');
+  if (!questions) fail(2, 'missing --questions');
+  return { state, questions, model };
 }
 
-async function source(value) {
+async function source(value: string) {
   if (value === '@-') {
-    const chunks = [];
-    for await (const chunk of process.stdin) chunks.push(chunk);
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of process.stdin as AsyncIterable<Buffer>) chunks.push(chunk);
     return Buffer.concat(chunks).toString('utf8');
   }
   if (value.startsWith('@')) return readFile(value.slice(1), 'utf8');
   return value;
 }
 
-function moduleRoots(packageDir) {
+function moduleRoots(packageDir: string) {
   const roots = [join(packageDir, 'node_modules')];
   const parent = dirname(packageDir);
   const modules = basename(parent).startsWith('@') ? dirname(parent) : parent;
@@ -64,7 +67,7 @@ function moduleRoots(packageDir) {
   return roots;
 }
 
-async function shippedEntry(name, anchor, roots) {
+async function shippedEntry(name: string, anchor: string, roots: string[]) {
   const entry = await realpath(createRequire(anchor).resolve(name));
   for (const root of roots) {
     const packageDir = await realpath(join(root, name)).catch(() => undefined);
@@ -77,7 +80,7 @@ async function shippedEntry(name, anchor, roots) {
   throw new Error('Module is outside the DSH installation');
 }
 
-async function readStore(filename) {
+async function readStore(filename: string) {
   const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
   const file = await open(filename, flags);
   try {
@@ -85,7 +88,7 @@ async function readStore(filename) {
     if (
       !stat.isFile() ||
       stat.size > STORE_LIMIT ||
-      (process.platform !== 'win32' && ((stat.mode & 0o077) !== 0 || stat.uid !== process.geteuid()))
+      (process.platform !== 'win32' && ((stat.mode & 0o077) !== 0 || stat.uid !== process.geteuid?.()))
     ) {
       throw new Error('Unsafe credential file');
     }
@@ -102,19 +105,20 @@ async function readStore(filename) {
   }
 }
 
-async function keyFromDshStore() {
+async function keyFromDshStore(): Promise<string | undefined> {
   const root = process.env.DSH_INSTALL_DIR;
   if (!root || !isAbsolute(root)) return undefined;
   const installDir = await realpath(root);
   const manifest = join(installDir, 'package.json');
-  if (JSON.parse(await readFile(manifest, 'utf8')).name !== '@deepseek-ai/dsh') return undefined;
+  const manifestData: { name?: unknown } = JSON.parse(await readFile(manifest, 'utf8'));
+  if (manifestData.name !== '@deepseek-ai/dsh') return undefined;
 
   const roots = moduleRoots(installDir);
   const parser = await shippedEntry('@deepseek-ai/dsh-credentials-local', manifest, roots);
-  const { parseCredentialsDocument } = await import(pathToFileURL(parser.entry));
+  const { parseCredentialsDocument }: CredentialsModule = await import(pathToFileURL(parser.entry).href);
   if (typeof parseCredentialsDocument !== 'function') return undefined;
   const yaml = await shippedEntry('yaml', parser.entry, [...moduleRoots(parser.packageDir), ...roots]);
-  const { parseDocument, isMap, isScalar } = await import(pathToFileURL(yaml.entry));
+  const { parseDocument, isMap, isScalar }: typeof import('yaml') = await import(pathToFileURL(yaml.entry).href);
 
   const filename = join(process.env.DSH_HOME || join(homedir(), '.dsh'), '.credentials.yaml');
   const text = await readStore(filename);
@@ -123,7 +127,7 @@ async function keyFromDshStore() {
   const doc = parseDocument(text);
   const mapping = doc.get('refs', true);
   if (doc.errors.length || doc.warnings.length || doc.get('version') !== 1 || !isMap(mapping)) return undefined;
-  let key;
+  let key: string | undefined;
   for (const name of KEY_NAMES) {
     const node = mapping.get(name, true);
     if (!refs.has(name) && node === undefined) continue;
@@ -133,9 +137,10 @@ async function keyFromDshStore() {
   return key;
 }
 
-async function resolveKey() {
+async function resolveKey(): Promise<string> {
   for (const name of KEY_NAMES) {
-    if (process.env[name]) return process.env[name];
+    const value = process.env[name];
+    if (value) return value;
   }
   const stored = await keyFromDshStore().catch(() => undefined);
   if (stored) return stored;
@@ -148,7 +153,7 @@ if (opts.state === '@-' && opts.questions === '@-') {
 }
 const state = await source(opts.state);
 const questionsText = await source(opts.questions);
-let questions;
+let questions: unknown;
 try {
   questions = JSON.parse(questionsText);
 } catch {
