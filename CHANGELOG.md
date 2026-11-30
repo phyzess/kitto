@@ -7,6 +7,7 @@
 - Routing: the resolver reroutes inside an already authorized `subscription` or `go-included` boundary and discloses `deepseek-peak-avoided`, `pool-held-quota:<window>` or `pool-headroom-reallocated` in the plan, while metered spend, premium tier, unverified account/billing, data policy and independence stay `decision-required`. A running session keeps its cached route across peak entry, and a per-pool aggregate keeps multi-role Go usage inside the meter headroom.
 - Skills and rules: `task-model-routing` and `dev-orchestration` gain the probe/resolve pre-flight, failure reporting and hot-cache stickiness; the shared rules and DSH AgentTeams addendum point at the same commands, and the AgentTeams profile descriptions name the dynamic reroute. Dry-run verified across 5 fresh `pi 1.7.0` (`deepseek/deepseek-flash`) rule-eval scenarios (3 triggers + 2 counter-examples).
 - Docs: add [ADR 011](docs/adr/011-adaptive-routing-and-pool-health.md) and a pre-flight section in `docs/model-routing.md` covering the probe/resolve flags, the three probe layers, UTC windows and the auto-failover gates.
+- Tests: the setup wizard resolves `systemctl` through `PATH` instead of the hardcoded `/usr/bin/systemctl`, so a fixture can stub it. The interactive DSH Desktop setup test now stubs it as inactive; before, a machine with a running `dsh.service` and a root-run suite got an extra service-account prompt that shifted the scripted answers, and `npm run release` failed on it.
 
 ## 0.6.0
 

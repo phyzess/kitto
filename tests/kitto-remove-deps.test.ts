@@ -389,6 +389,7 @@ test('interactive DSH Desktop setup stays global-only and skips scoped adapters'
   writeFileSync(join(f.source, 'config/dsh/skills/desktop-example/SKILL.md'), 'Desktop host skill');
   writeFileSync(join(f.source, 'config/dsh/AGENTS.md'), 'Desktop portable rules');
   writeFileSync(join(f.temp, 'bin/pnpm'), `#!${process.execPath}\nprocess.exit(1);\n`, { mode: 0o755 });
+  writeFileSync(join(f.temp, 'bin/systemctl'), `#!${process.execPath}\nprocess.exit(1);\n`, { mode: 0o755 });
   const result = spawnSync(process.execPath, [join(dist, 'bin/kitto.mjs'), 'setup', '--interactive'], {
     env: f.env,
     cwd: root,
