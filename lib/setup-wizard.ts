@@ -37,7 +37,7 @@ async function detectEnvironment(): Promise<WizardEnvironment> {
   const [detected, pnpmAvailable, serviceActive] = await Promise.all([
     Promise.all(agents.map((name) => works(name, ['--version']))),
     works('pnpm', ['--version']),
-    process.platform === 'linux' && works('/usr/bin/systemctl', ['--system', 'is-active', '--quiet', serviceUnit]),
+    process.platform === 'linux' && works('systemctl', ['--system', 'is-active', '--quiet', serviceUnit]),
   ]);
   return {
     available: agents.filter((_, index) => detected[index]),
