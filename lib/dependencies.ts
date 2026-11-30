@@ -154,22 +154,29 @@ export async function dependencyPlan(state: State): Promise<DependencyPlanItem[]
     if (previous?.manager && rule.manager && (previous.manager !== rule.manager || previous.name !== name || previous.target !== target)) {
       throw new Error(`Conflicting dependency declarations for ${rule.executable || name}.`);
     }
-    const plan = {
+    const plan: DependencyPlanItem = {
       name,
       path,
       target,
       installed,
       manager: rule.manager,
-      note: rule.skill ? 'Binary check only. Verify MCP tools in the active session.' : undefined,
+      note: undefined,
       available: rule.manager === 'pip' ? Boolean(installed) : Boolean(path) && (!target || installed === target),
       reason: reasons.join(', '),
     };
     const selected = previous?.manager || !rule.manager ? previous || plan : plan;
     if (previous) {
       selected.reason = [...new Set([...previous.reason.split(', '), ...reasons])].join(', ');
-      selected.note ||= previous.note || plan.note;
     }
     plans.set(key, selected);
+  }
+  for (const plan of plans.values()) {
+    const reasons = plan.reason.split(', ');
+    if (reasons.some((reason) => reason.startsWith('shared skill '))) {
+      plan.note = reasons.some((reason) => reason.startsWith('Pi MCP '))
+        ? 'Binary check only. Verify MCP tools in the active session.'
+        : 'Binary check only.';
+    }
   }
   return [...plans.values()];
 }

@@ -51,6 +51,7 @@ test(
     };
     const files = {
       '.gitignore': 'config/pi/local/\n',
+      'config/dependencies.json': JSON.stringify([{ skill: 'example', executable: 'kitto-fixture-cli' }]),
       'config/pi/settings.json': '{"packages":[],"quietStartup":true}',
       'config/instructions/common.md': '# Shared native fixture rules\n',
       'config/pi/mcp.json': JSON.stringify({ mcpServers: kittoMcp }),
@@ -134,6 +135,10 @@ test(
     cli(root);
     assert.equal(pluginVersion(), nativeVersion);
     assert.equal(state().version, nativeVersion);
+    assert.equal(
+      JSON.parse(maintain('versions')).components.find((row: { name?: string }) => row.name === 'kitto-fixture-cli')?.note,
+      'Binary check only.',
+    );
     assert.equal(state().dshProfile, profile);
     assert(!existsSync(join(env.DSH_HOME, 'profiles/web')));
     assert.equal(ownedPi().length, 1);
