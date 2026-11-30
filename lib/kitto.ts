@@ -1,44 +1,33 @@
 import { existsSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile, lstat, readlink, realpath } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { applyInstructions, hostSkillRoots, instructionPlan } from './host-config.ts';
 import { dependencyPlan, installDependencies } from './dependencies.ts';
 import { sameLocation } from './paths.ts';
 import { reportCodeGraphIndexes } from './codegraph.ts';
-import { planCodexMcp, sourceServers as codexMcpSource } from './codex-mcp.ts';
+import { sourceServers as codexMcpSource } from './codex-mcp.ts';
 import { printMcpParity } from './parity.ts';
 import { desktopProfileNotice, isDesktopProfile, probeDesktopProfile, reportDesktopProbe, validateDshProfile } from './dsh-profile.ts';
 import { versionReport } from './versions.ts';
-import type { ToolNodePlan } from './tool-node.ts';
-import {
-  applyLauncherRemoval,
-  applyToolNode,
-  describeToolNode,
-  launcherPath,
-  planLauncherRemoval,
-  planToolNode,
-  toolNodeStatus,
-} from './tool-node.ts';
 
 import { hosts, pnpmVersion } from './host-pins.ts';
 import { hostsCommand } from './hosts.ts';
 import { kittoHome, packageRoot } from './kitto-home.ts';
 import { meetsBaseline } from './version-order.ts';
 import { setRoutingBoundary } from './routing-policy.ts';
-import { get, list, recordedHash, replaceScope } from './ownership.ts';
 import { CURRENT_SCHEMA, MANAGED_PACKAGES_FILE, downgradeState, rollbackState } from './state-schema.ts';
 import { loadKittoState, saveKittoState, stateFile } from './state-io.ts';
 import { atomicJson, present, readJson, replaceDirectory, treeHash } from './fs-atomic.ts';
 import { allowStaleLockBreak, locked } from './locks.ts';
 import { available, GIT_NETWORK_TIMEOUT_MS, git, run } from './process.ts';
-import { adapterFor, connectNative, planConnect, planDeploy } from './hosts/index.ts';
+import { adapterFor, connectNative } from './hosts/index.ts';
+import { configurationPlan, deploy, sourceRevision } from './kitto-sync.ts';
+import { applyLauncherRemoval, launcherPath, planLauncherRemoval, toolNodeStatus } from './tool-node.ts';
+import { HOST_NAMES, HOST_SPECS, isHostName } from './hosts/registry.ts';
 import { availableHost, checkSelectedHosts, hostCliVersions, installMissingHosts } from './hosts/cli.ts';
 import type { HostAction } from './hosts/action.ts';
-import type { HostName, RuntimeRecord, SourceRevision, State } from '../types/kitto.d.ts';
-import type { InstructionPlan } from './host-config.ts';
-import type { McpOperation } from './codex-mcp.ts';
+import type { HostName, RuntimeRecord, State } from '../types/kitto.d.ts';
 import { stateHome } from './state-homes.ts';
 
 export interface KittoOptions {
@@ -60,30 +49,6 @@ export interface KittoOptions {
   'routing-routes'?: string;
   serviceSetup?: boolean;
   keepExistingSkills?: boolean;
-}
-
-type SkillAction = 'copy' | 'remove' | 'keep' | 'same' | 'linked';
-
-type SkillPlanItem =
-  | { name: string; target: string; action: 'remove'; source?: string; hash?: string }
-  | { name: string; target: string; action: 'keep'; source?: string; hash?: string }
-  | { name: string; target: string; action: 'copy' | 'same' | 'linked'; source: string; hash: string };
-
-interface SkillRoot {
-  name: string;
-  source: string;
-  target: string;
-}
-
-interface SkillGroup extends SkillRoot {
-  plans: SkillPlanItem[];
-}
-
-interface ConfigurationPlan {
-  groups: SkillGroup[];
-  instructions: InstructionPlan[];
-  mcp: McpOperation[] | undefined;
-  toolNode: ToolNodePlan;
 }
 
 interface BootstrapMarker {
@@ -143,7 +108,7 @@ export function parseOptions(args: string[]): KittoOptions {
   }
   if (options.agents) {
     options.agents = [...new Set(options.agents.split(','))];
-    if (options.agents.some((name: HostName) => !hosts[name])) throw new Error('Agents must be pi,codex,dsh.');
+    if (options.agents.some((name: string) => !isHostName(name))) throw new Error('Agents must be pi,codex,dsh.');
   }
   if (options['include-private'] && options['no-include-private'])
     throw new Error('Choose either --include-private or --no-include-private.');
@@ -155,18 +120,18 @@ export function parseOptions(args: string[]): KittoOptions {
 async function validateSource({ source, agents }: Pick<State, 'source' | 'agents'>): Promise<void> {
   if (git(source, ['rev-parse', '--show-toplevel']) !== (await realpath(source)))
     throw new Error('Source must be the root of a Git checkout.');
-  if (agents.includes('codex')) {
+  if (agents.includes(HOST_SPECS.codex.name)) {
     try {
       await codexMcpSource(source);
     } catch (error) {
       throw new Error(`Codex MCP sync requires a readable Pi MCP source: ${(error as Error).message}`);
     }
   }
-  if (!agents.includes('pi')) return;
-  const settings = await json(join(source, 'config/pi/settings.json'));
+  if (!agents.includes(HOST_SPECS.pi.name)) return;
+  const settings = await json(join(source, HOST_SPECS.pi.configDir, 'settings.json'));
   if (!Array.isArray(settings.packages)) throw new Error('Source lacks config/pi/settings.json packages.');
-  await json(join(source, 'config/pi/mcp.json'));
-  await readFile(join(source, 'config/pi/AGENTS.md'));
+  await json(join(source, HOST_SPECS.pi.configDir, 'mcp.json'));
+  await readFile(join(source, HOST_SPECS.pi.configDir, HOST_SPECS.pi.instructionsFile));
 }
 
 async function replaceRuntime(home: string, next: string): Promise<void> {
@@ -240,135 +205,6 @@ async function installRuntime(home: string, old: Partial<State>, agentsHome: str
   return runtime;
 }
 
-async function existingSkillAction(
-  target: string,
-  source: string,
-  nextHash: string,
-  previous: string | null | undefined,
-  keepUnowned: boolean,
-): Promise<SkillAction> {
-  const stat = await lstat(target);
-  if (stat.isSymbolicLink()) {
-    if (sameLocation(resolve(dirname(target), await readlink(target)), source)) return 'linked';
-    if (keepUnowned) return 'keep';
-    throw new Error(`Skill conflict: ${target} links elsewhere. Preserved.`);
-  }
-  if (keepUnowned && !stat.isDirectory()) return 'keep';
-  const current = await treeHash(target).catch((error: NodeJS.ErrnoException): null => {
-    if (keepUnowned && error.code === 'KITTO_UNSUPPORTED_SKILL_ENTRY') return null;
-    throw error;
-  });
-  if (current === nextHash) return 'same';
-  if (current === previous) return 'copy';
-  if (keepUnowned) return 'keep';
-  throw new Error(`Skill conflict: ${target} differs from the source and last deployment. Preserved.`);
-}
-
-async function skillPlan(root: string, destination: string, state: State, group: string): Promise<SkillPlanItem[]> {
-  const plans: SkillPlanItem[] = [];
-  const keepExisting = state.keepExistingSkills === true;
-  const owned = list(state, 'skill', group, 'owned').map((entry) => entry.name);
-  const kept = list(state, 'skill', group, 'kept').map((entry) => entry.name);
-  const entries = (await present(root)) ? await readdir(root, { withFileTypes: true }) : [];
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !existsSync(join(root, entry.name, 'SKILL.md'))) continue;
-    const source = join(root, entry.name),
-      target = join(destination, entry.name);
-    const nextHash = await treeHash(source);
-    let action: SkillAction = 'copy';
-    if (await present(target)) {
-      const keepUnowned = keepExisting && get(state, 'skill', group, entry.name)?.status !== 'owned';
-      action =
-        keepUnowned && kept.includes(entry.name)
-          ? 'keep'
-          : await existingSkillAction(target, source, nextHash, recordedHash(state, 'skill', group, entry.name), keepUnowned);
-    }
-    plans.push({ name: entry.name, source, target, hash: nextHash, action });
-  }
-  for (const name of owned) {
-    if (plans.some((plan) => plan.name === name)) continue;
-    const target = join(destination, name);
-    if (await present(target)) {
-      if ((await lstat(target)).isSymbolicLink() || (await treeHash(target)) !== recordedHash(state, 'skill', group, name))
-        throw new Error(`Removed skill has local changes: ${target}. Preserved.`);
-      plans.push({ name, target, action: 'remove' });
-    }
-  }
-  for (const name of kept) {
-    if (plans.some((plan) => plan.name === name)) continue;
-    const target = join(destination, name);
-    if (await present(target)) plans.push({ name, target, action: 'keep' });
-  }
-  return plans;
-}
-
-async function configurationPlan(state: State): Promise<ConfigurationPlan> {
-  const roots: SkillRoot[] = [
-    { name: 'shared', source: join(state.source, 'skills'), target: join(stateHome(state, 'agentsHome'), 'skills') },
-    ...hostSkillRoots(state),
-  ];
-  const groups: SkillGroup[] = [];
-  for (const root of roots) {
-    const plans = await skillPlan(root.source, root.target, state, root.name);
-    for (const plan of plans) console.log(`skill ${plan.action}: ${plan.name} (${root.name})`);
-    groups.push({ ...root, plans });
-  }
-  const instructions = await instructionPlan(state);
-  for (const plan of instructions) console.log(`instructions ${plan.before === plan.after ? 'same' : 'sync'}: ${plan.target}`);
-  const mcp = state.agents.includes('codex') ? await planCodexMcp(state) : undefined;
-  const toolNode = await planToolNode(state);
-  describeToolNode(toolNode);
-  return { groups, instructions, mcp, toolNode };
-}
-
-async function deploy(state: State, apply: boolean, plan: ConfigurationPlan | undefined = undefined): Promise<void> {
-  const { groups, instructions, toolNode } = plan ?? (await configurationPlan(state));
-  const deployment = apply ? sourceRevision(state.source) : undefined;
-  const { sync, postSkills } = planDeploy(state);
-  for (const action of sync) await (apply ? action.apply() : action.preview());
-  if (!apply) {
-    const connectable = state.ready
-      ? []
-      : planConnect(state)
-          .filter((action) => action.kind !== 'note')
-          .map((action) => action.host);
-    if (connectable.length) console.log(`Connect native Kitto integrations: ${connectable.join(', ')}`);
-    return;
-  }
-  await applyInstructions(state, instructions);
-  await applyToolNode(state, toolNode);
-  for (const { name, plans } of groups) {
-    const owned: Record<string, string> = {};
-    const kept: string[] = [];
-    for (const plan of plans) {
-      if (plan.action === 'copy') await replaceDirectory(plan.source, plan.target);
-      else if (plan.action === 'remove') {
-        const trash = `${plan.target}.kitto-remove-${process.pid}`;
-        await rename(plan.target, trash);
-        await rm(trash, { recursive: true, force: true });
-      }
-      if (plan.action === 'keep') kept.push(plan.name);
-      else if (plan.action !== 'remove') owned[plan.name] = plan.hash;
-    }
-    replaceScope(state, 'skill', name, { owned, kept });
-  }
-  await saveKittoState(kittoHome(), state);
-  for (const action of postSkills) await action.apply();
-  if (!state.ready) {
-    await connectNative(state);
-    state.runtimeHash = await treeHash(join(kittoHome(), 'runtime'));
-  }
-  state.deployed = deployment;
-  state.ready = true;
-  await saveKittoState(kittoHome(), state);
-  await dropImportedPiFile(state);
-}
-
-async function dropImportedPiFile(state: State): Promise<void> {
-  if (!state.migration?.pi?.imported) return;
-  await rm(join(state.source, 'config/pi/local', MANAGED_PACKAGES_FILE), { force: true });
-}
-
 async function recover(state: State, apply: boolean): Promise<void> {
   if (state.detached || state.removing)
     throw new Error('Kitto integrations are being removed or already detached. Use setup to reconnect them.');
@@ -377,7 +213,7 @@ async function recover(state: State, apply: boolean): Promise<void> {
   if (!(await present(join(home, 'runtime.previous.json'))))
     throw new Error('No verified runtime checkpoint. Rerun setup with a known working package version.');
   const checkpoint: RuntimeCheckpoint = await json(join(home, 'runtime.previous.json'));
-  if (state.agents.includes('dsh') && (state.dshProfile || 'web') !== (checkpoint.dshProfile || 'web')) {
+  if (state.agents.includes(HOST_SPECS.dsh.name) && (state.dshProfile || 'web') !== (checkpoint.dshProfile || 'web')) {
     throw new Error('The runtime checkpoint was verified with a different DSH profile.');
   }
   if ((await treeHash(previous)) !== checkpoint.hash)
@@ -676,15 +512,6 @@ export async function update(args: string[] = []): Promise<void> {
   else await work();
 }
 
-function sourceRevision(source: string): SourceRevision {
-  const status = git(source, ['status', '--porcelain', '--branch']).split('\n');
-  return {
-    commit: git(source, ['rev-parse', 'HEAD']),
-    dirty: status.length > 1,
-    detached: status[0] === '## HEAD (no branch)',
-  };
-}
-
 const bootstrapMarker = (source: string) => join(source, '.git', 'kitto-bootstrap.json');
 
 async function cloneSource(home: string, source: string, url: string, ref?: string): Promise<void> {
@@ -726,18 +553,16 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     });
   const baseline = await readState();
   const old: Partial<State> = baseline ? await loadKittoState(home, { dryRun: true }) : {};
-  const agents = options.agents
-    ? [...new Set([...(old.agents || []), ...options.agents])]
-    : old.agents || (Object.keys(hosts) as HostName[]).filter(availableHost);
+  const agents = options.agents ? [...new Set([...(old.agents || []), ...options.agents])] : old.agents || HOST_NAMES.filter(availableHost);
   if (!agents.length) throw new Error('No agent detected. Select --agents pi,codex,dsh; add --install-agents to install missing CLIs.');
   const dshProfile = validateDshProfile(options['dsh-profile'] ?? old.dshProfile ?? 'web');
-  if (options['dsh-profile'] && !agents.includes('dsh')) throw new Error('--dsh-profile requires DSH.');
-  const installPnpm = agents.includes('dsh') && !isDesktopProfile(dshProfile) && !available('pnpm');
+  if (options['dsh-profile'] && !agents.includes(HOST_SPECS.dsh.name)) throw new Error('--dsh-profile requires DSH.');
+  const installPnpm = agents.includes(HOST_SPECS.dsh.name) && !isDesktopProfile(dshProfile) && !available('pnpm');
   if (installPnpm && !options['install-agents'])
     throw new Error('DSH native plugin operations require pnpm on PATH. Add --install-agents to install the missing prerequisite.');
   if (installPnpm) console.log(`Install missing DSH prerequisite: pnpm@${pnpmVersion}`);
   if (!available('git')) throw new Error('git is required.');
-  if (old.agents?.includes('dsh') && !old.detached && dshProfile !== (old.dshProfile || 'web')) {
+  if (old.agents?.includes(HOST_SPECS.dsh.name) && !old.detached && dshProfile !== (old.dshProfile || 'web')) {
     throw new Error('Detach the existing Kitto integration before selecting a different DSH profile.');
   }
   const requested = options.source || old.source || defaultSource;
@@ -794,7 +619,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
   const sourceUrl = local ? marker?.url : requested;
   const sourceRef: string | null = options.ref ?? marker?.ref ?? old.sourceRef ?? null;
   console.log(`Global setup: ${agents.join(', ')}; source: ${requested}; Kitto home: ${home}`);
-  const checkedAgents = agents.filter((name) => !(name === 'dsh' && isDesktopProfile(dshProfile)));
+  const checkedAgents = agents.filter((name) => !(name === HOST_SPECS.dsh.name && isDesktopProfile(dshProfile)));
   checkSelectedHosts(checkedAgents, options['install-agents'], { requireBaseline: options['require-baseline'] === true });
   const includePrivate =
     options['include-private'] === true ? true : options['no-include-private'] === true ? false : old.includePrivate === true;
@@ -815,8 +640,8 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     agentsHome:
       old.agentsHome ||
       resolve(
-        (agents.includes('pi') && process.env.PI_AGENTS_DIR) ||
-          (agents.includes('dsh') && process.env.DSH_AGENTS_HOME) ||
+        (agents.includes(HOST_SPECS.pi.name) && process.env.PI_AGENTS_DIR) ||
+          (agents.includes(HOST_SPECS.dsh.name) && process.env.DSH_AGENTS_HOME) ||
           join(homedir(), '.agents'),
       ),
     piHome: old.piHome || resolve(process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi/agent')),
@@ -835,15 +660,15 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     console.log(`Local model routing boundary: ${applied.mode}`);
   }
   if (options.keepExistingSkills === true) state.keepExistingSkills = true;
-  if (agents.includes('codex') && !sameLocation(state.agentsHome, resolve(homedir(), '.agents'))) {
+  if (agents.includes(HOST_SPECS.codex.name) && !sameLocation(state.agentsHome, resolve(homedir(), '.agents'))) {
     throw new Error(
       'Codex discovers shared skills in ~/.agents. Use that common root for PI_AGENTS_DIR / DSH_AGENTS_HOME when selecting Codex.',
     );
   }
-  if (agents.includes('dsh') && process.env.DSH_AGENTS_HOME && !sameLocation(process.env.DSH_AGENTS_HOME, state.agentsHome)) {
+  if (agents.includes(HOST_SPECS.dsh.name) && process.env.DSH_AGENTS_HOME && !sameLocation(process.env.DSH_AGENTS_HOME, state.agentsHome)) {
     throw new Error('DSH_AGENTS_HOME and the shared skill root differ. Use the same root so native DSH sessions can discover your skills.');
   }
-  if (agents.includes('dsh')) {
+  if (agents.includes(HOST_SPECS.dsh.name)) {
     if (isDesktopProfile(dshProfile)) {
       console.log(`DSH profile: ${dshProfile} (global-only; managed by the Desktop app)`);
       reportDesktopProbe(probeDesktopProfile({ dshHome: state.dshHome }));
@@ -909,7 +734,8 @@ async function stateRollback(home: string, apply: boolean): Promise<void> {
   }
   const target = downgradeState(current);
   const packages = Object.values(current.owned?.['pi-package']?.pi ?? {}).map((entry: any) => entry.spec);
-  const packagesFile = packages.length && current.source ? join(current.source, 'config/pi/local', MANAGED_PACKAGES_FILE) : undefined;
+  const packagesFile =
+    packages.length && current.source ? join(current.source, HOST_SPECS.pi.configDir, 'local', MANAGED_PACKAGES_FILE) : undefined;
   console.log(`Roll back ${path} from schema ${current.schema} to schema ${target.schema} so an older Kitto can read it.`);
   if (packagesFile) console.log(`Restore the Pi managed package list: ${packagesFile}`);
   if (!apply) {
@@ -977,14 +803,14 @@ export async function maintain(args: string[]): Promise<void> {
       console.log(`dependency ${tool.available ? 'available' : 'missing'}: ${tool.name} (${tool.reason})`);
     await reportCodeGraphIndexes(state);
     await printMcpParity(state);
-    if (state.agents.includes('pi')) adapterFor(state, 'pi').status(state);
+    if (state.agents.includes(HOST_SPECS.pi.name)) adapterFor(state, 'pi').status(state);
   } else if (operation === 'versions') {
     console.log(JSON.stringify(await versionReport(state, hosts, pnpmVersion, flags.includes('--online'), treeHash), null, 2));
   } else {
     const work = async () => {
       if (operation === 'deps') await installDependencies(state, apply);
       else if (operation === 'export') {
-        if (!state.agents.includes('pi'))
+        if (!state.agents.includes(HOST_SPECS.pi.name))
           throw new Error('Pi export requires a Pi installation. Edit shared skills in the source checkout.');
         adapterFor(state, 'pi').exportConfig(state, apply);
       } else await deploy(state, apply);

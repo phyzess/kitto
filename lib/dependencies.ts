@@ -2,9 +2,10 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, statSync, accessSync, constants } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { delimiter, join, resolve } from 'node:path';
-import type { HostName, State } from '../types/kitto.d.ts';
+import type { State } from '../types/kitto.d.ts';
 import { stateHome } from './state-homes.ts';
 
+import { HOST_SPECS, isHostName } from './hosts/registry.ts';
 export interface McpServerEntry {
   command?: string;
   args?: string[];
@@ -73,8 +74,8 @@ export function npmSpec(source: string): [string, string | null] {
 export type PiServerEntry = McpServerEntry & { command: string };
 
 export async function piServers(state: State): Promise<Record<string, PiServerEntry>> {
-  const declared = await optionalJson(join(state.source, 'config/pi/mcp.json'));
-  const live = await optionalJson(join(stateHome(state, 'piHome'), 'mcp.json'), declared);
+  const declared = await optionalJson(join(state.source, HOST_SPECS.pi.configDir, 'mcp.json'));
+  const live = await optionalJson(join(stateHome(state, HOST_SPECS.pi.homeKey), 'mcp.json'), declared);
   return Object.fromEntries(
     (Object.entries(live.mcpServers || {}) as Array<[string, McpServerEntry]>).filter(
       (pair): pair is [string, PiServerEntry] => !pair[0].startsWith('_') && Boolean(pair[1]?.command) && pair[1].enabled !== false,
@@ -107,7 +108,7 @@ async function dependencyRules(state: State): Promise<DependencyRule[]> {
         throw invalid();
     }
     if (!rule.agent && !rule.skill && !rule.piCommand && !rule.piNpx) throw invalid();
-    if (rule.agent && !['pi', 'codex', 'dsh'].includes(rule.agent)) throw invalid();
+    if (rule.agent && !isHostName(rule.agent)) throw invalid();
     if (rule.platform && !['darwin', 'linux'].includes(rule.platform)) throw invalid();
     if (!('install' in rule)) {
       if (!rule.executable) throw invalid();
@@ -126,10 +127,10 @@ async function dependencyRules(state: State): Promise<DependencyRule[]> {
 }
 
 export async function dependencyPlan(state: State): Promise<DependencyPlanItem[]> {
-  const servers = state.agents.includes('pi') ? await piServers(state) : {};
+  const servers = state.agents.includes(HOST_SPECS.pi.name) ? await piServers(state) : {};
   const plans = new Map<string, DependencyPlanItem>();
   for (const rule of await dependencyRules(state)) {
-    if (rule.agent && !state.agents.includes(rule.agent as HostName)) continue;
+    if (rule.agent && (!isHostName(rule.agent) || !state.agents.includes(rule.agent))) continue;
     if (rule.platform && rule.platform !== process.platform) continue;
     const reasons: string[] = [];
     if (rule.skill && existsSync(join(state.source, 'skills', rule.skill, 'SKILL.md'))) reasons.push(`shared skill ${rule.skill}`);

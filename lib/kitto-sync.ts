@@ -1,0 +1,182 @@
+import { existsSync } from 'node:fs';
+import { lstat, readlink, readdir, rename, rm } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { applyInstructions, hostSkillRoots, instructionPlan } from './host-config.ts';
+import { planCodexMcp } from './codex-mcp.ts';
+import { present, replaceDirectory, treeHash } from './fs-atomic.ts';
+import { connectNative, planConnect, planDeploy } from './hosts/index.ts';
+import { HOST_SPECS } from './hosts/registry.ts';
+import { kittoHome } from './kitto-home.ts';
+import { sameLocation } from './paths.ts';
+import { get, list, recordedHash, replaceScope } from './ownership.ts';
+import { git } from './process.ts';
+import { MANAGED_PACKAGES_FILE } from './state-schema.ts';
+import { stateHome } from './state-homes.ts';
+import { saveKittoState } from './state-io.ts';
+import { applyToolNode, describeToolNode, planToolNode } from './tool-node.ts';
+import type { InstructionPlan } from './host-config.ts';
+import type { McpOperation } from './codex-mcp.ts';
+import type { SourceRevision, State } from '../types/kitto.d.ts';
+import type { ToolNodePlan } from './tool-node.ts';
+
+type SkillAction = 'copy' | 'remove' | 'keep' | 'same' | 'linked';
+
+type SkillPlanItem =
+  | { name: string; target: string; action: 'remove'; source?: string; hash?: string }
+  | { name: string; target: string; action: 'keep'; source?: string; hash?: string }
+  | { name: string; target: string; action: 'copy' | 'same' | 'linked'; source: string; hash: string };
+
+interface SkillRoot {
+  name: string;
+  source: string;
+  target: string;
+}
+
+interface SkillGroup extends SkillRoot {
+  plans: SkillPlanItem[];
+}
+
+export interface ConfigurationPlan {
+  groups: SkillGroup[];
+  instructions: InstructionPlan[];
+  mcp: McpOperation[] | undefined;
+  toolNode: ToolNodePlan;
+}
+
+async function existingSkillAction(
+  target: string,
+  source: string,
+  nextHash: string,
+  previous: string | null | undefined,
+  keepUnowned: boolean,
+): Promise<SkillAction> {
+  const stat = await lstat(target);
+  if (stat.isSymbolicLink()) {
+    if (sameLocation(resolve(dirname(target), await readlink(target)), source)) return 'linked';
+    if (keepUnowned) return 'keep';
+    throw new Error(`Skill conflict: ${target} links elsewhere. Preserved.`);
+  }
+  if (keepUnowned && !stat.isDirectory()) return 'keep';
+  const current = await treeHash(target).catch((error: NodeJS.ErrnoException): null => {
+    if (keepUnowned && error.code === 'KITTO_UNSUPPORTED_SKILL_ENTRY') return null;
+    throw error;
+  });
+  if (current === nextHash) return 'same';
+  if (current === previous) return 'copy';
+  if (keepUnowned) return 'keep';
+  throw new Error(`Skill conflict: ${target} differs from the source and last deployment. Preserved.`);
+}
+
+async function skillPlan(root: string, destination: string, state: State, group: string): Promise<SkillPlanItem[]> {
+  const plans: SkillPlanItem[] = [];
+  const keepExisting = state.keepExistingSkills === true;
+  const owned = list(state, 'skill', group, 'owned').map((entry) => entry.name);
+  const kept = list(state, 'skill', group, 'kept').map((entry) => entry.name);
+  const entries = (await present(root)) ? await readdir(root, { withFileTypes: true }) : [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !existsSync(join(root, entry.name, 'SKILL.md'))) continue;
+    const source = join(root, entry.name),
+      target = join(destination, entry.name);
+    const nextHash = await treeHash(source);
+    let action: SkillAction = 'copy';
+    if (await present(target)) {
+      const keepUnowned = keepExisting && get(state, 'skill', group, entry.name)?.status !== 'owned';
+      action =
+        keepUnowned && kept.includes(entry.name)
+          ? 'keep'
+          : await existingSkillAction(target, source, nextHash, recordedHash(state, 'skill', group, entry.name), keepUnowned);
+    }
+    plans.push({ name: entry.name, source, target, hash: nextHash, action });
+  }
+  for (const name of owned) {
+    if (plans.some((plan) => plan.name === name)) continue;
+    const target = join(destination, name);
+    if (await present(target)) {
+      if ((await lstat(target)).isSymbolicLink() || (await treeHash(target)) !== recordedHash(state, 'skill', group, name))
+        throw new Error(`Removed skill has local changes: ${target}. Preserved.`);
+      plans.push({ name, target, action: 'remove' });
+    }
+  }
+  for (const name of kept) {
+    if (plans.some((plan) => plan.name === name)) continue;
+    const target = join(destination, name);
+    if (await present(target)) plans.push({ name, target, action: 'keep' });
+  }
+  return plans;
+}
+
+export async function configurationPlan(state: State): Promise<ConfigurationPlan> {
+  const roots: SkillRoot[] = [
+    { name: 'shared', source: join(state.source, 'skills'), target: join(stateHome(state, 'agentsHome'), 'skills') },
+    ...hostSkillRoots(state),
+  ];
+  const groups: SkillGroup[] = [];
+  for (const root of roots) {
+    const plans = await skillPlan(root.source, root.target, state, root.name);
+    for (const plan of plans) console.log(`skill ${plan.action}: ${plan.name} (${root.name})`);
+    groups.push({ ...root, plans });
+  }
+  const instructions = await instructionPlan(state);
+  for (const plan of instructions) console.log(`instructions ${plan.before === plan.after ? 'same' : 'sync'}: ${plan.target}`);
+  const mcp = state.agents.includes(HOST_SPECS.codex.name) ? await planCodexMcp(state) : undefined;
+  const toolNode = await planToolNode(state);
+  describeToolNode(toolNode);
+  return { groups, instructions, mcp, toolNode };
+}
+
+export async function deploy(state: State, apply: boolean, plan: ConfigurationPlan | undefined = undefined): Promise<void> {
+  const { groups, instructions, toolNode } = plan ?? (await configurationPlan(state));
+  const deployment = apply ? sourceRevision(state.source) : undefined;
+  const { sync, postSkills } = planDeploy(state);
+  for (const action of sync) await (apply ? action.apply() : action.preview());
+  if (!apply) {
+    const connectable = state.ready
+      ? []
+      : planConnect(state)
+          .filter((action) => action.kind !== 'note')
+          .map((action) => action.host);
+    if (connectable.length) console.log(`Connect native Kitto integrations: ${connectable.join(', ')}`);
+    return;
+  }
+  await applyInstructions(state, instructions);
+  await applyToolNode(state, toolNode);
+  for (const { name, plans } of groups) {
+    const owned: Record<string, string> = {};
+    const kept: string[] = [];
+    for (const plan of plans) {
+      if (plan.action === 'copy') await replaceDirectory(plan.source, plan.target);
+      else if (plan.action === 'remove') {
+        const trash = `${plan.target}.kitto-remove-${process.pid}`;
+        await rename(plan.target, trash);
+        await rm(trash, { recursive: true, force: true });
+      }
+      if (plan.action === 'keep') kept.push(plan.name);
+      else if (plan.action !== 'remove') owned[plan.name] = plan.hash;
+    }
+    replaceScope(state, 'skill', name, { owned, kept });
+  }
+  await saveKittoState(kittoHome(), state);
+  for (const action of postSkills) await action.apply();
+  if (!state.ready) {
+    await connectNative(state);
+    state.runtimeHash = await treeHash(join(kittoHome(), 'runtime'));
+  }
+  state.deployed = deployment;
+  state.ready = true;
+  await saveKittoState(kittoHome(), state);
+  await dropImportedPiFile(state);
+}
+
+export function sourceRevision(source: string): SourceRevision {
+  const status = git(source, ['status', '--porcelain', '--branch']).split('\n');
+  return {
+    commit: git(source, ['rev-parse', 'HEAD']),
+    dirty: status.length > 1,
+    detached: status[0] === '## HEAD (no branch)',
+  };
+}
+
+async function dropImportedPiFile(state: State): Promise<void> {
+  if (!state.migration?.pi?.imported) return;
+  await rm(join(state.source, HOST_SPECS.pi.configDir, 'local', MANAGED_PACKAGES_FILE), { force: true });
+}

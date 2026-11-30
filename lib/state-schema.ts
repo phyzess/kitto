@@ -5,6 +5,7 @@ import { packageHash, packageKey } from './package-key.ts';
 import type { OwnershipEntry, OwnershipKind, OwnershipLedger } from './ownership.ts';
 import type { State } from '../types/kitto.d.ts';
 
+import { HOST_SPECS, isHostName } from './hosts/registry.ts';
 export interface MigrationRecord {
   from: 1;
   present: string[];
@@ -174,8 +175,8 @@ export function downgradeState(input: AnyState): AnyState {
           instructions[scope] = entry.hash;
         }
       } else if (kind === 'mcp') {
-        if (scope === 'dsh') continue;
-        if (scope !== 'codex') throw unrepresentable(`mcp scope ${scope}`);
+        if (scope === HOST_SPECS.dsh.name) continue;
+        if (!isHostName(scope) || scope !== HOST_SPECS.codex.name) throw unrepresentable(`mcp scope ${scope}`);
         for (const [name, entry] of Object.entries(entries)) {
           if (entry.status === 'owned') codex[name] = entry.hash;
           else if (entry.status === 'pending') {

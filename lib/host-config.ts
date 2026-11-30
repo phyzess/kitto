@@ -6,6 +6,7 @@ import { INSTRUCTIONS_NAME } from './state-schema.ts';
 import type { HostName, State } from '../types/kitto.d.ts';
 import { stateHome } from './state-homes.ts';
 
+import { HOST_SPECS } from './hosts/registry.ts';
 export interface InstructionPlan {
   name: HostName;
   target: string;
@@ -40,25 +41,29 @@ export function composeInstructions(...sections: unknown[]): string {
 }
 
 export function hostSkillRoots(state: State): Array<{ name: HostName; source: string; target: string }> {
-  return state.agents.map((name) => ({
-    name,
-    source: join(state.source, 'config', name, 'skills'),
-    target: join(stateHome(state, `${name}Home`), 'skills'),
-  }));
+  return state.agents.map((name) => {
+    const spec = HOST_SPECS[name];
+    return {
+      name,
+      source: join(state.source, spec.configDir, 'skills'),
+      target: join(stateHome(state, spec.homeKey), spec.skillFallbackDir),
+    };
+  });
 }
 
 export async function instructionPlan(state: State): Promise<InstructionPlan[]> {
   const plans: InstructionPlan[] = [];
   const common = await optionalText(join(state.source, 'config/instructions/common.md'));
-  if (common === null && state.agents.some((name) => name !== 'pi')) {
+  if (common === null && state.agents.some((name) => name !== HOST_SPECS.pi.name)) {
     throw new Error('Missing shared instructions: config/instructions/common.md.');
   }
   const reserved = [begin, end, hostAddendumBoundary];
   if (reserved.some((marker) => common?.includes(marker))) throw new Error('Reserved Kitto markers in shared instructions.');
-  for (const name of state.agents.filter((name) => name !== 'pi')) {
-    const addendum = await optionalText(join(state.source, 'config', name, 'AGENTS.md'));
-    const home = stateHome(state, `${name}Home`);
-    const target = join(home, 'AGENTS.md');
+  for (const name of state.agents.filter((name) => name !== HOST_SPECS.pi.name)) {
+    const spec = HOST_SPECS[name];
+    const addendum = await optionalText(join(state.source, spec.configDir, spec.instructionsFile));
+    const home = stateHome(state, spec.homeKey);
+    const target = join(home, spec.instructionsFile);
     if (reserved.some((marker) => addendum?.includes(marker))) throw new Error(`Reserved Kitto markers in ${name} instructions.`);
     const stat = await lstat(target).catch((error: NodeJS.ErrnoException): null => {
       if (error.code === 'ENOENT') return null;
@@ -87,7 +92,7 @@ export async function instructionPlan(state: State): Promise<InstructionPlan[]> 
       if (current !== previous && current !== block) throw new Error(`Local changes inside the Kitto block in ${target}. Preserved.`);
       after = before.slice(0, start) + block + before.slice(stop);
     }
-    if (name === 'codex' && block && existsSync(join(home, 'AGENTS.override.md'))) {
+    if (name === HOST_SPECS.codex.name && block && existsSync(join(home, 'AGENTS.override.md'))) {
       console.log('Codex AGENTS.override.md takes precedence over the synced AGENTS.md.');
     }
     plans.push({ name, target, before, after, block, mode: stat?.mode });
