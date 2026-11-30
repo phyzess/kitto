@@ -88,7 +88,7 @@ DSH Desktop 独占 `desktop` 配置档。当前 v1 支持部署全局 `AGENTS.md
 kitto setup --agents dsh --dsh-profile desktop
 ```
 
-重新打开 Desktop 即可生效。需要完整 bundle、scoped 规则或 MCP 同步请改用 `--dsh-profile web`（切换 profile 前先执行维护 skill 的 `maintain remove --apply`）。详见 [使用指南](docs/usage.md#dsh-desktop-配置档v1仅全局规则与-skills) 与 [DSH Desktop roadmap](docs/roadmap.md)。
+重新打开 Desktop 即可生效。需要完整 bundle、scoped 规则或 MCP 同步请改用 `--dsh-profile web`（切换 profile 前先执行 `kitto remove --apply`）。详见 [使用指南](docs/usage.md#dsh-desktop-配置档v1仅全局规则与-skills) 与 [DSH Desktop roadmap](docs/roadmap.md)。
 
 ## 文档导航
 

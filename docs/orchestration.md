@@ -10,7 +10,7 @@
 | 宿主 addendum | `config/dsh/AGENTS.md`、`config/codex/AGENTS.md`、`config/pi/AGENTS.md` | 各宿主的执行面：AgentTeams 路由、单模型降级、Pi 能力适配。 |
 | 共享 skill | `skills/dev-orchestration/SKILL.md` | 完整 playbook：DAG 模板、任务合同、证据、升级、反模式。部署到 `~/.agents/skills`。 |
 | 无头子任务脚本 | `skills/dev-orchestration/scripts/run-worker.ts` | 统一封装 Pi/Codex 无头子任务调用、超时与结构化输出，避免手工拼 shell 参数。 |
-| 独立外审 skill | `skills/agy-consult/SKILL.md`（+ `scripts/agy-consult.ts`） | 通过本机 Antigravity CLI（`agy`）获取只读的独立第二意见与架构/代码评审。 |
+| 独立外审 skill | `skills/agy-consult/SKILL.md`（+ `scripts/agy-ask.ts`） | 通过本机 Antigravity CLI（`agy`）获取只读的独立第二意见与架构/代码评审。 |
 | 共享 skill（成本） | `skills/context-budget/SKILL.md` | 上下文阈值、handoff 模板、审计用法与反模式。 |
 | 交接与审计脚本 | `skills/context-budget/scripts/handoff.ts`、`dsh-usage.ts` | `handoff.ts` 采集当前仓库与会话上下文生成确定性交接单；`dsh-usage.ts` 只读扫 `$DSH_HOME/sessions` 统计消耗。 |
 | 项目记忆脚本 | `skills/hindsight/scripts/hindsight.ts` | 提供确定性的 `add` / `recall` / `search` 项目记忆读写，替代易碎的 shell 拼接。 |
