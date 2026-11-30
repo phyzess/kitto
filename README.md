@@ -1,65 +1,98 @@
 # Kitto
 
-Kitto 把一套工作规则和 skills 带到 Pi、Codex 和 DeepSeek Harness（DSH）。每台机器设置一次。之后照常从项目目录启动 agent，或在 DSH Web 中选择项目。
+Kitto 把一套统一的工作规则、确定性 skills 和自适应模型路由带到 **Pi**、**Codex** 和 **DeepSeek Harness（DSH）**。每台机器配置一次，之后直接从项目目录启动 agent，或在 DSH Web 中打开项目即可生效。
 
-## 换一台新机器
+## Kitto 提供什么
 
-准备好 Node.js 26 和 Git，在终端运行：
+| 能力 | 说明 |
+| --- | --- |
+| **跨宿主规则共享** | 共用规则集中在 [config/instructions/common.md](config/instructions/common.md)，各宿主只维护自己的增量配置，避免三处重复漂移 |
+| **开箱即用的确定性 Skills** | 内置 15 个共享 skills（如 `agy-consult` 独立外审、`hindsight` 项目记忆、`gh-doctor` GitHub 诊断、`context-budget` 交接与审计、`dev-orchestration` 无头派发、`kitto-worktree`、`codegraph`、`tdd`、`diagnose` 等），关键步骤由脚本执行而非靠模型口头遵守 |
+| **自适应模型路由** | `kitto route` 提供零推理预检（`probe`）、UTC 峰谷避让、多池/模型级故障隔离（`report-failure`）与按角色快捷选路（`resolve`） |
+| **多任务 Worktree 管理** | 按任务预览、创建、交接和清理隔离的 Git worktree，避免多 agent 踩踏同一工作区 |
+
+## 快速开始
+
+前提：本机已安装 **Node.js 26+** 和 **Git**。
+
+### 1. 新机器首次安装
 
 ```bash
 npx --yes @phyzess/kitto@latest setup
 ```
 
-用 ↑↓ 移动、空格勾选宿主、Enter 确认。随后从菜单选择配置来源，指定本地路径或 Git URL 时直接输入。选「使用默认 Kitto 配置」即可部署仓库里的规则、skills 和各宿主的 Kitto 集成。选择 Pi 时还会同步 Pi 包、扩展和 MCP 设置。已有自己的配置仓库时，可以填 Git URL 或本地路径。向导会询问是否补装缺少的 CLI 和辅助依赖，也可以在同一次运行里先预览，再确认安装。
+按向导提示操作：用 ↑↓ 移动、空格勾选宿主（Pi / Codex / DSH）、Enter 确认。
 
-这是新机器唯一的安装入口。已经有 Kitto 源码时，在源码根目录运行 `./setup.sh --source .`；如果这台机器已经完成过 setup，直接 `./setup.sh` 会复用 state 里记录的配置源（没有 state 时会 clone 默认的 GitHub 仓库）。两种方式最终都执行 `kitto setup`。Pi 适配器是 Kitto 内部模块，见 [Pi 配置参考](docs/pi.md#pi-适配器)。
+- **配置来源**：选「使用默认 Kitto 配置」即可部署本仓库的规则、skills 和原生集成；已有自己的配置仓库时填 Git URL 或本地路径。
+- **从源码安装**：已有源码时在根目录运行 `./setup.sh --source .`；已完成过 setup 的机器直接 `./setup.sh` 会复用 `state.json` 中记录的配置源。
+- **首次生效注意**：Codex 需在 `/hooks` 中信任 Kitto 的 SessionStart hook；正在运行的 DSH 非 Desktop 服务需重启对应 profile；宿主登录与私有 MCP 凭据由本机账号自行管理。
 
-## 以后才建工作区怎么办？
+### 2. 跨机器同步配置
 
-假设你会把项目放在 `~/workspaces/workspace-1/repo-a`。向导问「工作区父目录」时填 `~/workspaces`，即使这个目录还没建。以后在里面新建工作区、clone repo，开启新会话即可，无需再次 setup。
+在配置仓库修改、提交并推送后，到另一台机器执行：
 
-| 希望谁使用这条规则 | 写在哪里 |
+```bash
+npx --yes @phyzess/kitto@latest update          # 预览变更，不写入
+npx --yes @phyzess/kitto@latest update --apply  # 拉取配置、刷新 runtime 并部署
+```
+
+也可以在 agent 会话里直接说「用 Kitto 检查并同步配置」。
+
+### 3. 升级宿主 CLI（显式、只升到基线）
+
+`update` 不会自动升级 Pi / Codex / DSH；宿主升级通过独立命令显式执行，默认只升到 Kitto 已验证基线：
+
+```bash
+npx --yes @phyzess/kitto@latest hosts          # 查看当前版本、Kitto 基线与升级命令
+npx --yes @phyzess/kitto@latest hosts --apply  # 将低于基线的已选宿主升到基线
+```
+
+可用 `--host NAME` 限定单个宿主，`--version X.Y.Z` 显式覆盖版本（非基线版本会提示未经验证）。升级后重启宿主生效。
+
+## 常用命令速查
+
+| 命令 | 用途 |
 | --- | --- |
-| 当前账号下的所有项目 | `~/.local/share/kitto/global/AGENTS.md`，向导会打印实际路径 |
-| `workspace-1` 下所有 repo | `~/workspaces/workspace-1/AGENTS.md` |
-| 只有 repo-a | repo-a 自己的 `AGENTS.md`，可以随代码提交 |
+| `kitto setup` | 交互式首次安装或重配宿主与工作区（加 `--dry-run` 预览，`--recover` 回滚 runtime） |
+| `kitto update [--apply]` | 拉取配置源、刷新 Kitto runtime 并重新部署规则、skills 与 MCP |
+| `kitto status` | 查看当前已部署提交、`kitto-node` 启动器健康状态与 CodeGraph 索引状态 |
+| `kitto hosts [--apply]` | 核对或升级已选宿主 CLI 到 Kitto 验证基线 |
+| `kitto deps` / `kitto versions` | 检查 skills/MCP 依赖的本机可执行文件与工具版本 |
+| `kitto route probe` / `resolve` | 采集池健康与价格窗口快照，并按角色/层级/宿主解析推荐路由 |
+| `kitto worktree` | 盘点、预览或管理任务级 Git worktree |
 
-全局和工作区的 skills 放在同层的 `.agents/skills/<名称>/SKILL.md`。没有额外约定时，工作区可以保持空白。父目录之外的项目也能使用账号的全局配置。
+> 未全局安装时，把上面命令里的 `kitto` 替换为 `npx --yes @phyzess/kitto@latest` 即可。
 
-Codex 首次需要在 `/hooks` 中信任 Kitto 的 SessionStart hook。正在运行的 DSH 非 Desktop profile/服务需要重启对应 profile。宿主登录和私有 MCP 凭据由各账号配置。
+## 规则与工作区分层
 
-### DSH Desktop
+假设项目放在 `~/workspaces/workspace-1/repo-a`，向导询问「工作区父目录」时填 `~/workspaces`（目录尚未创建也可以）。之后在里面新建工作区、clone 仓库、开新会话即可自动生效，无需再次 setup。
 
-DSH Desktop 独占 `desktop` 配置档。Kitto v1 可以为它部署全局 `AGENTS.md`、DSH 专属 skills 和共享 `~/.agents/skills`，但不会安装 Kitto bundle、写 `profiles/desktop/cordis.patch.yml` 或注册 workspace scope。Kitto 不要求本机 `dsh` CLI，也不会用 npm 补装它，也不需要 pnpm。启动一次 Desktop 初始化 profile，然后完全退出 App，运行：
+| 生效范围 | 规则文件位置 | 对应 skills 目录 |
+| --- | --- | --- |
+| 当前账号所有项目 | `~/.local/share/kitto/global/AGENTS.md`（向导会打印实际路径） | `~/.local/share/kitto/global/.agents/skills/<名称>/SKILL.md` |
+| 单个工作区下所有 repo | `~/workspaces/workspace-1/AGENTS.md` | `~/workspaces/workspace-1/.agents/skills/<名称>/SKILL.md` |
+| 单个仓库（可随代码提交） | `repo-a/AGENTS.md` | `repo-a/.agents/skills/<名称>/SKILL.md` |
 
-```bash
-npx --yes @phyzess/kitto setup --agents dsh --dsh-profile desktop
-```
+- **共享层 + 宿主增量**：部署时 Kitto 将 [config/instructions/common.md](config/instructions/common.md) 与 `config/<宿主>/AGENTS.md` 拼接后写入各宿主（Pi 整份写入，Codex / DSH 只更新 Kitto 标记块、保留块外本机内容）。修改通用规则只需改 `common.md`。
+- **私有覆盖**：本机或团队私有的 MCP / 规则覆盖放在本机私有文件（见 `config/pi/AGENTS.private.example.md` 与 `config/pi/mcp.private.example.json`），不会混入公共仓库。
 
-重新打开 Desktop 后生效。需要 Kitto bundle、scoped 规则或 MCP 同步时，改用 `--dsh-profile web`；Desktop 内置 CLI 不能为 Kitto 提供这些能力。切换 profile 前先运行维护 skill 的 `maintain remove --apply` 解除当前集成。细节见[使用指南](https://github.com/phyzess/kitto/blob/main/docs/usage.md#dsh-desktop-配置档v1仅全局规则与-skills)。Desktop 的深度支持（受控写 profile patch、内置 CLI、bundle 边界）仍暂缓，只记录在 [DSH Desktop roadmap](https://github.com/phyzess/kitto/blob/main/docs/roadmap.md) 中。
+## DSH Desktop
 
-## 规则共享层
+DSH Desktop 独占 `desktop` 配置档。当前 v1 支持部署全局 `AGENTS.md`、DSH 专属 skills 与共享 `~/.agents/skills`，**不**安装 Kitto bundle、不写 `cordis.patch.yml`、不注册 workspace scope，也无需本机 `dsh` CLI 或 `pnpm`。
 
-三个宿主的共同工作规则集中在 [config/instructions/common.md](config/instructions/common.md)，各宿主的 `config/<宿主>/AGENTS.md` 只保留自己的 addendum（Pi 的 MCP 工具表、浏览器与评审约定；Codex/DSH 的 skill 回退路径等）。Kitto 部署时直接拼接两者（中间有一行 `<!-- kitto:host-addendum -->` 分隔哨兵），不使用模板：Pi 组合后整份写入 `$PI_CODING_AGENT_DIR/AGENTS.md`（默认 `~/.pi/agent/AGENTS.md`）；Codex 和 DSH 写入各自全局 `AGENTS.md` 的 Kitto 标记块，块外内容保持本机所有。改共享规则只改 `common.md`；Pi 的 维护命令 `export` 只导出 Pi 专属段，不会把共享规则写回 addendum。细节见[配置与同步指南](https://github.com/phyzess/kitto/blob/main/docs/usage.md#规则共享层与宿主-addendum)。
-
-## 把改动带到下一台机器
-
-把需要跨机器分发的内容改在配置仓库里，提交并推送。另一台机器运行：
-
-```bash
-npx --yes @phyzess/kitto@latest update          # 预览，不写入
-npx --yes @phyzess/kitto@latest update --apply  # 拉取配置、刷新 runtime、部署
-```
-
-`update` 先按 checkout 记录的分支/tag 更新配置源，再刷新 Kitto 自己的 runtime 副本，最后重新部署规则、skills 与 MCP（原生插件注册仍指向 runtime 路径，无需重装）。它不会升级 Pi、Codex、DSH 宿主 CLI；宿主升级用独立的 `kitto hosts`（只升到基线）或各自的原生包管理器，升级后重启宿主以加载新的插件代码。checkout 丢失时按记录的 `sourceUrl`/`sourceRef` 恢复；tag 固定、ref 未知或远端分支已删除时不会猜测，会提示原地重建 checkout 后重跑 setup，或换一个 `KITTO_HOME`。在 agent 会话里也可以说「用 Kitto 检查并同步配置」。直接编辑全局或工作区文件会在对应目录生效，想跨机器复用时需将它们纳入自己的版本管理。
-
-宿主 CLI 的升级同样是显式操作，并且只升到 Kitto 已验证的基线，不追最新版，也不会自动发生：
+先启动一次 Desktop 初始化 profile，完全退出 App 后运行：
 
 ```bash
-npx --yes @phyzess/kitto@latest hosts          # 只读：当前版本、Kitto 基线、升级命令
-npx --yes @phyzess/kitto@latest hosts --apply  # 只把低于基线的已选宿主升到基线
+npx --yes @phyzess/kitto@latest setup --agents dsh --dsh-profile desktop
 ```
 
-`--host NAME` 限定一个宿主；`--version X.Y.Z` 是显式覆盖（默认仍用已验证基线），固定非基线版本时 `--check` 和 `--apply` 都会提示该版本未经 Kitto 验证。未选宿主不动，`desktop` DSH 由 Desktop App 管理。细节见[使用指南](https://github.com/phyzess/kitto/blob/main/docs/usage.md#宿主-cli只升到已验证基线不自动更新)。
+重新打开 Desktop 即可生效。需要完整 bundle、scoped 规则或 MCP 同步请改用 `--dsh-profile web`（切换 profile 前先执行维护 skill 的 `maintain remove --apply`）。详见 [使用指南](docs/usage.md#dsh-desktop-配置档v1仅全局规则与-skills) 与 [DSH Desktop roadmap](docs/roadmap.md)。
 
-[配置与同步指南](https://github.com/phyzess/kitto/blob/main/docs/usage.md) · [开发任务编排](docs/orchestration.md) · [Pi 配置参考](https://github.com/phyzess/kitto/blob/main/docs/pi.md) · [DSH Desktop roadmap](https://github.com/phyzess/kitto/blob/main/docs/roadmap.md) · [版本记录](CHANGELOG.md)
+## 文档导航
+
+- [配置与同步指南](docs/usage.md) — 安装、更新、所有权台账、`kitto-node`、DSH Desktop 与故障恢复详解
+- [模型路由指南](docs/model-routing.md) — 自适应预检、UTC 峰谷窗口、凭据回退、多池健康与确认门禁
+- [开发任务编排](docs/orchestration.md) — T0/T1/T2 分级、模型分工、上下文成本预算与无头子任务派发
+- [Pi 配置参考](docs/pi.md) — Pi 适配器、本机覆盖目录、私有 MCP 与环境变量模板
+- [DSH Desktop roadmap](docs/roadmap.md) — Desktop 深度支持的阶段规划
+- [版本记录](CHANGELOG.md) — 变更历史与 Unreleased 列表
