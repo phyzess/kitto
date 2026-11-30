@@ -6,17 +6,16 @@ Pi 的 `i-have-adhd` 扩展默认常开（`$PI_CODING_AGENT_DIR/.i-have-adhd-alw
 
 ### Pi 能力适配
 
-配置在 `$PI_CODING_AGENT_DIR/mcp.json`（默认 `~/.pi/agent/mcp.json`）；涉及 wiki/Confluence/Jira/GitLab 时先检查 `/mcp` 的实际连接状态，再决定是否使用，不要仅按配置文件推断可用。
+涉及外部 MCP 服务时先检查 `/mcp` 的实际连接状态，再决定是否使用，不要仅按配置文件推断可用。
 
 | Server | Tools | 用途 |
 |---|---|---|
-| atlassian | confluence_search/get_page/create/update…、jira_search/get_issue/create/transition… | RC wiki(wiki.ringcentral.com)与 Jira 工单。产品文档页先 confluence_search 找 pageId 再 get_page(convert_to_markdown: true) |
-| gitlab | MR/issue/CI(21 个) | int.rclabenv.com 代码评审/流水线 |
 | context7 | 库文档查询 | 依赖/框架最新 API 文档 |
 | codegraph | codegraph_*(直连工具) | 代码结构与影响分析(见共享规则的「工具与验证」) |
 | dap-debug | lldb/debugpy attach | 断点调试(见共享规则的「改动与调试」) |
 | ast-grep | 结构化搜索 | 大规模代码模式检索/改写 |
 | chrome-devtools | CDP 级调试 | 仅当 ego-browser 覆盖不了时使用(浏览器任务默认见「浏览器默认」) |
+私人/工作场所 MCP 工具（如公司 wiki、Jira 或内部 GitLab）应参考 [AGENTS.private.example.md](https://github.com/phyzess/kitto/blob/main/config/pi/AGENTS.private.example.md) 与 [ADR 001](https://github.com/phyzess/kitto/blob/main/docs/adr/001-configuration-and-host-boundaries.md)，记录在 `$PI_CODING_AGENT_DIR/AGENTS.md` 的 Kitto 管理块之外。
 
 MCP 懒连接并通过代理按需发现工具。subagents 和 hindsight 都是扩展能力：存在且适合当前任务时使用，不可用时按 workspace `AGENTS.md` 降级。
 

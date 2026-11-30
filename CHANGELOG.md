@@ -6,6 +6,7 @@
 - Orchestration: add a deterministic headless Pi/Codex worker launcher and fast unit/integration test commands.
 - Skills: add `agy-consult` for independent plans and reviews through the local Antigravity CLI. It runs through `kitto-node`, accepts piped context and effort-suffixed model IDs, and sets explicit read-only permission rules by default. `kitto deps` lists a missing `agy` executable.
 - Diagnostics: add deterministic handoffs, a GitHub classic-Projects `gh-doctor` advisory, and `kitto status` launcher drift checks.
+- Pi: remove private corporate MCP endpoints from portable rules and add a placeholder private-overlay example (rule text unverified in live sessions).
 - `kitto versions` only suggests verifying MCP tools for shared skill dependencies with an active MCP reason.
 - Maintenance: include `skills/**/*.ts` in strict TypeScript checking and fix skill script types.
 - Maintenance: cover `skills/` scripts with `oxlint` through `npm run check`.
