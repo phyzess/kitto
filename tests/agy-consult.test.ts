@@ -97,7 +97,17 @@ test('agy-ask passes the pinned defaults and read-only settings, scrubs Google A
   for (const rule of ['command(find)', 'command(git branch)', 'command(git remote)']) {
     assert.equal(settings.permissions.allow.includes(rule), false, rule);
   }
-  for (const rule of ['write_file(*)', 'edit_file(*)', 'command(python3)', 'command(git apply)', 'command(xargs)', 'command(awk)']) {
+  for (const rule of [
+    'write_file(*)',
+    'edit_file(*)',
+    'command(python3)',
+    'command(git apply)',
+    'command(xargs)',
+    'command(awk)',
+    'command(git diff --output)',
+    'command(git log --output)',
+    'command(git show --output)',
+  ]) {
     assert.ok(settings.permissions.deny.includes(rule), rule);
   }
   assert.equal(Object.hasOwn(settings, 'allowNonWorkspaceAccess'), false);
@@ -152,6 +162,15 @@ test('agy-ask rejects an empty prompt and blank stdin', () => {
   const result = run(['  '], { input: '\n\t' });
   assert.equal(result.status, 2);
   assert.match(result.stderr, /empty prompt/);
+});
+
+test('agy-ask rejects a piped prompt over 100 KiB before spawning', (t) => {
+  const fake = stub(t);
+  const result = fake.run([], { input: 'é'.repeat((100 * 1024) / 2 + 1) });
+
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /prompt exceeds 102400 bytes/);
+  assert.deepEqual(readdirSync(fake.dir), ['agy']);
 });
 
 test('agy-ask omits the permission override with --write', (t) => {
@@ -240,6 +259,15 @@ test('agy-ask rejects a missing schema file', (t) => {
 
   assert.equal(result.status, 2);
   assert.match(result.stderr, /schema file not found: \.\/missing\.json/);
+});
+
+test('agy-ask forwards inline JSON schema verbatim', (t) => {
+  const fake = stub(t);
+  const schema = '{"type":"object"}';
+  const result = fake.run(['-C', fake.dir, '--json-schema', schema, 'prompt']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(flag(fake.invocation().args, '--json-schema'), schema);
 });
 
 test.for(['missing', 'file'])('agy-ask rejects a -C target that is %s', (dir, t) => {

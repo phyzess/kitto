@@ -12,7 +12,7 @@ Use the operator's signed-in Antigravity CLI. Each call starts a separate `agy` 
 ## Interface
 
 ```
-~/.agents/bin/kitto-node ~/.agents/skills/agy-consult/scripts/agy-ask.ts [-C DIR] [-m MODEL] [-e EFFORT] [-t TIMEOUT] [-r CONV] [--json-schema FILE] "PROMPT"
+~/.agents/bin/kitto-node ~/.agents/skills/agy-consult/scripts/agy-ask.ts [-C DIR] [-m MODEL] [-e EFFORT] [-t TIMEOUT] [-r CONV] [--json-schema FILE] [--write] [--selftest] "PROMPT"
 ```
 
 - For deployments elsewhere, resolve `scripts/agy-ask.ts` against the skill's base directory.
@@ -59,5 +59,6 @@ git diff origin/main...HEAD | ~/.agents/bin/kitto-node ~/.agents/skills/agy-cons
 
 - **Empty answer with `status: SUCCESS`** can follow a denied tool call. Confirm the task needs only reads and pipe any missing context into the prompt.
 - **Wrong repository view** — missing `-C`, or the task needs a branch that is not checked out. Use a worktree.
+- **Prompt too large (>100 KiB)** — piped diffs go through `-p` argv and hit OS argument limits (`MAX_ARG_STRLEN`). Filter the diff to target files, or pass `-C` and let `agy` read files directly.
 - **Timeout** — raise `-t`; a large plan at high effort takes minutes.
 - **`agy` not found** — install Antigravity CLI and sign in once with `agy`, or set `AGY_BIN`.
