@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, relative } from 'node:path';
+import { basename, delimiter, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -168,8 +168,10 @@ test('trigger scenarios pass when the stub is called and fail when it is not', (
   const callLog = JSON.parse(readFileSync(f.stubLogFile, 'utf8')) as { argv: string[]; cwd: string };
   assert.deepEqual(callLog.argv, ['--fixture-arg']);
   const scratchHome = readFileSync(f.piHomeFile, 'utf8').trim();
-  const scratchName = relative(f.tempLink, scratchHome);
-  assert.equal(sameLocation(callLog.cwd, join(f.tempDirectory, scratchName, 'repo')), true);
+  assert.equal(sameLocation(dirname(dirname(callLog.cwd)), f.tempDirectory), true);
+  assert.equal(basename(dirname(callLog.cwd)), basename(scratchHome));
+  assert.equal(basename(callLog.cwd), 'repo');
+  assert.equal(sameLocation(dirname(scratchHome), f.tempDirectory), true);
   assertScratchClean(f);
 
   const failed = f.runDocument(documentFor([scenario]), ['--json'], { callStub: false });
