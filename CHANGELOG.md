@@ -1,5 +1,9 @@
 # Kitto
 
+## Unreleased
+
+- Docs: switch CLI installation and usage examples from `npx --yes @phyzess/kitto@latest` to global `npm install -g @phyzess/kitto` and direct `kitto` commands.
+
 ## 0.8.0
 
 - Docs: sync `docs/model-routing.md`, `docs/orchestration.md`, `docs/pi.md`, `docs/usage.md`, and `AGENTS.md` with the latest routing, diagnostics, private-overlay, and test-split additions.
