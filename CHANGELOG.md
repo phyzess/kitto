@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Skills: add `agy-consult`, a read-only wrapper that asks the local Antigravity CLI (`agy`, Gemini 4 Neon) for an independent plan, a second opinion or a diff review on the operator's signed-in subscription, plus one shared rule on keeping that second opinion independent. `kitto deps` lists a missing `agy` executable. The shared rule text is unverified: the scenario dry run had no deployed `agy-consult`, so the trigger rows could not reach the skill.
+- Skills: add `agy-consult` for independent plans and reviews through the local Antigravity CLI. It runs through `kitto-node`, accepts piped context and effort-suffixed model IDs, and sets explicit read-only permission rules by default. `kitto deps` lists a missing `agy` executable.
 
 ## 0.7.0
 
