@@ -72,7 +72,8 @@ jobs:
           echo "TMPDIR=$RUNNER_TEMP/link-tmp" >> "$GITHUB_ENV"
       - run: bash -n setup.sh
       - run: python3 -m unittest discover -s tests -v
-      - run: npm ci --ignore-scripts
+      - name: Install dependencies
+        run: node scripts/ci-npm-ci.ts
       - run: npm run check:test-wiring
       - run: npm run lint:versions
       - run: npm run lint:invariants
@@ -102,7 +103,8 @@ jobs:
           mkdir "$RUNNER_TEMP/real-tmp"
           ln -s "$RUNNER_TEMP/real-tmp" "$RUNNER_TEMP/link-tmp"
           echo "TMPDIR=$RUNNER_TEMP/link-tmp" >> "$GITHUB_ENV"
-      - run: npm ci --ignore-scripts
+      - name: Install dependencies
+        run: node scripts/ci-npm-ci.ts
       - name: Build the package that the hosts load
         run: npm run build
       - name: Restore validated native hosts
@@ -138,7 +140,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version-file: '.node-version'
-      - run: npm ci --ignore-scripts
+      - name: Install dependencies
+        run: node scripts/ci-npm-ci.ts
       - name: Install exact DSH and run credential-free routing fixtures
         shell: bash
         run: |
