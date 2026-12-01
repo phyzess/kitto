@@ -5,10 +5,11 @@ description: Agent-curated private memory — retain and recall project and glob
 
 # Hindsight — Private Memory Vault
 
-Hindsight stores curated L1 insights in the host-agnostic Private Memory Vault (resolved in order: `--vault <dir>`, `$KITTO_VAULT_DIR`, `memory.dir` in `$KITTO_HOME/state.json`, or `$KITTO_HOME/vault`, defaulting to `~/.local/share/kitto/vault`):
+Hindsight stores curated memory in the host-agnostic Private Memory Vault (resolved in order: `--vault <dir>`, `$KITTO_VAULT_DIR`, `memory.dir` in `$KITTO_HOME/state.json`, or `$KITTO_HOME/vault`, defaulting to `~/.local/share/kitto/vault`):
 
-- Project L1: `<vault>/projects/<project-key>/insights.jsonl`
-- Global L1: `<vault>/global/insights.jsonl`
+- L1 insights: `<vault>/projects/<project-key>/insights.jsonl` and `<vault>/global/insights.jsonl`
+- L2 active handoffs: `<vault>/projects/<project-key>/handoffs/<ticket-or-branch>.md` (written via `context-budget/scripts/handoff.ts --vault`)
+- L3 private docs: `<vault>/global/{adrs,notes}/` and `<vault>/projects/<project-key>/{adrs,notes}/`
 
 `<project-key>` is derived from `git rev-parse --git-common-dir` and the normalized remote URL (`<slug>-<sha256_8>`), falling back to `local-<name>-<sha256_12>` for remote-less Git repos or `dir-<name>-<sha256_12>` for non-Git directories, so linked worktrees and separate clones share one key. Inspect it with `project-key [--dir <repo>] [--json]`.
 
@@ -26,13 +27,21 @@ At session start, and whenever memory may be relevant, load the latest 20 active
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts recall --limit 20
 ```
 
-Search active entries across `context`, `insight`, `tags`, and `file_paths`:
+When `--scope` is `project` or `all`, `recall` also prints a compact index of active L2 handoff filenames and first `#` headings on `stderr` without injecting full handoff bodies into `stdout`. Read a listed handoff file only when continuing that task.
+
+Search active L1 entries across `context`, `insight`, `tags`, and `file_paths`:
 
 ```bash
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts search '<keyword>' --limit 10
 ```
 
-Options: `--scope project|global|all` (default `all`), `--include-archived` (include archived or superseded entries), `--dir <repo>`, `--vault <dir>`, and `--json`. Missing files return empty results; malformed lines are skipped with a stderr warning.
+To search L3 private ADRs, notes, and L2 handoffs on demand alongside L1 insights (never bulk-loaded at startup), pass `--include-docs`:
+
+```bash
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts search '<keyword>' --include-docs --limit 10
+```
+
+Options: `--scope project|global|all` (default `all`), `--include-archived` (include archived or superseded entries), `--include-docs` (`search` only), `--dir <repo>`, `--vault <dir>`, and `--json`. Missing files return empty results; malformed lines are skipped with a stderr warning.
 
 ## When to RETAIN
 

@@ -852,3 +852,144 @@ test('isolated copy outside repository works with symlinked TMPDIR, repo, and va
   assert.equal(globalRecalled.status, 0, globalRecalled.stderr);
   assert.equal((JSON.parse(globalRecalled.stdout) as Entry[]).length, 1);
 });
+
+test('recall reports active L2 handoff index on stderr without polluting stdout', (t) => {
+  const box = sandbox(t);
+  initGitRepo(box.repo, box.env, 'https://github.com/phyzess/kitto.git');
+  const added = run(box, ['add', '--context', 'l1 ctx', '--insight', 'l1 insight', '--dir', box.repo, '--json']);
+  assert.equal(added.status, 0, added.stderr);
+  const entry = JSON.parse(added.stdout) as Entry;
+
+  const key = projectKeyFor(box);
+  const handoffsDir = join(box.vault, 'projects', key, 'handoffs');
+  mkdirSync(join(handoffsDir, 'nested'), { recursive: true });
+  writeFileSync(join(handoffsDir, 'nested', 'ignored.md'), '# Nested Ignored\n');
+  writeFileSync(join(handoffsDir, 'notes.txt'), '# Not Markdown\n');
+  writeFileSync(join(handoffsDir, 'b-no-heading.md'), 'plain body without heading\nSECRET_HANDOFF_BODY_TOKEN\n');
+  writeFileSync(
+    join(handoffsDir, 'a-kit-124.md'),
+    ['```sh', '# comment in code fence', '```', '# kitto 交接：wire L2 handoffs', '', 'SECRET_HANDOFF_BODY_TOKEN'].join('\n'),
+  );
+
+  const recallJson = run(box, ['recall', '--scope', 'all', '--dir', box.repo, '--json']);
+  assert.equal(recallJson.status, 0);
+  assert.deepEqual(JSON.parse(recallJson.stdout), [entry]);
+  assert.equal(recallJson.stdout.includes('SECRET_HANDOFF_BODY_TOKEN'), false);
+  assert.equal(recallJson.stderr.trim(), 'hindsight: active handoffs (2): a-kit-124.md — kitto 交接：wire L2 handoffs; b-no-heading.md');
+
+  const recallHuman = run(box, ['recall', '--scope', 'project', '--dir', box.repo]);
+  assert.equal(recallHuman.status, 0);
+  const lines = recallHuman.stdout
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Entry);
+  assert.deepEqual(lines, [entry]);
+  assert.match(recallHuman.stderr, /^hindsight: active handoffs \(2\): a-kit-124\.md — kitto 交接：wire L2 handoffs; b-no-heading\.md\n$/u);
+
+  const recallGlobal = run(box, ['recall', '--scope', 'global', '--dir', box.repo, '--json']);
+  assert.equal(recallGlobal.status, 0, recallGlobal.stderr);
+  assert.equal(recallGlobal.stderr, '');
+  assert.deepEqual(JSON.parse(recallGlobal.stdout), []);
+});
+
+test('search --include-docs scans L3 private docs and L2 handoffs with scope filtering and limit', (t) => {
+  type DocMatch = {
+    kind: 'doc';
+    scope: 'project' | 'global';
+    tier: 'adrs' | 'notes' | 'handoffs';
+    path: string;
+    title: string;
+    snippet: string;
+  };
+
+  const box = sandbox(t);
+  initGitRepo(box.repo, box.env, 'https://github.com/phyzess/kitto.git');
+  const l1 = run(box, ['add', '--context', 'quartz cache', '--insight', 'L1 insight about Quartz', '--dir', box.repo, '--json']);
+  assert.equal(l1.status, 0, l1.stderr);
+  const l1Entry = JSON.parse(l1.stdout) as Entry;
+
+  const key = projectKeyFor(box);
+  const globalAdr = join(box.vault, 'global', 'adrs', '001-quartz.md');
+  const globalNote = join(box.vault, 'global', 'notes', 'sync.md');
+  const projectAdr = join(box.vault, 'projects', key, 'adrs', '012-vault.md');
+  const projectNote = join(box.vault, 'projects', key, 'notes', 'quartz-filename-only.md');
+  const projectHandoff = join(box.vault, 'projects', key, 'handoffs', 'KIT-124.md');
+  for (const file of [globalAdr, globalNote, projectAdr, projectNote, projectHandoff]) {
+    mkdirSync(join(file, '..'), { recursive: true });
+  }
+  writeFileSync(globalAdr, '# Global Quartz ADR\n\nCross-project ADR decision.\n');
+  writeFileSync(globalNote, '# Sync Notes\n\nUses QUARTZ checksums in global notes.\n');
+  writeFileSync(projectAdr, '# Vault ADR\n\nProject-level quartz protocol details.\n');
+  writeFileSync(projectNote, '# Filename Match Title\n\nBody without the search word.\n');
+  writeFileSync(projectHandoff, '# Handoff: Quartz Migration\n\nContinue migrating handoffs.\n');
+
+  const l1Only = run(box, ['search', 'quartz', '--dir', box.repo, '--json']);
+  assert.equal(l1Only.status, 0, l1Only.stderr);
+  assert.deepEqual(JSON.parse(l1Only.stdout), [l1Entry]);
+
+  const allWithDocs = run(box, ['search', 'quartz', '--include-docs', '--limit', '10', '--dir', box.repo, '--json']);
+  assert.equal(allWithDocs.status, 0, allWithDocs.stderr);
+  const allResults = JSON.parse(allWithDocs.stdout) as Array<Entry | DocMatch>;
+  assert.equal(allResults.length, 6);
+  assert.deepEqual(allResults[0], l1Entry);
+  const docs = allResults.slice(1) as DocMatch[];
+  assert.deepEqual(
+    docs.map((doc) => ({ kind: doc.kind, scope: doc.scope, tier: doc.tier, path: doc.path, title: doc.title })),
+    [
+      { kind: 'doc', scope: 'global', tier: 'adrs', path: globalAdr, title: 'Global Quartz ADR' },
+      { kind: 'doc', scope: 'global', tier: 'notes', path: globalNote, title: 'Sync Notes' },
+      { kind: 'doc', scope: 'project', tier: 'adrs', path: projectAdr, title: 'Vault ADR' },
+      { kind: 'doc', scope: 'project', tier: 'notes', path: projectNote, title: 'Filename Match Title' },
+      { kind: 'doc', scope: 'project', tier: 'handoffs', path: projectHandoff, title: 'Handoff: Quartz Migration' },
+    ],
+  );
+  assert.match(docs[1].snippet, /QUARTZ checksums/u);
+  assert.equal(docs[3].snippet, 'Body without the search word.');
+
+  const globalOnly = run(box, ['search', 'quartz', '--include-docs', '--scope', 'global', '--dir', box.repo, '--json']);
+  assert.equal(globalOnly.status, 0, globalOnly.stderr);
+  const globalResults = JSON.parse(globalOnly.stdout) as DocMatch[];
+  assert.equal(globalResults.length, 2);
+  assert.deepEqual(
+    globalResults.map((doc) => doc.tier),
+    ['adrs', 'notes'],
+  );
+
+  const projectOnly = run(box, ['search', 'quartz', '--include-docs', '--scope', 'project', '--dir', box.repo, '--json']);
+  assert.equal(projectOnly.status, 0, projectOnly.stderr);
+  const projectResults = JSON.parse(projectOnly.stdout) as Array<Entry | DocMatch>;
+  assert.equal(projectResults.length, 4);
+  assert.deepEqual(
+    (projectResults.slice(1) as DocMatch[]).map((doc) => doc.tier),
+    ['adrs', 'notes', 'handoffs'],
+  );
+
+  const limited = run(box, ['search', 'quartz', '--include-docs', '--limit', '3', '--dir', box.repo]);
+  assert.equal(limited.status, 0, limited.stderr);
+  const limitedLines = limited.stdout
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Entry | DocMatch);
+  assert.equal(limitedLines.length, 3);
+  assert.deepEqual(limitedLines[0], l1Entry);
+  assert.equal((limitedLines[1] as DocMatch).path, globalAdr);
+  assert.equal((limitedLines[2] as DocMatch).path, globalNote);
+});
+
+test('search rejects --include-docs on all non-search subcommands with exit code 2', (t) => {
+  const box = sandbox(t);
+  const invalidCases: readonly string[][] = [
+    ['add', '--context', 'c', '--insight', 'i', '--include-docs', '--dir', box.repo],
+    ['recall', '--include-docs', '--dir', box.repo],
+    ['promote', 'id-1', '--include-docs', '--dir', box.repo],
+    ['archive', 'id-1', '--include-docs', '--dir', box.repo],
+    ['migrate', '--include-docs', '--dir', box.repo],
+    ['project-key', '--include-docs', '--dir', box.repo],
+  ];
+  for (const args of invalidCases) {
+    const result = run(box, args);
+    assert.equal(result.status, 2, `expected exit 2 for ${args.join(' ')}`);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /^hindsight: --include-docs is only valid with search/u);
+  }
+});

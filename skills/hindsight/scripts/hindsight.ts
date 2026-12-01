@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import type { Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -9,6 +10,7 @@ type EntryScope = 'project' | 'global';
 type QueryScope = EntryScope | 'all';
 type HostName = 'pi' | 'codex' | 'dsh' | 'agy' | 'unknown';
 type ProjectKind = 'remote' | 'local' | 'dir';
+type DocTier = 'adrs' | 'notes' | 'handoffs';
 
 type ParsedOptions = {
   command: Command;
@@ -23,10 +25,20 @@ type ParsedOptions = {
   scope: QueryScope | undefined;
   host: HostName | undefined;
   includeArchived: boolean;
+  includeDocs: boolean;
   limit: number;
   dir: string;
   vault: string | undefined;
   json: boolean;
+};
+
+type DocSearchMatch = {
+  kind: 'doc';
+  scope: EntryScope;
+  tier: DocTier;
+  path: string;
+  title: string;
+  snippet: string;
 };
 
 type HindsightRecord = Record<string, unknown> & {
@@ -90,7 +102,7 @@ const USAGE = `Usage: hindsight.ts <command> [options]
 Commands:
   add --context <text> --insight <text> [--tags <a,b>] [--files <p1,p2>] [--scope project|global] [--host pi|codex|dsh|agy|unknown] [--supersedes <id>] [--dir <repo>] [--vault <dir>] [--json]
   recall [--limit <n>] [--scope project|global|all] [--include-archived] [--dir <repo>] [--vault <dir>] [--json]
-  search <keyword> [--limit <n>] [--scope project|global|all] [--include-archived] [--dir <repo>] [--vault <dir>] [--json]
+  search <keyword> [--limit <n>] [--scope project|global|all] [--include-archived] [--include-docs] [--dir <repo>] [--vault <dir>] [--json]
   promote <id> [--dir <repo>] [--vault <dir>] [--json]
   archive <id> [--promoted-to <ref>] [--scope project|global] [--dir <repo>] [--vault <dir>] [--json]
   migrate [--dir <repo>] [--vault <dir>] [--json]
@@ -231,6 +243,7 @@ function parseArguments(argv: readonly string[]): ParseResult {
   let scope: QueryScope | undefined;
   let host: HostName | undefined;
   let includeArchived = false;
+  let includeDocs = false;
   let limit = first === 'recall' ? 20 : 10;
   let dir: string | undefined;
   let vault: string | undefined;
@@ -246,6 +259,11 @@ function parseArguments(argv: readonly string[]): ParseResult {
     if (arg === '--include-archived') {
       if (first !== 'recall' && first !== 'search') fail('--include-archived is only valid with recall or search');
       includeArchived = true;
+      continue;
+    }
+    if (arg === '--include-docs') {
+      if (first !== 'search') fail('--include-docs is only valid with search');
+      includeDocs = true;
       continue;
     }
 
@@ -336,6 +354,7 @@ function parseArguments(argv: readonly string[]): ParseResult {
     scope,
     host,
     includeArchived,
+    includeDocs,
     limit,
     dir: dir ?? resolve(process.cwd()),
     vault,
@@ -747,6 +766,141 @@ function searchableText(entry: Record<string, unknown>): string[] {
   return values;
 }
 
+function projectHandoffsDir(vaultDir: string, projectKey: string): string {
+  return join(vaultDir, 'projects', projectKey, 'handoffs');
+}
+
+function extractFirstHeading(content: string): string | null {
+  const text = content.startsWith('\uFEFF') ? content.slice(1) : content;
+  let inFence = false;
+  for (const line of text.split(/\r?\n/u)) {
+    if (/^\s*(?:```|~~~)/u.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = /^#{1,6}\s+(.+?)\s*#*$/u.exec(line.trim());
+    if (match && match[1].trim().length > 0) return match[1].trim();
+  }
+  return null;
+}
+
+function reportActiveHandoffs(vaultDir: string, projectKey: string): void {
+  const dir = projectHandoffsDir(vaultDir, projectKey);
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    throw error;
+  }
+
+  const names = entries
+    .filter(
+      (entry) =>
+        entry.name.toLowerCase().endsWith('.md') && (entry.isFile() || (entry.isSymbolicLink() && isExistingFile(join(dir, entry.name)))),
+    )
+    .map((entry) => entry.name)
+    .sort(compareStrings);
+  if (names.length === 0) return;
+
+  const items = names.map((name) => {
+    const text = readFileSync(join(dir, name), 'utf8');
+    const heading = extractFirstHeading(text);
+    return heading ? `${name} — ${heading}` : name;
+  });
+  process.stderr.write(`hindsight: active handoffs (${items.length}): ${items.join('; ')}\n`);
+}
+
+function collectMarkdownFiles(dir: string): string[] {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return [];
+    throw error;
+  }
+
+  const sorted = [...entries].sort((a, b) => compareStrings(a.name, b.name));
+  const files: string[] = [];
+  for (const entry of sorted) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectMarkdownFiles(fullPath));
+    } else if (entry.name.toLowerCase().endsWith('.md') && (entry.isFile() || (entry.isSymbolicLink() && isExistingFile(fullPath)))) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
+function truncateSnippet(text: string, maxLength = 160): string {
+  const normalized = text.trim().replace(/\s+/gu, ' ');
+  if (normalized.length <= maxLength) return normalized;
+  return `${normalized.slice(0, maxLength - 3).trimEnd()}...`;
+}
+
+function buildSnippet(content: string, keyword: string, fallback: string): string {
+  const text = content.startsWith('\uFEFF') ? content.slice(1) : content;
+  const lines = text.split(/\r?\n/u);
+  for (const line of lines) {
+    if (line.toLowerCase().includes(keyword)) {
+      const normalized = line.trim().replace(/\s+/gu, ' ');
+      if (normalized.length <= 160) return normalized;
+      const matchIndex = normalized.toLowerCase().indexOf(keyword);
+      const start = Math.max(0, matchIndex - 60);
+      const end = Math.min(normalized.length, start + 154);
+      const prefix = start > 0 ? '...' : '';
+      const suffix = end < normalized.length ? '...' : '';
+      return `${prefix}${normalized.slice(start, end).trim()}${suffix}`;
+    }
+  }
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0 && !trimmed.startsWith('#')) return truncateSnippet(trimmed);
+  }
+  return truncateSnippet(fallback);
+}
+
+function searchDocs(vaultDir: string, projectKey: string | undefined, scope: QueryScope, keyword: string): DocSearchMatch[] {
+  const targets: { scope: EntryScope; tier: DocTier; dir: string }[] = [];
+  if (scope === 'global' || scope === 'all') {
+    targets.push(
+      { scope: 'global', tier: 'adrs', dir: join(vaultDir, 'global', 'adrs') },
+      { scope: 'global', tier: 'notes', dir: join(vaultDir, 'global', 'notes') },
+    );
+  }
+  if ((scope === 'project' || scope === 'all') && projectKey !== undefined) {
+    targets.push(
+      { scope: 'project', tier: 'adrs', dir: join(vaultDir, 'projects', projectKey, 'adrs') },
+      { scope: 'project', tier: 'notes', dir: join(vaultDir, 'projects', projectKey, 'notes') },
+      { scope: 'project', tier: 'handoffs', dir: join(vaultDir, 'projects', projectKey, 'handoffs') },
+    );
+  }
+
+  const matches: DocSearchMatch[] = [];
+  for (const target of targets) {
+    for (const filePath of collectMarkdownFiles(target.dir)) {
+      const content = readFileSync(filePath, 'utf8');
+      const fileName = basename(filePath);
+      const title = extractFirstHeading(content) ?? fileName;
+      if (fileName.toLowerCase().includes(keyword) || title.toLowerCase().includes(keyword) || content.toLowerCase().includes(keyword)) {
+        matches.push({
+          kind: 'doc',
+          scope: target.scope,
+          tier: target.tier,
+          path: filePath,
+          title,
+          snippet: buildSnippet(content, keyword, title),
+        });
+      }
+    }
+  }
+  return matches;
+}
+
 function warnIfLegacyExists(legacyRoot: string): void {
   const legacyFile = legacyStorePath(legacyRoot);
   if (isExistingFile(legacyFile)) {
@@ -781,6 +935,7 @@ function recallEntries(options: ParsedOptions, vaultDir: string): void {
     const identity = resolveProjectIdentity(options.dir);
     projectKey = identity.key;
     warnIfLegacyExists(identity.legacyRoot);
+    reportActiveHandoffs(vaultDir, projectKey);
   }
   const entries = loadScopedEntries(vaultDir, projectKey, scope, options.includeArchived);
   writeEntries(entries.slice(Math.max(0, entries.length - options.limit)), options.json);
@@ -792,7 +947,14 @@ function searchEntries(options: ParsedOptions, vaultDir: string): void {
   const entries = loadScopedEntries(vaultDir, projectKey, scope, options.includeArchived);
   const keyword = options.keyword.toLowerCase();
   const matches = entries.filter((entry) => searchableText(entry).some((value) => value.toLowerCase().includes(keyword)));
-  writeEntries(matches.slice(Math.max(0, matches.length - options.limit)), options.json);
+  const selectedInsights = matches.slice(Math.max(0, matches.length - options.limit));
+  if (!options.includeDocs) {
+    writeEntries(selectedInsights, options.json);
+    return;
+  }
+  const remaining = Math.max(0, options.limit - selectedInsights.length);
+  const docMatches = remaining > 0 ? searchDocs(vaultDir, projectKey, scope, keyword).slice(0, remaining) : [];
+  writeEntries([...selectedInsights, ...docMatches], options.json);
 }
 
 function promoteEntry(options: ParsedOptions, vaultDir: string): void {
