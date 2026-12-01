@@ -5,7 +5,8 @@ import { newestStableTag, releaseDrift } from '../scripts/check-release-drift.ts
 test('the newest stable tag ignores prereleases and orders numerically', () => {
   assert.equal(newestStableTag(['v0.9.0', 'v0.10.0', 'v0.10.0-rc.1', 'nightly']), 'v0.10.0');
   assert.equal(newestStableTag(['v0.9.0', 'v1.0.0-rc.1']), 'v0.9.0', 'a prerelease tag is not a release candidate for this check');
-  assert.equal(newestStableTag(['v0.9.0', 'v0.09.0']), 'v0.9.0', 'a tag with a leading zero is not a release version');
+  assert.equal(newestStableTag(['v0.09.0', 'v0.9.0']), 'v0.9.0', 'a tag with a leading zero is not a release version');
+  assert.equal(newestStableTag(['v0.09.0']), undefined, 'a leading-zero tag alone leaves nothing to compare');
   assert.equal(newestStableTag([]), undefined, 'a repository without tags has nothing to compare');
 });
 
