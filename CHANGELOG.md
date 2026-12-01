@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- CI: the comment-ratchet bootstrap installs the base commit's tool copy through `node scripts/ci-npm-ci.ts --prefix` instead of a bare `npm ci`, so a registry `ECONNRESET` there is retried instead of killing the job before the other steps run.
+- CI: the comment-ratchet bootstrap retries `npm ci --ignore-scripts --prefix "$tool"` up to three times before it fails, so a registry `ECONNRESET` there no longer kills the `unit` job before the ten following steps run. The retry loop stays inside the workflow step, so the step still installs and runs only the base commit's package, checker and imports.
 
 ## 0.10.0
 

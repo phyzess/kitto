@@ -62,7 +62,11 @@ jobs:
           done
           [[ -n "$entry" ]] || { echo "pathspec scripts/check-comments.{ts,mjs} did not match any file in $BASE_SHA" >&2; exit 1; }
           git --no-replace-objects archive "$BASE_SHA" "${paths[@]}" | tar -x -C "$tool"
-          node scripts/ci-npm-ci.ts --prefix "$tool"
+          for attempt in 1 2 3; do
+            if npm ci --ignore-scripts --prefix "$tool"; then break; fi
+            rm -rf -- "$tool/node_modules"
+            if [ "$attempt" = 3 ]; then exit 1; fi
+          done
           node "$tool/$entry" "${args[@]}"
       - name: Use a symlinked temporary directory
         shell: bash
