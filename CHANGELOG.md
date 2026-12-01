@@ -1,5 +1,9 @@
 # Kitto
 
+## Unreleased
+
+- Codegraph: a directory counts as a repository only when its `.git` is a file or a directory holding `HEAD`, so an empty `.git` in a parent directory no longer becomes a target. A Codex sandbox left an empty `/tmp/.git` on 2026-12-01, which made `tests/codegraph.test.ts` fail three cases and aborted a release verify.
+
 ## 0.10.0
 
 - Docs: document Private Memory Vault and `kitto memory` in `README.md`, update `docs/orchestration.md` for vault-backed `hindsight.ts` and `handoff.ts --vault`, and mark [ADR 012](docs/adr/012-private-memory-vault.md) as accepted.
