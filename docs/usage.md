@@ -366,6 +366,8 @@ kitto maintain state-rollback --apply    # 把 state.json 写回 schema 1，并�
 
 发布后的校验会轮询 registry（最多 24 次、每次 15 秒，约 6 分钟），因为 npm 确认 publish 之后还需要一段时间才对外提供该版本；只读一次会把成功的发布误报成 `Cannot verify`。拿到与本地 tarball 相同的 `dist.integrity` 即通过，读到不同的摘要则立刻失败。
 
+`Release drift` 工作流在每次推送到 `main`、每天定时和手动触发时运行 `node scripts/check-release-drift.ts`：它取最新的正式 tag，与 `releases/latest` 对比，不一致就失败并提示用哪条命令补齐。手工发布或跳过 `gh` 那一步留下的缺口，最迟一天内会被它发现。
+
 需要让某台机器复现这一版时，可以把程序和配置都固定到该版本：
 
 ```bash
