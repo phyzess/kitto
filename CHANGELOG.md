@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Memory: add `kitto memory init`, `kitto memory status`, and `kitto memory sync [--apply]` (`lib/memory-sync.ts`) for pure Git sync of the Private Memory Vault with preview/apply parity, ADR 007 source/secret guards, deterministic `*.jsonl` union-fold merging, and non-destructive `*.md` conflict preservation (Issue #124).
 - Skills: migrate `hindsight.ts` to the host-agnostic Private Memory Vault (`$KITTO_HOME/vault`) with L1 v2 fields, `project-key`, `promote`, `archive`, and `migrate`, and update `skills/hindsight/SKILL.md` and `config/instructions/common.md` (Issue #124; dry-run verified across 5 fresh `pi 1.7.0` `deepseek/deepseek-flash` `rule-eval` scenarios).
 - Docs: add [ADR 012](docs/adr/012-private-memory-vault.md) specifying the host-agnostic Private Memory Vault architecture, L1 v2 schema, Git sync protocol, and ADR 007 threat-model mapping (Issue #124).
 - Skills: inline `sameLocation` in `skills/hindsight/scripts/hindsight.ts` so deployed skill copies stay self-contained, and add an isolated deployment test plus a guard banning cross-boundary skill script imports.

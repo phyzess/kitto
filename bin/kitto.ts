@@ -66,6 +66,12 @@ const help = `Kitto — portable personal agent configuration
   kitto scope remove --global
   kitto scope remove --workspace PATH
   kitto scope remove --workspace-parent PATH
+  kitto memory init [--dir PATH] [--repo URL] [--branch NAME] [--apply] [--json]
+                              Preview or initialize the Private Memory Vault and record state.json memory config
+  kitto memory status [--json]
+                              Show resolved vault path, Git sync status, active project-key and legacy hindsight state
+  kitto memory sync [--apply] [--json]
+                              Preview or sync the Private Memory Vault (secret scan, JSONL merge, MD conflict files)
 
 Scoped setup shares AGENTS.md and .agents/skills. Plain setup uses the phyzess/kitto configuration repository.
 After scoped setup, edit the shared files and start a new native agent session.
@@ -219,10 +225,16 @@ const MAINTAIN_COMMANDS = new Set(['status', 'versions', 'sync', 'export', 'deps
 
 try {
   const [command, ...args] = process.argv.slice(2);
-  if (['setup', 'update'].includes(command) && args.includes('--break-lock')) {
-    allowStaleLockBreak(true);
+  if (
+    (['setup', 'update'].includes(command) || (command === 'memory' && ['init', 'sync'].includes(args[0] ?? ''))) &&
+    args.includes('--break-lock')
+  ) {
+    const stderrNotice = command === 'memory' && args.includes('--json');
+    allowStaleLockBreak(true, { stderr: stderrNotice });
     args.splice(args.indexOf('--break-lock'), 1);
-    console.log('kitto: --break-lock removes a lock only when its recorded owner is no longer running.');
+    const notice = 'kitto: --break-lock removes a lock only when its recorded owner is no longer running.';
+    if (stderrNotice) console.error(notice);
+    else console.log(notice);
   }
   if (!command || command === '--help' || command === '-h') console.log(help);
   else if (command === '--version' || command === '-v') console.log(kittoVersion());
@@ -236,7 +248,10 @@ try {
       console.log(lifecycleUsage);
     } else await worktreeCommand(args);
   } else if (command === 'scope') await scopeCommand(args);
-  else if (command === 'route') {
+  else if (command === 'memory') {
+    const { memoryCommand } = await import('../lib/memory-sync.ts');
+    await memoryCommand(args);
+  } else if (command === 'route') {
     const { routeCommand } = await import('../lib/routing-command.ts');
     await routeCommand(args);
   } else if (command === 'update') {

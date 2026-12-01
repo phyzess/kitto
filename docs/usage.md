@@ -309,6 +309,28 @@ kitto hosts --host codex --version 0.170.0 --apply
 
 需要复现某次配置时，在 setup 命令末尾加 `--ref <已存在的-tag>`。Kitto 创建的配置仓库可以用同一参数切换到另一个 tag；自己提供的本地仓库用 Git 切换。状态中的 `deployed` 表示上次成功部署的提交，`checkout` 表示源目录当前的提交。检查上游工具版本时，可以直接说“用 Kitto 在线检查已启用工具的版本”。
 
+## 私有记忆库同步（kitto memory）
+
+Kitto 将跨设备个人记忆（L1 `insights.jsonl`、L2 `handoffs/`、L3 `adrs/` 与 `notes/`）存放在独立于配置仓库（`state.source`）之外的私有记忆库（Private Memory Vault，见 [ADR 012](adr/012-private-memory-vault.md)）。记忆库目录按以下顺序解析：
+
+1. `kitto memory init` 显式传入的 `--dir PATH`
+2. 环境变量 `$KITTO_VAULT_DIR`
+3. `$KITTO_HOME/state.json` 中的 `memory.dir`
+4. 默认路径 `$KITTO_HOME/vault`（通常为 `~/.local/share/kitto/vault`）
+
+常用命令如下（`init` 与 `sync` 默认只读预览，加 `--apply` 才真正写入或同步；均支持 `--json`）：
+
+```sh
+kitto memory init [--dir PATH] [--repo URL] [--branch NAME] [--apply] [--json]
+kitto memory status [--json]
+kitto memory sync [--apply] [--json]
+```
+
+- **双仓库隔离（ADR 007）**：`init` 与 `sync` 均会拒绝与 `state.source` 相同、位于其内部或包含 `state.source` 的记忆库目录（使用路径身份比较，兼容符号链接目录）；也会对远端 URL 规范化后拒绝与 `state.source` 的 `origin` 相同的仓库，避免把私人记忆误同步进公开配置仓库。执行 Git 时会清除继承的 `GIT_*` 环境变量。
+- **提交与推送前凭据扫描**：`sync` 在提交和推送前会对所有待提交/未跟踪/修改的记忆文件以及未推送提交中的文件运行字面凭据扫描；一旦发现匹配（如 GitHub token、API key、私钥等），立即中止并只输出文件路径与发现类型，绝不回显密钥内容。
+- **无冲突合并 `*.jsonl` 与无损保留 `*.md` 冲突**：当本地与远端分叉时，`sync --apply` 会对双方改动或冲突的 `*.jsonl` 文件按条目 `id`（缺少 `id` 的 legacy v1 行使用确定性 `v1-<sha256_16>` 哈希）在 `timestamp` 顺序（缺失或无效时间排在有效时间之前）下合并折叠并按 `(timestamp, id)` 确定性排序输出；若 `*.md` 文件发生冲突，本地版本保持不变，远端冲突版本另存为同目录下的 `<stem>.conflict-<host>-<ts>.md` 并在输出中列出以供人工合并。
+- **离线本地模式与遗留迁移检查**：未配置远端时，`kitto memory sync --apply` 仍会执行密钥扫描与本地提交；`kitto memory status` 只读报告当前记忆库路径、Git 分支/远端/ahead/behind 状态、当前目录的 `project-key`，以及是否存在旧版 `<cwd>/.pi/hindsight.jsonl`（可用 `hindsight.ts migrate` 无损导入）。
+
 ## CodeGraph 索引与工作区权限
 
 DSH 的 CodeGraph MCP 只查询已经建立索引的仓库。Kitto 在 `status` 中报告缺失的索引，并在 scoped `setup` 登记工作区后对其执行 `codegraph init`；这要求 `codegraph` 在 PATH 中。普通 `sync`、`deps`、`export` 不写索引。设置 `KITTO_NO_CODEGRAPH_INIT=1` 可以只提醒、不自动执行。
