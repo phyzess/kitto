@@ -1,6 +1,6 @@
 # Kitto
 
-## Unreleased
+## 0.10.1
 
 - Codegraph: a directory counts as a repository only when its `.git` is a file or a directory holding `HEAD`, so an empty `.git` in a parent directory no longer becomes a target. A Codex sandbox left an empty `/tmp/.git` on 2026-12-01, which made `tests/codegraph.test.ts` fail three cases and aborted a release verify.
 - CI: the comment-ratchet bootstrap retries `npm ci --ignore-scripts --prefix "$tool"` up to three times before it fails, so a registry `ECONNRESET` there no longer kills the `unit` job before the ten following steps run. The retry loop stays inside the workflow step, so the step still installs and runs only the base commit's package, checker and imports.
