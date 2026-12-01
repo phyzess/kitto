@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Release: `npm run release -- <version> --publish` also creates the GitHub Release from the version's `CHANGELOG.md` section and marks it latest, and it fails before pushing tags when `gh` is not authenticated.
+- CI: fail when the newest stable tag is not the latest GitHub release, so a release that skips the GitHub step cannot stay invisible.
 
 ## 0.9.0
 
