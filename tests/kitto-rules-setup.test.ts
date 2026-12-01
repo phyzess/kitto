@@ -86,6 +86,8 @@ test('Codex and DSH i-have-adhd skills are model-invocable and loaded at startup
   const common = readFileSync(join(root, 'config/instructions/common.md'), 'utf8');
   assert.match(common, /每次会话开始先加载 `i-have-adhd` skill/);
   assert.match(common, /每次会话开始先加载 `hindsight` skill/);
+  assert.match(common, /hindsight\.ts recall --limit 20/);
+  assert.doesNotMatch(common, /\.pi\/hindsight\.jsonl/);
   assert.match(common, /发布、外部消息、不可逆或破坏性操作在最终执行前确认/);
   const codex = readFileSync(join(root, 'config/codex/AGENTS.md'), 'utf8');
   assert.match(codex, /\$CODEX_HOME/);

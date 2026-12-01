@@ -133,6 +133,12 @@ export interface SourceRevision {
   detached: boolean;
 }
 
+export interface MemoryConfig {
+  dir: string;
+  repo?: string;
+  branch?: string;
+}
+
 export interface State {
   schema: 1 | 2;
   source: string;
@@ -159,6 +165,7 @@ export interface State {
   toolNode?: { path: string; version: string; source: 'mise' | 'execPath' };
   routingInstallKind?: 'local' | 'service';
   routingBoundary?: RoutingBoundary;
+  memory?: MemoryConfig;
   [key: string]: unknown;
 }
 

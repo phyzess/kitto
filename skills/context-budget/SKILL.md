@@ -51,8 +51,12 @@ DSH 的会话日志是唯一事实来源，`assistant/message` 记录里带 `usa
 
 ## handoff 模板
 
-先运行 `~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/handoff.ts --dir <repo> --ticket <id> --goal "<目标>" --verify "<命令>" --out <路径>`，让分支、HEAD 和工作树事实由脚本填入。
-写到 `$DSH_HOME/handoffs/<工单>-<日期>.md`，或项目自己约定的位置：
+先运行 `~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/handoff.ts --dir <repo> --ticket <id> --goal "<目标>" --verify "<命令>" --vault`，让分支、HEAD 和工作树事实由脚本填入。
+
+- 跨宿主默认用 `--vault`（可选 `--vault-dir <dir>`）：原子写入私有记忆库 `<vault>/projects/<project-key>/handoffs/<工单或分支>.md`，供后续会话的 `hindsight.ts recall` 索引发现；`--vault` 与 `--out` 互斥。
+- 需要写入自定义位置时改用 `--out <路径>`（如 `$DSH_HOME/handoffs/<工单>-<日期>.md`）。
+
+交接正文模板：
 
 ```md
 # <项目> 交接：<目标>

@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
+import { sameLocation } from '../lib/paths.ts';
 
 const script = fileURLToPath(new URL('../skills/context-budget/scripts/handoff.ts', import.meta.url));
+const hindsightScript = fileURLToPath(new URL('../skills/hindsight/scripts/hindsight.ts', import.meta.url));
 
 type Fixture = {
+  root: string;
   repo: string;
-  run(args: string[]): SpawnSyncReturns<string>;
+  env: NodeJS.ProcessEnv;
+  run(args: string[], envOverride?: NodeJS.ProcessEnv): SpawnSyncReturns<string>;
 };
 
 function git(repo: string, args: string[]): string {
@@ -33,13 +37,26 @@ function fixture(t: TestContext): Fixture {
   git(repo, ['add', 'README.md']);
   git(repo, ['commit', '-m', 'initial commit']);
 
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: join(root, 'home'),
+    XDG_DATA_HOME: join(root, 'xdg-data'),
+    KITTO_HOME: join(root, 'kitto-home'),
+  };
+  delete env.KITTO_VAULT_DIR;
+  mkdirSync(env.HOME as string, { recursive: true });
+  mkdirSync(env.XDG_DATA_HOME as string, { recursive: true });
+  mkdirSync(env.KITTO_HOME as string, { recursive: true });
+
   return {
+    root,
     repo,
-    run(args: string[]) {
+    env,
+    run(args: string[], envOverride?: NodeJS.ProcessEnv) {
       const result = spawnSync(process.execPath, [script, ...args], {
         encoding: 'utf8',
         timeout: 60_000,
-        env: process.env,
+        env: envOverride ? { ...env, ...envOverride } : env,
       });
       assert.ifError(result.error);
       assert.equal(result.signal, null);
@@ -113,4 +130,100 @@ test('handoff rejects a non-Git directory with exit code 2', (t) => {
   assert.equal(result.status, 2);
   assert.equal(result.stdout, '');
   assert.match(result.stderr, /not a Git repository/);
+});
+
+test('handoff --vault matches hindsight project-key, shares across worktrees, and respects vault resolution order', (t) => {
+  const f = fixture(t);
+  git(f.repo, ['remote', 'add', 'origin', 'https://user:token@GitHub.com/Phyzess/Kitto.git']);
+
+  const keyRes = spawnSync(process.execPath, [hindsightScript, 'project-key', '--dir', f.repo], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: f.env,
+  });
+  assert.equal(keyRes.status, 0, keyRes.stderr);
+  const expectedKey = keyRes.stdout.trim();
+
+  const defaultResult = f.run(['--dir', f.repo, '--ticket', 'KIT-124', '--goal', 'wire L2 handoffs', '--vault']);
+  assert.equal(defaultResult.status, 0, defaultResult.stderr);
+  const expectedDefaultPath = join(f.env.KITTO_HOME as string, 'vault', 'projects', expectedKey, 'handoffs', 'KIT-124.md');
+  assert.equal(defaultResult.stdout.trim(), `Wrote ${expectedDefaultPath}`);
+  assert.match(readFileSync(expectedDefaultPath, 'utf8'), /^# repo 交接：wire L2 handoffs/m);
+
+  const stateVault = join(f.root, 'state-vault');
+  writeFileSync(join(f.env.KITTO_HOME as string, 'state.json'), JSON.stringify({ schema: 2, memory: { dir: stateVault } }));
+  const stateResult = f.run(['--dir', f.repo, '--ticket', 'KIT-state', '--vault']);
+  assert.equal(stateResult.status, 0, stateResult.stderr);
+  assert.equal(existsSync(join(stateVault, 'projects', expectedKey, 'handoffs', 'KIT-state.md')), true);
+
+  const envVault = join(f.root, 'env-vault');
+  const envResult = f.run(['--dir', f.repo, '--ticket', 'KIT-env', '--vault'], { KITTO_VAULT_DIR: envVault });
+  assert.equal(envResult.status, 0, envResult.stderr);
+  assert.equal(existsSync(join(envVault, 'projects', expectedKey, 'handoffs', 'KIT-env.md')), true);
+
+  const worktreeDir = join(f.root, 'wt-feature');
+  git(f.repo, ['worktree', 'add', '-b', 'feat/l2/handoff', worktreeDir]);
+  const cliVault = join(f.root, 'cli-vault');
+  const wtResult = f.run(['--dir', worktreeDir, '--goal', 'worktree handoff', '--vault', '--vault-dir', cliVault, '--json'], {
+    KITTO_VAULT_DIR: envVault,
+  });
+  assert.equal(wtResult.status, 0, wtResult.stderr);
+  const parsed = JSON.parse(wtResult.stdout) as {
+    path: string;
+    projectKey: string;
+    vault: string;
+    handoff: { goal: string; git: { branch: string } };
+  };
+  assert.equal(parsed.projectKey, expectedKey);
+  assert.equal(sameLocation(parsed.vault, cliVault), true);
+  assert.equal(parsed.path, join(cliVault, 'projects', expectedKey, 'handoffs', 'feat-l2-handoff.md'));
+  assert.equal(parsed.handoff.goal, 'worktree handoff');
+  assert.equal(parsed.handoff.git.branch, 'feat/l2/handoff');
+  assert.match(readFileSync(parsed.path, 'utf8'), /^# wt-feature 交接：worktree handoff/m);
+});
+
+test('handoff --vault sanitizes ticket and branch filenames, rejects conflicts, and works with symlinked TMPDIR', (t) => {
+  const f = fixture(t);
+  const vaultTarget = join(f.root, 'vault-real');
+  const tmpTarget = join(f.root, 'tmp-real');
+  const links = join(f.root, 'links');
+  mkdirSync(vaultTarget, { recursive: true });
+  mkdirSync(tmpTarget, { recursive: true });
+  mkdirSync(links, { recursive: true });
+  const vaultLink = join(links, 'vault-link');
+  const tmpLink = join(links, 'tmp-link');
+  const repoLink = join(links, 'repo-link');
+  symlinkSync(vaultTarget, vaultLink);
+  symlinkSync(tmpTarget, tmpLink);
+  symlinkSync(f.repo, repoLink);
+
+  const traversal = f.run(['--dir', repoLink, '--ticket', '../../etc/passwd', '--vault', '--vault-dir', vaultLink, '--json'], {
+    TMPDIR: tmpLink,
+  });
+  assert.equal(traversal.status, 0, traversal.stderr);
+  const traversalJson = JSON.parse(traversal.stdout) as { path: string; projectKey: string };
+  const expectedHandoffsDir = join(vaultLink, 'projects', traversalJson.projectKey, 'handoffs');
+  assert.equal(sameLocation(dirname(traversalJson.path), expectedHandoffsDir), true);
+  assert.equal(traversalJson.path, join(expectedHandoffsDir, 'etc-passwd.md'));
+  assert.equal(existsSync(traversalJson.path), true);
+
+  const dotsOnly = f.run(['--dir', f.repo, '--ticket', '../..', '--vault', '--vault-dir', vaultTarget, '--json']);
+  assert.equal(dotsOnly.status, 0, dotsOnly.stderr);
+  const dotsJson = JSON.parse(dotsOnly.stdout) as { path: string; projectKey: string };
+  assert.equal(dotsJson.path, join(vaultTarget, 'projects', dotsJson.projectKey, 'handoffs', 'handoff.md'));
+
+  const conflict = f.run(['--dir', f.repo, '--vault', '--out', join(f.root, 'out.md')]);
+  assert.equal(conflict.status, 2);
+  assert.equal(conflict.stdout, '');
+  assert.match(conflict.stderr, /--vault and --out cannot be used together/);
+
+  const orphanVaultDir = f.run(['--dir', f.repo, '--vault-dir', vaultTarget]);
+  assert.equal(orphanVaultDir.status, 2);
+  assert.equal(orphanVaultDir.stdout, '');
+  assert.match(orphanVaultDir.stderr, /--vault-dir requires --vault/);
+
+  const emptyVaultDir = f.run(['--dir', f.repo, '--vault', '--vault-dir', '   ']);
+  assert.equal(emptyVaultDir.status, 2);
+  assert.equal(emptyVaultDir.stdout, '');
+  assert.match(emptyVaultDir.stderr, /--vault-dir requires a non-empty value/);
 });

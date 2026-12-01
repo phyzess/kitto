@@ -1,6 +1,8 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 
 type Options = {
   dir: string;
@@ -8,6 +10,8 @@ type Options = {
   goal: string;
   verify: string | null;
   out: string | null;
+  vault: boolean;
+  vaultDir: string | null;
   json: boolean;
 };
 
@@ -39,13 +43,15 @@ type Handoff = {
   };
 };
 
-const USAGE = `Usage: handoff.ts [--dir <repo>] [--ticket <id>] [--goal <text>] [--verify <cmd>] [--out <path>] [--json] [-h|--help]
+const USAGE = `Usage: handoff.ts [--dir <repo>] [--ticket <id>] [--goal <text>] [--verify <cmd>] [--out <path> | --vault [--vault-dir <dir>]] [--json] [-h|--help]
 
   --dir <repo>       Repository to inspect (default current directory)
   --ticket <id>      Ticket or work item identifier
   --goal <text>      Handoff goal (default: continue the current work)
   --verify <cmd>     Verification command to record in the handoff
   --out <path>       Write the handoff to this path and print the written path
+  --vault            Write the handoff to <vault>/projects/<project-key>/handoffs/<ticket-or-branch>.md
+  --vault-dir <dir>  Vault directory override for --vault (default: $KITTO_VAULT_DIR, state.json memory.dir, or $KITTO_HOME/vault)
   --json             Print structured JSON instead of Markdown
   -h, --help         Show this help
 
@@ -63,6 +69,8 @@ function parseArgs(argv: readonly string[]): Options {
     goal: 'continue the current work',
     verify: null,
     out: null,
+    vault: false,
+    vaultDir: null,
     json: false,
   };
 
@@ -88,12 +96,21 @@ function parseArgs(argv: readonly string[]): Options {
       options.verify = next();
     } else if (arg === '--out') {
       options.out = next();
+    } else if (arg === '--vault') {
+      options.vault = true;
+    } else if (arg === '--vault-dir') {
+      const value = next();
+      if (value.trim().length === 0) fail('--vault-dir requires a non-empty value');
+      options.vaultDir = resolve(value);
     } else if (arg === '--json') {
       options.json = true;
     } else {
       fail(`unknown argument ${arg}\n\n${USAGE}`);
     }
   }
+
+  if (options.vault && options.out !== null) fail('--vault and --out cannot be used together');
+  if (options.vaultDir !== null && !options.vault) fail('--vault-dir requires --vault');
 
   return options;
 }
@@ -211,6 +228,173 @@ function markdown(handoff: Handoff): string {
   ].join('\n');
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function canonicalLocation(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return resolve(path);
+    throw error;
+  }
+}
+
+function resolveKittoHome(): string {
+  const envHome = process.env.KITTO_HOME;
+  if (typeof envHome === 'string' && envHome.trim().length > 0) return resolve(envHome);
+  const envXdg = process.env.XDG_DATA_HOME;
+  const dataHome = typeof envXdg === 'string' && envXdg.trim().length > 0 ? resolve(envXdg) : join(homedir(), '.local', 'share');
+  return resolve(dataHome, 'kitto');
+}
+
+function resolveVaultDir(vaultFlag: string | null): string {
+  if (vaultFlag !== null) return vaultFlag;
+  const envVault = process.env.KITTO_VAULT_DIR;
+  if (typeof envVault === 'string' && envVault.trim().length > 0) return resolve(envVault);
+
+  const kittoHome = resolveKittoHome();
+  const statePath = join(kittoHome, 'state.json');
+  let rawState: string;
+  try {
+    rawState = readFileSync(statePath, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return join(kittoHome, 'vault');
+    throw error;
+  }
+
+  const parsed = JSON.parse(rawState) as unknown;
+  if (
+    isPlainRecord(parsed) &&
+    isPlainRecord(parsed.memory) &&
+    typeof parsed.memory.dir === 'string' &&
+    parsed.memory.dir.trim().length > 0
+  ) {
+    return resolve(kittoHome, parsed.memory.dir);
+  }
+  return join(kittoHome, 'vault');
+}
+
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  env.LC_ALL = 'C';
+  env.GIT_ALLOW_PROTOCOL = '';
+  env.GIT_TERMINAL_PROMPT = '0';
+  if (process.env.GIT_CONFIG_NOSYSTEM === '1') env.GIT_CONFIG_NOSYSTEM = '1';
+  return env;
+}
+
+function runGitIdentity(dir: string, args: readonly string[]): string | null {
+  const result = spawnSync(
+    'git',
+    ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0', '-C', dir, ...args],
+    {
+      env: cleanGitEnv(),
+      encoding: 'utf8',
+      timeout: 30_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  if (result.error || result.status !== 0) return null;
+  return result.stdout.replace(/\r?\n$/u, '');
+}
+
+function normalizeRemoteUrl(raw: string): string {
+  let value = raw.trim();
+  const schemeMatch = /^(?:ssh|https?):\/\//iu.exec(value);
+  const hadScheme = schemeMatch !== null;
+  if (schemeMatch) value = value.slice(schemeMatch[0].length);
+
+  if (!value.startsWith('/') && !value.startsWith('./') && !value.startsWith('../')) {
+    const slashIndex = value.indexOf('/');
+    const authority = slashIndex === -1 ? value : value.slice(0, slashIndex);
+    const atIndex = authority.lastIndexOf('@');
+    if (atIndex !== -1) value = value.slice(atIndex + 1);
+
+    if (!hadScheme) {
+      const updatedSlash = value.indexOf('/');
+      const preSlash = updatedSlash === -1 ? value : value.slice(0, updatedSlash);
+      const colonIndex = preSlash.indexOf(':');
+      if (colonIndex > 0 && !(colonIndex === 1 && /^[A-Za-z]$/u.test(preSlash[0]) && value[2] === '\\')) {
+        const hostPart = value.slice(0, colonIndex);
+        const pathPart = value.slice(colonIndex + 1).replace(/^\/+/u, '');
+        value = pathPart.length > 0 ? `${hostPart}/${pathPart}` : hostPart;
+      }
+    }
+  }
+
+  const slashAfterHost = value.indexOf('/');
+  if (slashAfterHost > 0) {
+    value = `${value.slice(0, slashAfterHost).toLowerCase()}${value.slice(slashAfterHost)}`;
+  } else if (slashAfterHost === -1 && !value.startsWith('/')) {
+    value = value.toLowerCase();
+  }
+
+  value = value.replace(/\/+$/u, '');
+  if (value.endsWith('.git')) value = value.slice(0, -4);
+  value = value.replace(/\/+$/u, '');
+  return value;
+}
+
+function sanitizeSlug(value: string, fallback: string, maxLength = 64): string {
+  const sanitized = value
+    .replace(/[^A-Za-z0-9._-]+/gu, '-')
+    .replace(/\.{2,}/gu, '.')
+    .replace(/-{2,}/gu, '-')
+    .replace(/^[._-]+|[._-]+$/gu, '');
+  const capped = sanitized.slice(0, maxLength).replace(/[._-]+$/u, '');
+  return capped.length > 0 ? capped : fallback;
+}
+
+function readGitRemote(dir: string): string | null {
+  const origin = runGitIdentity(dir, ['config', '--get', 'remote.origin.url']);
+  if (origin && origin.trim().length > 0) return origin.trim();
+
+  const remotesRaw = runGitIdentity(dir, ['remote']);
+  if (!remotesRaw) return null;
+  for (const remoteName of remotesRaw
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)) {
+    const candidate = runGitIdentity(dir, ['config', '--get', `remote.${remoteName}.url`]);
+    if (candidate && candidate.trim().length > 0) return candidate.trim();
+  }
+  return null;
+}
+
+function resolveProjectKey(dir: string): string {
+  const baseDir = canonicalLocation(resolve(dir));
+  const rawCommonDir = runGitIdentity(baseDir, ['rev-parse', '--git-common-dir']);
+  if (rawCommonDir === null || rawCommonDir.length === 0) {
+    const base = sanitizeSlug(basename(baseDir), 'dir');
+    return `dir-${base}-${sha256(baseDir).slice(0, 12)}`;
+  }
+
+  const commonDir = canonicalLocation(resolve(baseDir, rawCommonDir));
+  const rawToplevel = runGitIdentity(baseDir, ['rev-parse', '--show-toplevel']);
+  const toplevel = rawToplevel && rawToplevel.length > 0 ? canonicalLocation(resolve(baseDir, rawToplevel)) : null;
+  const repoRoot = basename(commonDir) === '.git' ? canonicalLocation(dirname(commonDir)) : (toplevel ?? commonDir);
+
+  const remote = readGitRemote(baseDir);
+  if (remote !== null) {
+    const normalized = normalizeRemoteUrl(remote);
+    if (normalized.length > 0) {
+      const slug = sanitizeSlug(normalized, 'repo');
+      return `${slug}-${sha256(normalized).slice(0, 8)}`;
+    }
+  }
+
+  const base = sanitizeSlug(basename(repoRoot), 'repo');
+  return `local-${base}-${sha256(repoRoot).slice(0, 12)}`;
+}
+
 function writeOutput(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
@@ -227,6 +411,22 @@ function main(): void {
   const options = parseArgs(process.argv.slice(2));
   const facts = readGitFacts(options.dir);
   const handoff = makeHandoff(options, facts);
+
+  if (options.vault) {
+    const vaultDir = resolveVaultDir(options.vaultDir);
+    const projectKey = resolveProjectKey(facts.root);
+    const rawName = options.ticket !== null && options.ticket.trim().length > 0 ? options.ticket.trim() : facts.branch;
+    const fileName = `${sanitizeSlug(rawName, 'handoff', 80)}.md`;
+    const output = join(vaultDir, 'projects', projectKey, 'handoffs', fileName);
+    writeOutput(output, markdown(handoff));
+    if (options.json) {
+      process.stdout.write(`${JSON.stringify({ path: output, projectKey, vault: vaultDir, handoff }, null, 2)}\n`);
+    } else {
+      process.stdout.write(`Wrote ${output}\n`);
+    }
+    return;
+  }
+
   const content = options.json ? `${JSON.stringify(handoff, null, 2)}\n` : markdown(handoff);
 
   if (options.out) {

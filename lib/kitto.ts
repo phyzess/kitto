@@ -468,7 +468,7 @@ export async function update(args: string[] = []): Promise<void> {
     if (error.code === 'ENOENT') return null;
     throw error;
   });
-  if (!state) throw new Error(`Kitto is not set up in ${home}. Run kitto setup first.`);
+  if (!state || !state.source) throw new Error(`Kitto is not set up in ${home}. Run kitto setup first.`);
   if (state.detached || state.removing)
     throw new Error('Kitto is detached or removal is incomplete. Use setup to reconnect, or finish remove.');
   console.log(`Kitto ${state.version} update${apply ? '' : ' preview (no writes)'}.`);
@@ -774,14 +774,15 @@ export async function maintain(args: string[]): Promise<void> {
     await loadKittoState(home);
     return work();
   };
+  if (operation === 'status' && (state.detached || state.removing || !state.source || !(await present(state.source)))) {
+    console.log(JSON.stringify(state, null, 2));
+    return;
+  }
+  if (!state.source) throw new Error(`Kitto is not set up in ${home}. Run kitto setup first.`);
   if (operation === 'recover' || operation === 'remove') {
     const work = () => (operation === 'recover' ? recover(state, apply) : remove(state, apply));
     if (apply) await locked(home, migrateThen(work));
     else await work();
-    return;
-  }
-  if (operation === 'status' && (state.detached || state.removing || !(await present(state.source)))) {
-    console.log(JSON.stringify(state, null, 2));
     return;
   }
   if (state.detached || state.removing)

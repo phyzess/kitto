@@ -1,45 +1,88 @@
 ---
 name: hindsight
-description: Agent-curated project memory — retain and recall key insights across sessions. Load at session start and after resolving non-trivial issues.
+description: Agent-curated private memory — retain and recall project and global insights across sessions. Load at session start and after resolving non-trivial issues.
 ---
 
-# Hindsight — Agent-Curated Project Memory
+# Hindsight — Private Memory Vault
 
-Hindsight is persistent, agent-curated memory for this project. It stores one JSON object per line at `<project_root>/.pi/hindsight.jsonl`; it does not require the Pi hindsight extension.
+Hindsight stores curated memory in the host-agnostic Private Memory Vault (resolved in order: `--vault <dir>`, `$KITTO_VAULT_DIR`, `memory.dir` in `$KITTO_HOME/state.json`, or `$KITTO_HOME/vault`, defaulting to `~/.local/share/kitto/vault`):
+
+- L1 insights: `<vault>/projects/<project-key>/insights.jsonl` and `<vault>/global/insights.jsonl`
+- L2 active handoffs: `<vault>/projects/<project-key>/handoffs/<ticket-or-branch>.md` (written via `context-budget/scripts/handoff.ts --vault`)
+- L3 private docs: `<vault>/global/{adrs,notes}/` and `<vault>/projects/<project-key>/{adrs,notes}/`
+
+`<project-key>` is derived from `git rev-parse --git-common-dir` and the normalized remote URL (`<slug>-<sha256_8>`), falling back to `local-<name>-<sha256_12>` for remote-less Git repos or `dir-<name>-<sha256_12>` for non-Git directories, so linked worktrees and separate clones share one key. Inspect it with `project-key [--dir <repo>] [--json]`.
+
+Each L1 v2 record is one JSON line:
 
 ```json
-{"timestamp":"2026-07-15T10:00:00.000Z","context":"refactoring auth module","insight":"JWT validation happens in middleware/auth.ts:42","tags":["auth","jwt"],"file_paths":["src/middleware/auth.ts"]}
+{"id":"...","timestamp":"2026-12-01T00:00:00.000Z","host":"pi","scope":"project","context":"refactoring auth module","insight":"JWT validation happens in middleware/auth.ts:42","tags":["auth","jwt"],"file_paths":["src/middleware/auth.ts"]}
 ```
+
+## When to RECALL and SEARCH
+
+At session start, and whenever memory may be relevant, load the latest 20 active entries (`global` + current `project` merged via default `--scope all`):
+
+```bash
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts recall --limit 20
+```
+
+When `--scope` is `project` or `all`, `recall` also prints a compact index of active L2 handoff filenames and first `#` headings on `stderr` without injecting full handoff bodies into `stdout`. Read a listed handoff file only when continuing that task.
+
+Search active L1 entries across `context`, `insight`, `tags`, and `file_paths`:
+
+```bash
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts search '<keyword>' --limit 10
+```
+
+To search L3 private ADRs, notes, and L2 handoffs on demand alongside L1 insights (never bulk-loaded at startup), pass `--include-docs`:
+
+```bash
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts search '<keyword>' --include-docs --limit 10
+```
+
+Options: `--scope project|global|all` (default `all`), `--include-archived` (include archived or superseded entries), `--include-docs` (`search` only), `--dir <repo>`, `--vault <dir>`, and `--json`. Missing files return empty results; malformed lines are skipped with a stderr warning.
 
 ## When to RETAIN
 
-Write a memory when you discover something that took non-trivial effort, will save a future agent significant time, records a project-specific convention, or explains a confusing fix. Do not retain obvious facts that grep or the code graph reveals quickly.
+Write a memory when you discover something that took non-trivial effort, will save a future agent significant time, records a project-specific convention, or explains a confusing fix. Do not retain obvious facts, trivial tasks, or secrets/credentials.
 
 ```bash
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts add \
   --context '<brief context>' \
   --insight '<the insight>' \
   --tags 'tag1,tag2' \
-  --files 'path/to/file.ts'
+  --files 'path/to/file.ts' \
+  --scope project
 ```
 
-The `--tags` and `--files` values are comma-separated; empty items are ignored. Add `--json` when the written entry is needed as machine-readable output.
+- `--scope` defaults to `project`; pass `--scope global` for cross-project conventions or habits.
+- Pass `--host pi|codex|dsh|agy|unknown` when known, and `--supersedes <id>` to replace an outdated active entry without rewriting JSONL history.
+- `--tags` and `--files` are comma-separated (empty items ignored). Pass `--json` for machine-readable output.
 
-## When to RECALL
+## Lifecycle: `promote`, `archive`, and `migrate`
 
-At session start, and whenever memory may be relevant, load the latest 20 entries:
+- **Promote (`project` → `global`)**: copy an active project entry into `global/insights.jsonl` with a new `id` and append an archive tombstone (`promoted_to: "global:<new-id>"`) to the project file:
 
-```bash
-~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts recall --limit 20
-```
+  ```bash
+  ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts promote <id> [--dir <repo>] [--json]
+  ```
 
-For a specific area, search the context, insight, tags, and file paths:
+- **Archive**: append a tombstone record without rewriting history (`--scope` defaults to `project`; pass `--promoted-to <ref>` after manual PR declassification):
 
-```bash
-~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts search '<keyword>' --limit 10
-```
+  ```bash
+  ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts archive <id> [--scope project|global] [--promoted-to <ref>] [--dir <repo>] [--json]
+  ```
 
-Both commands default to the nearest ancestor of the current directory containing a `.git` entry (file or directory); if none exists, they use the current directory. Use `--dir <repo>` to override this. Missing memory is an empty result, and damaged lines are skipped with a stderr warning.
+- **Legacy migration**: if `<project_root>/.pi/hindsight.jsonl` exists, `recall` warns on `stderr`. Import entries idempotently without deleting the legacy file:
+
+  ```bash
+  ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts migrate [--dir <repo>] [--json]
+  ```
+
+  Review the imported entries, then remove `<project_root>/.pi/hindsight.jsonl` manually when ready.
+
+- **Private → Public boundary**: never sync vault entries automatically into public repositories (`AGENTS.md`, `config/instructions/common.md`, or repo ADRs); distill via reviewed PRs, then run `archive <id> --promoted-to <ref>`.
 
 ## When to REFLECT
 
@@ -48,7 +91,3 @@ After significant work, ask:
 1. What did I learn that was not obvious?
 2. What would have made this task faster to understand?
 3. Which one or two insights should be retained?
-
-## Relationship to `atlas/`
-
-`atlas/` is optional. Hindsight stores judged, strategic insights; `atlas/session-notes/` stores automatic session summaries; `atlas/BOOTSTRAP.md` can load recent Hindsight entries; and `atlas/scripts/task-registry.ts` tracks task identity and recovery candidates. Do not duplicate the roles.

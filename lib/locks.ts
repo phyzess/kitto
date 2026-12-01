@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import { processAlive } from './process-alive.ts';
 
 export let breakStaleLocks = false;
-export function allowStaleLockBreak(value = true): void {
+export let staleLockNoticeToStderr = false;
+export function allowStaleLockBreak(value = true, { stderr = false }: { stderr?: boolean } = {}): void {
   breakStaleLocks = value;
+  staleLockNoticeToStderr = value && stderr;
 }
 
 export const ownedLocks = new Set<string>();
@@ -83,7 +85,9 @@ async function acquireLock(home: string): Promise<string> {
       const stale = owner ? processAlive(owner.pid) === false : false;
       if (stale && breakStaleLocks) {
         await rm(lock, { recursive: true, force: true });
-        console.log(`kitto: removed stale lock ${lock} (pid ${owner!.pid} is no longer running).`);
+        const notice = `kitto: removed stale lock ${lock} (pid ${owner!.pid} is no longer running).`;
+        if (staleLockNoticeToStderr) console.error(notice);
+        else console.log(notice);
         continue;
       }
       throw new Error(lockMessage(lock, owner, stale));
