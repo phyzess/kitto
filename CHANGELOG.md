@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Skills: inline `sameLocation` in `skills/hindsight/scripts/hindsight.ts` so deployed skill copies stay self-contained, and add an isolated deployment test plus a guard banning cross-boundary skill script imports.
 - Release: `npm run release -- <version> --publish` also creates the GitHub Release from the version's `CHANGELOG.md` section and marks it latest, and it fails before pushing tags when `gh` is not authenticated.
 - CI: fail when the newest stable tag is not the latest GitHub release, so a release that skips the GitHub step cannot stay invisible.
 - CI: install dependencies through `scripts/ci-npm-ci.ts`, which retries when `npm ci` leaves a platform package out; npm skips optional native packages without failing when the registry is slow, and the missing binding only surfaced later as `Cannot find native binding` in a build step.

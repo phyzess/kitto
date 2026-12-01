@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
@@ -16,7 +16,9 @@ type Entry = {
   file_paths: string[];
 };
 
-const script = fileURLToPath(new URL('../skills/hindsight/scripts/hindsight.ts', import.meta.url));
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+const skillRoot = fileURLToPath(new URL('../skills/hindsight', import.meta.url));
+const script = join(skillRoot, 'scripts', 'hindsight.ts');
 
 function fixture(t: TestContext): string {
   const base = realpathSync(tmpdir());
@@ -26,8 +28,8 @@ function fixture(t: TestContext): string {
   return dir;
 }
 
-function run(dir: string, args: readonly string[]): SpawnSyncReturns<string> {
-  const result = spawnSync(process.execPath, [script, ...args], {
+function runScript(scriptPath: string, dir: string, args: readonly string[]): SpawnSyncReturns<string> {
+  const result = spawnSync(process.execPath, [scriptPath, ...args], {
     cwd: dir,
     encoding: 'utf8',
     timeout: 60_000,
@@ -35,6 +37,10 @@ function run(dir: string, args: readonly string[]): SpawnSyncReturns<string> {
   assert.ifError(result.error);
   assert.equal(result.signal, null);
   return result;
+}
+
+function run(dir: string, args: readonly string[]): SpawnSyncReturns<string> {
+  return runScript(script, dir, args);
 }
 
 function readEntryFile(dir: string): string {
@@ -234,4 +240,51 @@ test('help succeeds and invalid usage exits cleanly', (t) => {
     assert.equal(result.stdout, '');
     assert.match(result.stderr, /^hindsight:/u);
   }
+});
+
+test('isolated copy outside the repository executes add, recall, and search', (t) => {
+  const deployRoot = fixture(t);
+  const deployedSkill = join(deployRoot, 'hindsight');
+  cpSync(skillRoot, deployedSkill, { recursive: true });
+  const relToRepo = relative(realpathSync(repoRoot), realpathSync(deployedSkill));
+  assert.equal(isAbsolute(relToRepo) || relToRepo === '..' || relToRepo.startsWith(`..${sep}`), true);
+  const deployedScript = join(deployedSkill, 'scripts', 'hindsight.ts');
+
+  const workspace = fixture(t);
+  const repo = join(workspace, 'repo');
+  const nested = join(repo, 'packages', 'app');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(nested, { recursive: true });
+  const repoLink = join(workspace, 'repo-link');
+  symlinkSync(repo, repoLink);
+
+  const added = runScript(deployedScript, nested, [
+    'add',
+    '--context',
+    'isolated deployment',
+    '--insight',
+    'self-contained script runs outside repo',
+    '--tags',
+    'deploy,hindsight',
+    '--files',
+    'scripts/hindsight.ts',
+    '--json',
+  ]);
+  assert.equal(added.status, 0, added.stderr);
+  assert.equal(added.stderr, '');
+  const entry = JSON.parse(added.stdout) as Entry;
+  assert.equal(entry.context, 'isolated deployment');
+  assert.equal(entry.insight, 'self-contained script runs outside repo');
+  assert.deepEqual(entry.tags, ['deploy', 'hindsight']);
+  assert.deepEqual(entry.file_paths, ['scripts/hindsight.ts']);
+
+  const recalled = runScript(deployedScript, nested, ['recall', '--limit', '5', '--json']);
+  assert.equal(recalled.status, 0, recalled.stderr);
+  assert.equal(recalled.stderr, '');
+  assert.deepEqual(JSON.parse(recalled.stdout), [entry]);
+
+  const searched = runScript(deployedScript, join(repoLink, 'packages', 'app'), ['search', 'self-contained', '--json']);
+  assert.equal(searched.status, 0, searched.stderr);
+  assert.equal(searched.stderr, '');
+  assert.deepEqual(JSON.parse(searched.stdout), [entry]);
 });

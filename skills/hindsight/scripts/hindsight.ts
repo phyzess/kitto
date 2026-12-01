@@ -1,6 +1,5 @@
-import { appendFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { sameLocation } from '../../../lib/paths.ts';
 
 type Command = 'add' | 'recall' | 'search';
 
@@ -79,6 +78,21 @@ function hasGitEntry(dir: string): boolean {
     if (code === 'ENOENT' || code === 'ENOTDIR') return false;
     throw error;
   }
+}
+
+function canonicalLocation(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return resolve(path);
+    throw error;
+  }
+}
+
+function sameLocation(a: unknown, b: unknown): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  return canonicalLocation(a) === canonicalLocation(b);
 }
 
 function findProjectRoot(start: string): string {
