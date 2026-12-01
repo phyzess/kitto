@@ -1,6 +1,6 @@
 # ADR 012: Host-agnostic Private Memory Vault
 
-Status: proposed.
+Status: accepted.
 
 ## Context
 
@@ -93,4 +93,4 @@ No guard here maps to an out-of-scope threat in [ADR 007](007-threat-model.md). 
 - `kitto update` keeps clean fast-forward semantics on `state.source`, while memory history syncs through `kitto memory sync` with deterministic JSONL merges and non-destructive Markdown conflict preservation.
 - Session startup context remains bounded by loading only recent L1 insights and active L2 handoff headings/filenames, keeping L3 documents opt-in via search.
 - Existing `<project_root>/.pi/hindsight.jsonl` files remain intact during `hindsight.ts migrate`, and `recall` alerts operators on `stderr` until legacy files are retired manually.
-- Implementation proceeds in follow-up PRs for the core vault/sync module and `kitto memory` CLI, `skills/hindsight` v2 commands (`project-key`, `archive`, `promote`, `migrate`, `--include-docs`), and rule/skill doc updates evaluated under `scripts/rule-eval.ts`.
+- Implemented across `lib/memory-sync.ts`, `bin/kitto.ts` (`kitto memory init / status / sync`), `skills/hindsight/scripts/hindsight.ts` (`project-key`, `archive`, `promote`, `migrate`, `--include-docs`, active L2 handoff index), `skills/context-budget/scripts/handoff.ts` (`--vault`), and the rule/skill updates verified under `scripts/rule-eval.ts`.

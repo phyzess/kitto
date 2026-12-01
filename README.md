@@ -10,7 +10,8 @@ Kitto 把一套统一的工作规则、确定性 skills 和自适应模型路由
 | 能力 | 说明 |
 | --- | --- |
 | **跨宿主规则共享** | 共用规则集中在 [config/instructions/common.md](config/instructions/common.md)，各宿主只维护自己的增量配置，避免三处重复漂移 |
-| **开箱即用的确定性 Skills** | 内置 15 个共享 skills（如 `agy-consult` 独立外审、`hindsight` 项目记忆、`gh-doctor` GitHub 诊断、`context-budget` 交接与审计、`dev-orchestration` 无头派发、`kitto-worktree`、`codegraph`、`tdd`、`diagnose` 等），关键步骤由脚本执行而非靠模型口头遵守 |
+| **开箱即用的确定性 Skills** | 内置 15 个共享 skills（如 `agy-consult` 独立外审、`hindsight` 跨宿主记忆、`gh-doctor` GitHub 诊断、`context-budget` 交接与审计、`dev-orchestration` 无头派发、`kitto-worktree`、`codegraph`、`tdd`、`diagnose` 等），关键步骤由脚本执行而非靠模型口头遵守 |
+| **跨宿主私有记忆库** | 独立于配置仓库的 Private Memory Vault（`$KITTO_HOME/vault`），按 L1 长期洞察 / L2 短期交接 / L3 私有文档分层，支持 `kitto memory` 纯 Git 无冲突同步与提交前凭据扫描 |
 | **自适应模型路由** | `kitto route` 提供零推理预检（`probe`）、UTC 峰谷避让、多池/模型级故障隔离（`report-failure`）与按角色快捷选路（`resolve`） |
 | **多任务 Worktree 管理** | 按任务预览、创建、交接和清理隔离的 Git worktree，避免多 agent 踩踏同一工作区 |
 
@@ -63,6 +64,7 @@ kitto hosts --apply  # 将低于基线的已选宿主升到基线
 | `kitto hosts [--apply]` | 核对或升级已选宿主 CLI 到 Kitto 验证基线 |
 | `kitto deps` / `kitto versions` | 检查 skills/MCP 依赖的本机可执行文件与工具版本 |
 | `kitto route probe` / `resolve` | 采集池健康与价格窗口快照，并按角色/层级/宿主解析推荐路由 |
+| `kitto memory init` / `status` / `sync [--apply]` | 初始化、查看或纯 Git 同步跨宿主私有记忆库（默认预览，`--apply` 写入） |
 | `kitto worktree` | 盘点、预览或管理任务级 Git worktree |
 
 ## 规则与工作区分层
@@ -92,7 +94,7 @@ kitto setup --agents dsh --dsh-profile desktop
 
 ## 文档导航
 
-- [配置与同步指南](docs/usage.md) — 安装、更新、所有权台账、`kitto-node`、DSH Desktop 与故障恢复详解
+- [配置与同步指南](docs/usage.md) — 安装、更新、所有权台账、`kitto-node`、私有记忆库同步（`kitto memory`）、DSH Desktop 与故障恢复详解
 - [模型路由指南](docs/model-routing.md) — 自适应预检、UTC 峰谷窗口、凭据回退、多池健康与确认门禁
 - [开发任务编排](docs/orchestration.md) — T0/T1/T2 分级、模型分工、上下文成本预算与无头子任务派发
 - [Pi 配置参考](docs/pi.md) — Pi 适配器、本机覆盖目录、私有 MCP 与环境变量模板

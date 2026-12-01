@@ -12,8 +12,8 @@
 | 无头子任务脚本 | `skills/dev-orchestration/scripts/run-worker.ts` | 统一封装 Pi/Codex 无头子任务调用、超时与结构化输出，避免手工拼 shell 参数。 |
 | 独立外审 skill | `skills/agy-consult/SKILL.md`（+ `scripts/agy-ask.ts`） | 通过本机 Antigravity CLI（`agy`）获取只读的独立第二意见与架构/代码评审。 |
 | 共享 skill（成本） | `skills/context-budget/SKILL.md` | 上下文阈值、handoff 模板、审计用法与反模式。 |
-| 交接与审计脚本 | `skills/context-budget/scripts/handoff.ts`、`dsh-usage.ts` | `handoff.ts` 采集当前仓库与会话上下文生成确定性交接单；`dsh-usage.ts` 只读扫 `$DSH_HOME/sessions` 统计消耗。 |
-| 项目记忆脚本 | `skills/hindsight/scripts/hindsight.ts` | 提供确定性的 `add` / `recall` / `search` 项目记忆读写，替代易碎的 shell 拼接。 |
+| 交接与审计脚本 | `skills/context-budget/scripts/handoff.ts`、`dsh-usage.ts` | `handoff.ts` 采集当前仓库与会话上下文生成确定性交接单（支持 `--vault` 写入私有记忆库 L2 `handoffs/` 供跨宿主接力）；`dsh-usage.ts` 只读扫 `$DSH_HOME/sessions` 统计消耗。 |
+| 私有记忆脚本 | `skills/hindsight/scripts/hindsight.ts` | 读写 `$KITTO_HOME/vault` 私有记忆库（`add` / `recall` / `search` / `promote` / `archive` / `migrate` / `project-key`），支持 `global`/`project` 作用域、worktree 共享、`recall` 活跃 L2 handoff 索引与 `search --include-docs` 按需检索 L3 私有文档。 |
 | 本机路由预检 | [Kitto 本机模型路由](model-routing.md) | 核对设备、账号、现有路由、额度与独立性；不执行推理。分级与归因默认使用本地证据。 |
 | DSH 原生配置（压缩） | [ADR 005：DSH 压缩预算](adr/005-dsh-compaction-budget.md) | 压缩触发点参考值；Kitto 不部署，改模型路由的 `contextWindow`。 |
 | DSH 原生配置 | `config/dsh/agent-teams.profiles.yml` | AgentTeams 的 `profiles` 与 `toolPolicies` 参考片段。Kitto 不部署，需手工合并到 profile patch。 |
