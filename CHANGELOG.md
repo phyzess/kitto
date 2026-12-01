@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Docs: add [ADR 012](docs/adr/012-private-memory-vault.md) specifying the host-agnostic Private Memory Vault architecture, L1 v2 schema, Git sync protocol, and ADR 007 threat-model mapping (Issue #124).
 - Skills: inline `sameLocation` in `skills/hindsight/scripts/hindsight.ts` so deployed skill copies stay self-contained, and add an isolated deployment test plus a guard banning cross-boundary skill script imports.
 - Release: `npm run release -- <version> --publish` also creates the GitHub Release from the version's `CHANGELOG.md` section and marks it latest, and it fails before pushing tags when `gh` is not authenticated.
 - CI: fail when the newest stable tag is not the latest GitHub release, so a release that skips the GitHub step cannot stay invisible.
