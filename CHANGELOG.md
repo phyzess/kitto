@@ -1,6 +1,6 @@
 # Kitto
 
-## Unreleased
+## 0.10.0
 
 - Skills: integrate L2 handoffs (`handoff.ts --vault [--vault-dir <dir>]`) and L3 private docs on-demand search (`hindsight.ts search --include-docs`, plus compact active-handoff stderr index on `hindsight.ts recall`) into the Private Memory Vault, and update `skills/context-budget/SKILL.md` and `skills/hindsight/SKILL.md` (Issue #124; dry-run verified across 5 fresh `pi 1.7.0` `deepseek/deepseek-flash` `rule-eval` scenarios).
 - Memory: add `kitto memory init`, `kitto memory status`, and `kitto memory sync [--apply]` (`lib/memory-sync.ts`) for pure Git sync of the Private Memory Vault with preview/apply parity, ADR 007 source/secret guards, deterministic `*.jsonl` union-fold merging, and non-destructive `*.md` conflict preservation (Issue #124).
