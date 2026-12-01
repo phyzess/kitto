@@ -954,7 +954,14 @@ async function resolveDivergedMerge(
   const base = mergeBaseOf(vaultDir, localHead, remoteHead, env);
   const localChanged = diffFilesBetween(vaultDir, base, localHead, env);
   const remoteChanged = diffFilesBetween(vaultDir, base, remoteHead, env);
-  const mergeArgs = ['merge', '--no-commit', '--no-ff', ...(base === null ? ['--allow-unrelated-histories'] : []), remoteHead];
+  const mergeArgs = [
+    ...gitAuthorPrefix(vaultDir, env),
+    'merge',
+    '--no-commit',
+    '--no-ff',
+    ...(base === null ? ['--allow-unrelated-histories'] : []),
+    remoteHead,
+  ];
   const mergeResult = runGitRaw(vaultDir, mergeArgs, env);
   if (mergeResult.error) throw mergeResult.error;
   const initialMergeHead = gitTryText(vaultDir, ['rev-parse', '--git-path', 'MERGE_HEAD'], env);
