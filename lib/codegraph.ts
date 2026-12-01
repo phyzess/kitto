@@ -47,6 +47,16 @@ function isDirectory(path: string): boolean {
   }
 }
 
+function isGitDir(path: string): boolean {
+  try {
+    const stat = statSync(path);
+    if (stat.isFile()) return true;
+    return stat.isDirectory() && existsSync(join(path, 'HEAD'));
+  } catch {
+    return false;
+  }
+}
+
 function gitRoot(path: string): string | undefined {
   let directory: string;
   try {
@@ -55,10 +65,7 @@ function gitRoot(path: string): string | undefined {
     return undefined;
   }
   for (;;) {
-    try {
-      const stat = statSync(join(directory, '.git'));
-      if (stat.isDirectory() || stat.isFile()) return directory;
-    } catch {}
+    if (isGitDir(join(directory, '.git'))) return directory;
     const parent = dirname(directory);
     if (parent === directory) return undefined;
     directory = parent;

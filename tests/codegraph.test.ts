@@ -13,6 +13,7 @@ function temp(t: TestContext) {
 
 function repo(path: string) {
   mkdirSync(join(path, '.git'), { recursive: true });
+  writeFileSync(join(path, '.git', 'HEAD'), 'ref: refs/heads/main\n');
   return path;
 }
 
@@ -59,6 +60,16 @@ test('registeredOnly ignores the current workspace fallback', async (t) => {
   repo(join(projects, 'first'));
   assert.deepEqual(await codegraphTargets({ home, cwd: projects, registeredOnly: true }), []);
   assert.deepEqual(await codegraphTargets({ home, cwd: projects }), [join(projects, 'first')]);
+});
+
+test('codegraphTargets skips a parent .git that is not a repository', async (t) => {
+  const directory = temp(t);
+  const home = join(directory, 'kitto');
+  const projects = join(directory, 'projects');
+  mkdirSync(join(directory, '.git'));
+  mkdirSync(projects);
+  const first = repo(join(projects, 'first'));
+  assert.deepEqual(await codegraphTargets({ home, cwd: projects }), [first]);
 });
 
 test('codegraphPlan separates ready, missing, unavailable and unwritable indexes', (t) => {
