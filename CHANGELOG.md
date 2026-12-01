@@ -1,5 +1,9 @@
 # Kitto
 
+## Unreleased
+
+- CI: the comment-ratchet bootstrap installs the base commit's tool copy through `node scripts/ci-npm-ci.ts --prefix` instead of a bare `npm ci`, so a registry `ECONNRESET` there is retried instead of killing the job before the other steps run.
+
 ## 0.10.0
 
 - Docs: document Private Memory Vault and `kitto memory` in `README.md`, update `docs/orchestration.md` for vault-backed `hindsight.ts` and `handoff.ts --vault`, and mark [ADR 012](docs/adr/012-private-memory-vault.md) as accepted.
