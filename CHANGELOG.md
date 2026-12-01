@@ -1,5 +1,9 @@
 # Kitto
 
+## Unreleased
+
+- CI: the comment-ratchet bootstrap retries `npm ci --ignore-scripts --prefix "$tool"` up to three times before it fails, so a registry `ECONNRESET` there no longer kills the `unit` job before the ten following steps run. The retry loop stays inside the workflow step, so the step still installs and runs only the base commit's package, checker and imports.
+
 ## 0.10.0
 
 - Docs: document Private Memory Vault and `kitto memory` in `README.md`, update `docs/orchestration.md` for vault-backed `hindsight.ts` and `handoff.ts --vault`, and mark [ADR 012](docs/adr/012-private-memory-vault.md) as accepted.

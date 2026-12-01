@@ -410,7 +410,7 @@ function runRatchetStep(cwd: string, prefix: string, env: Record<string, string>
   });
 }
 
-test('normal PRs and main pushes run only the trusted base package, checker and imports', (t) => {
+function bootstrapFixture(t: TestContext) {
   const { cwd, git, commit } = fixture(t);
   const checker = `import { lock } from './comment-ratchet/snapshots.ts';
     import { implementation } from './comment-ratchet.ts';
@@ -452,6 +452,12 @@ test('normal PRs and main pushes run only the trusted base package, checker and 
     test "$(<"$4/package-lock.json")" = '${lockfile}'
   }`;
   const env = { BASE_SHA: base, HEAD_SHA: head, GITHUB_REPOSITORY: 'phyzess/kitto' };
+
+  return { cwd, parent, base, head, tip, env, spies };
+}
+
+test('normal PRs and main pushes run only the trusted base package, checker and imports', (t) => {
+  const { cwd, parent, base, head, tip, env, spies } = bootstrapFixture(t);
   for (const [event, ref, pr] of [
     ['pull_request', 'refs/pull/51/merge', tip],
     ['push', 'refs/heads/main', ''],
@@ -478,6 +484,25 @@ test('normal PRs and main pushes run only the trusted base package, checker and 
   assert.ok(missing.status !== null && missing.status > 0, missing.stderr);
   assert.match(missing.stderr, /pathspec.*did not match/u);
   assert.equal(missing.stdout, '');
+});
+
+test('a failing bootstrap install is retried before the checker runs', (t) => {
+  const { cwd, base, head, tip, env } = bootstrapFixture(t);
+  const flaky = `npm() {
+    [[ "$#" == 4 && "$1" == ci && "$2" == --ignore-scripts && "$3" == --prefix ]]
+    count=$(cat npm-attempts 2>/dev/null || echo 0)
+    echo "$((count + 1))" > npm-attempts
+    test "$count" != 0
+  }`;
+  const result = runRatchetStep(cwd, flaky, {
+    ...env,
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_REF: 'refs/pull/51/merge',
+    PR_HEAD_SHA: tip,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(join(cwd, 'npm-attempts'), 'utf8').trim(), '2');
+  assert.deepEqual(JSON.parse(result.stdout), ['trusted lock', 'trusted implementation', '--base', base, '--head', head, '--pr-head', tip]);
 });
 
 test('a missing parser fails', () => {
