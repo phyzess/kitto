@@ -5,7 +5,7 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, lstatSync }
 import { join } from 'node:path';
 import { list } from '../lib/ownership.ts';
 import { downgradeState } from '../lib/state-schema.ts';
-import { previewMatches, waitForPublish } from '../scripts/release.ts';
+import { changelogNotes, githubReleaseArgs, previewMatches, waitForPublish } from '../scripts/release.ts';
 import { skillNames, command, fixture, good, readJson, withRemote, commitAll } from './helpers/kitto-fixture.ts';
 import type { Fixture } from './helpers/kitto-fixture.ts';
 import { requireEnv } from './helpers/kitto-suite.ts';
@@ -80,6 +80,21 @@ test('a stored release preview is reused only for the same version, commit and t
   assert.equal(previewMatches(record, record.commit, '0.5.0', 'sha512-other'), false, 'a changed tarball must verify again');
   assert.equal(previewMatches(record, record.commit, '0.5.0', undefined), false, 'a missing tarball must verify again');
   assert.equal(previewMatches(undefined, record.commit, '0.5.0', 'sha512-abc'), false, 'no stored preview must verify');
+});
+
+test('release notes come from the topmost CHANGELOG section', () => {
+  const changelog = '# Kitto\n\n## 0.9.0\n\n- one\n- two\n\n## 0.8.0\n\n- three\n';
+  assert.equal(changelogNotes(changelog, '0.9.0'), '- one\n- two');
+  assert.equal(changelogNotes(changelog, '0.8.0'), undefined, 'an older section is not topmost');
+  assert.equal(changelogNotes(changelog, '0.9.1'), undefined, 'a version without a section has no notes');
+  assert.equal(changelogNotes('# Kitto\n\n## 0.9.0\n\n## 0.8.0\n', '0.9.0'), undefined, 'an empty section is not releasable');
+});
+
+test('a publish creates the matching GitHub release marked latest', () => {
+  const args = githubReleaseArgs('v0.9.0', '- one\n- two');
+  assert.deepEqual(args.slice(0, 5), ['release', 'create', 'v0.9.0', '--title', 'Kitto v0.9.0']);
+  assert.equal(args[args.indexOf('--notes') + 1], '- one\n- two');
+  assert.equal(args.includes('--latest'), true);
 });
 
 test('release verification polls npm before reporting a result', () => {

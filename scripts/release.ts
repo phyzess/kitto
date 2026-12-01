@@ -51,6 +51,13 @@ interface Verified {
   files: number;
 }
 
+export function changelogNotes(changelog: string, version: string): string | undefined {
+  const [section] = changelog.split(/^## /m).slice(1);
+  const [heading, ...body] = (section ?? '').trim().split(/\r?\n/);
+  const notes = body.join('\n').trim();
+  return heading === version && notes !== '' ? notes : undefined;
+}
+
 function verify(version: string, commit: string, spec: string, temp: string): Verified {
   const source = join(temp, 'source');
   mkdirSync(source);
@@ -64,8 +71,7 @@ function verify(version: string, commit: string, spec: string, temp: string): Ve
     throw new Error(`Expected ${spec} in package.json and version ${version} in integration/plugin.json.`);
   }
   const changelog = readFileSync(join(source, 'CHANGELOG.md'), 'utf8');
-  const notes = changelog.split(/^## /m)[1]?.trim().split(/\r?\n/);
-  if (notes?.[0].trim() !== version || !notes.slice(1).join('\n').trim()) {
+  if (changelogNotes(changelog, version) === undefined) {
     throw new Error(`Add a non-empty topmost "## ${version}" section to CHANGELOG.md.`);
   }
 
@@ -140,6 +146,27 @@ function git(...args: string[]): string {
   return run('git', args, root, true).trim();
 }
 
+export function githubReleaseArgs(tag: string, notes: string): string[] {
+  return ['release', 'create', tag, '--title', `Kitto ${tag}`, '--notes', notes, '--latest'];
+}
+
+function gh(...args: string[]): string {
+  return run('gh', args, root, true).trim();
+}
+
+function publishGithubRelease(version: string, commit: string, tag: string): void {
+  const existing = spawnSync('gh', ['release', 'view', tag, '--json', 'tagName'], { cwd: root, encoding: 'utf8' });
+  if (existing.error) throw existing.error;
+  if (existing.status === 0) {
+    console.log(`GitHub release ${tag} already exists.`);
+    return;
+  }
+  const notes = changelogNotes(git('show', `${commit}:CHANGELOG.md`), version);
+  if (notes === undefined) throw new Error(`Add a non-empty topmost "## ${version}" section to CHANGELOG.md.`);
+  const url = gh(...githubReleaseArgs(tag, notes));
+  console.log(`Published the GitHub release ${url}`);
+}
+
 function npmView(spec: string, field: string, cwd?: string): string | undefined {
   const result = spawnSync('npm', ['view', spec, field, '--json', '--tag=latest', '--prefer-online', '--offline=false', ...registryArgs], {
     cwd,
@@ -198,8 +225,14 @@ function release(version: string, publish: boolean, reverify: boolean): void {
   }
 
   if (!publish) {
-    console.log(`Preview passed. Add --publish to push ${tag} to origin and publish ${spec} to npm.`);
+    console.log(`Preview passed. Add --publish to push ${tag} to origin, publish ${spec} to npm and create the GitHub release.`);
     return;
+  }
+
+  const ghAuth = spawnSync('gh', ['auth', 'status'], { cwd: root, encoding: 'utf8' });
+  if (ghAuth.error) throw ghAuth.error;
+  if (ghAuth.status !== 0) {
+    throw new Error(`GitHub CLI is not authenticated. Run "gh auth login" before publishing.\n${ghAuth.stderr.trim()}`);
   }
 
   const pushUrls = git('remote', 'get-url', '--push', '--all', 'origin').split('\n');
@@ -252,6 +285,7 @@ function release(version: string, publish: boolean, reverify: boolean): void {
     );
     waitForPublish(spec, checked.integrity, () => npmView(spec, 'dist.integrity'));
   }
+  publishGithubRelease(version, commit, tag);
   console.log(`Released ${spec} at ${tag} (${commit}).`);
 }
 
