@@ -319,18 +319,19 @@ Kitto 将跨设备个人记忆（L1 `insights.jsonl`、L2 `handoffs/`、L3 `adrs
 3. `$KITTO_HOME/state.json` 中的 `memory.dir`
 4. 默认路径 `$KITTO_HOME/vault`（通常为 `~/.local/share/kitto/vault`）
 
-常用命令如下（`init` 与 `sync` 默认只读预览，加 `--apply` 才真正写入或同步；均支持 `--json`）：
+常用命令如下（`init`、`sync` 与 `resolve` 默认只读预览，加 `--apply` 才真正写入或同步；均支持 `--json`）：
 
 ```sh
 kitto memory init [--dir PATH] [--repo URL] [--branch NAME] [--apply] [--json]
-kitto memory status [--json]
+kitto memory status [--check-remote] [--json]
 kitto memory sync [--apply] [--json]
+kitto memory resolve [--keep local|remote] [--all | <path>...] [--apply] [--json]
 ```
 
 - **双仓库隔离（ADR 007）**：`init` 与 `sync` 均会拒绝与 `state.source` 相同、位于其内部或包含 `state.source` 的记忆库目录（使用路径身份比较，兼容符号链接目录）；也会对远端 URL 规范化后拒绝与 `state.source` 的 `origin` 相同的仓库，避免把私人记忆误同步进公开配置仓库。执行 Git 时会清除继承的 `GIT_*` 环境变量。
-- **提交与推送前凭据扫描**：`sync` 在提交和推送前会对所有待提交/未跟踪/修改的记忆文件以及未推送提交中的文件运行字面凭据扫描；一旦发现匹配（如 GitHub token、API key、私钥等），立即中止并只输出文件路径与发现类型，绝不回显密钥内容。
-- **无冲突合并 `*.jsonl` 与无损保留 `*.md` 冲突**：当本地与远端分叉时，`sync --apply` 会对双方改动或冲突的 `*.jsonl` 文件按条目 `id`（缺少 `id` 的 legacy v1 行使用确定性 `v1-<sha256_16>` 哈希）在 `timestamp` 顺序（缺失或无效时间排在有效时间之前）下合并折叠并按 `(timestamp, id)` 确定性排序输出；若 `*.md` 文件发生冲突，本地版本保持不变，远端冲突版本另存为同目录下的 `<stem>.conflict-<host>-<ts>.md` 并在输出中列出以供人工合并。
-- **离线本地模式与遗留迁移检查**：未配置远端时，`kitto memory sync --apply` 仍会执行密钥扫描与本地提交；`kitto memory status` 只读报告当前记忆库路径、Git 分支/远端/ahead/behind 状态、当前目录的 `project-key`，以及是否存在旧版 `<cwd>/.pi/hindsight.jsonl`（可用 `hindsight.ts migrate` 无损导入）。
+- **提交与推送前凭据扫描与脱敏恢复**：`sync` 在提交和推送前会对所有待提交/未跟踪/修改的记忆文件以及未推送提交中的文件运行字面凭据扫描；一旦发现匹配（如 GitHub token、API key、私钥等），立即中止并只输出文件路径与发现类型，绝不回显密钥内容。若误将密文写入 `insights.jsonl`，可运行 `hindsight.ts redact <id> [--reason <text>]` 原地原子脱敏（保留权限并解析符号链接目标），再重新运行 `kitto memory sync --apply`。
+- **无损合并 `*.jsonl` 与冲突产物退役**：当本地与远端分叉时，`sync --apply` 对 `*.jsonl` 按 `id`（缺少 `id` 的 legacy v1 行使用 `v1-<sha256_16>` 哈希）与 `timestamp` 合并：正常 tombstone（`archived`/`promoted_to`）无冲突叠加；同一 `id` 的内容分歧改为整条记录胜出（避免已删字段复活），败出条目写入 `<stem>.conflict-<host>-<ts>.jsonl` 并点名 reconciled ids；畸形或非对象行全部按原样保留至 `<stem>.malformed-<host>-<ts>.jsonl` 并报告跳过条数。`*.md` 冲突保持本地文件不变，远端版本另存为 `<stem>.conflict-<host>-<ts>.md`。人工复核后可用 `kitto memory resolve`（默认 `--keep local` 删除 sidecar；对非 JSONL 冲突副本可指定 `--keep remote` 选边覆盖，并在锁内校验 preview 哈希防误覆盖）退役冲突产物。
+- **离线本地模式、陈旧告警与遗留迁移检查**：未配置远端时，`kitto memory sync --apply` 仍会执行密钥扫描与本地提交；`kitto memory status` 只读报告记忆库路径、Git 分支/远端/ahead/behind、`lastFetchedAt`、未解决冲突数量、`project-key` 与旧版 `<cwd>/.pi/hindsight.jsonl`（可用 `hindsight.ts migrate` 无损导入）。给 `kitto memory status` 或 `hindsight.ts recall` 传 `--check-remote` 可执行一次只读拉取并报告远端领先提交数；默认零网络的 `hindsight.ts recall` 也会在远端记忆库超过 24 小时未拉取时（可设 `KITTO_VAULT_STALE_HOURS` 调整）向 `stderr` 告警。
 
 ## CodeGraph 索引与工作区权限
 

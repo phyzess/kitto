@@ -64,7 +64,7 @@ kitto hosts --apply  # 将低于基线的已选宿主升到基线
 | `kitto hosts [--apply]` | 核对或升级已选宿主 CLI 到 Kitto 验证基线 |
 | `kitto deps` / `kitto versions` | 检查 skills/MCP 依赖的本机可执行文件与工具版本 |
 | `kitto route probe` / `resolve` | 采集池健康与价格窗口快照，并按角色/层级/宿主解析推荐路由 |
-| `kitto memory init` / `status` / `sync [--apply]` | 初始化、查看或纯 Git 同步跨宿主私有记忆库（默认预览，`--apply` 写入） |
+| `kitto memory init` / `status` / `sync` / `resolve` | 初始化、查看状态（`--check-remote`）、纯 Git 同步或退役冲突产物（默认预览，`--apply` 写入） |
 | `kitto worktree` | 盘点、预览或管理任务级 Git worktree |
 
 ## 规则与工作区分层

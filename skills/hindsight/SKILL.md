@@ -29,6 +29,8 @@ At session start, and whenever memory may be relevant, load the latest 20 active
 
 When `--scope` is `project` or `all`, `recall` also prints a compact index of active L2 handoff filenames and first `#` headings on `stderr` without injecting full handoff bodies into `stdout`. Read a listed handoff file only when continuing that task.
 
+For remote-backed Git vaults, `recall` emits a zero-network staleness warning on `stderr` when `FETCH_HEAD` is missing or older than 24 hours (configurable via `KITTO_VAULT_STALE_HOURS`), or when the cached remote ref is already ahead. Pass `--check-remote` (`recall` only) to perform one bounded read-only `git fetch` and report `behind > 0`.
+
 Search active L1 entries across `context`, `insight`, `tags`, and `file_paths`:
 
 ```bash
@@ -41,7 +43,7 @@ To search L3 private ADRs, notes, and L2 handoffs on demand alongside L1 insight
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts search '<keyword>' --include-docs --limit 10
 ```
 
-Options: `--scope project|global|all` (default `all`), `--include-archived` (include archived or superseded entries), `--include-docs` (`search` only), `--dir <repo>`, `--vault <dir>`, and `--json`. Missing files return empty results; malformed lines are skipped with a stderr warning.
+Options: `--scope project|global|all` (default `all`), `--include-archived` (include archived or superseded entries), `--include-docs` (`search` only), `--check-remote` (`recall` only), `--dir <repo>`, `--vault <dir>`, and `--json`. Missing files return empty results; malformed lines are skipped with a stderr warning.
 
 ## When to RETAIN
 
@@ -60,7 +62,7 @@ Write a memory when you discover something that took non-trivial effort, will sa
 - Pass `--host pi|codex|dsh|agy|unknown` when known, and `--supersedes <id>` to replace an outdated active entry without rewriting JSONL history.
 - `--tags` and `--files` are comma-separated (empty items ignored). Pass `--json` for machine-readable output.
 
-## Lifecycle: `promote`, `archive`, and `migrate`
+## Lifecycle: `promote`, `archive`, `redact`, and `migrate`
 
 - **Promote (`project` → `global`)**: copy an active project entry into `global/insights.jsonl` with a new `id` and append an archive tombstone (`promoted_to: "global:<new-id>"`) to the project file:
 
@@ -72,6 +74,12 @@ Write a memory when you discover something that took non-trivial effort, will sa
 
   ```bash
   ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts archive <id> [--scope project|global] [--promoted-to <ref>] [--dir <repo>] [--json]
+  ```
+
+- **Redact (secret recovery only)**: when a literal secret was accidentally stored and blocks `kitto memory sync --apply`, atomically scrub matching record(s) for `<id>` in place (replacing content fields with `[REDACTED]`, marking `archived: true` and `redacted: true`, resolving symlinked stores, and preserving file permissions). Use `archive` for normal retirement; reserve `redact` for secret removal:
+
+  ```bash
+  ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts redact <id> [--reason <text>] [--scope project|global] [--dir <repo>] [--json]
   ```
 
 - **Legacy migration**: if `<project_root>/.pi/hindsight.jsonl` exists, `recall` warns on `stderr`. Import entries idempotently without deleting the legacy file:
