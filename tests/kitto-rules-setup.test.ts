@@ -78,16 +78,19 @@ test('skill directory replacement is atomic and leaves no backup', async (t) => 
   assert.deepEqual(readdirSync(temp).sort(), ['source', 'target']);
 });
 
-test('Codex and DSH i-have-adhd skills are model-invocable and loaded at startup', () => {
+test('Codex and DSH i-have-adhd skills are model-invocable and shared rules guard optional startup/routing overhead', () => {
   for (const host of ['codex', 'dsh']) {
     const skill = readFileSync(join(root, `config/${host}/skills/i-have-adhd/SKILL.md`), 'utf8');
     assert.doesNotMatch(skill, /disable-model-invocation/);
   }
   const common = readFileSync(join(root, 'config/instructions/common.md'), 'utf8');
-  assert.match(common, /每次会话开始先加载 `i-have-adhd` skill/);
-  assert.match(common, /每次会话开始先加载 `hindsight` skill/);
-  assert.match(common, /hindsight\.ts recall --limit 20/);
+  assert.match(common, /若当前会话已挂载 `i-have-adhd` skill.*未部署时跳过，勿在文件系统搜索/);
+  assert.match(common, /加载 `hindsight` skill.*hindsight\.ts recall --limit 20.*简单独立问答或工具不可用时跳过/);
   assert.doesNotMatch(common, /\.pi\/hindsight\.jsonl/);
+  assert.match(common, /当前宿主不是 `agy`/);
+  assert.match(common, /pending-route/);
+  assert.match(common, /T0、单模型单人任务跳过/);
+  assert.match(common, /无独立工具时用 `rg`\/`find`/);
   assert.match(common, /发布、外部消息、不可逆或破坏性操作在最终执行前确认/);
   const codex = readFileSync(join(root, 'config/codex/AGENTS.md'), 'utf8');
   assert.match(codex, /\$CODEX_HOME/);
