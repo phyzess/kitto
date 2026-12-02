@@ -23,6 +23,7 @@ import {
   applyMemorySync,
   memoryStatus,
   mergeJsonlContents,
+  mergeJsonlDetailed,
   normalizeRemoteUrl,
   planMemoryInit,
   planMemorySync,
@@ -825,4 +826,60 @@ test('planMemorySync queries state.memory.repo when vault .git lacks origin remo
   const result = await applyMemorySync(plan, { env });
   assert.equal(result.commit, expectedRemoteHead);
   assert.equal(readFileSync(join(vault, 'README.md'), 'utf8'), '# Memory Vault\n');
+});
+
+test('mergeJsonlDetailed reports malformed and non-object lines with side and line numbers', () => {
+  const local = [JSON.stringify({ id: 'a', timestamp: '2026-01-01T00:00:01Z', insight: 'ok-a' }), '{"truncated":', '[1, 2, 3]'].join('\n');
+  const remote = [JSON.stringify({ id: 'b', timestamp: '2026-01-01T00:00:02Z', insight: 'ok-b' }), 'not-json-at-all'].join('\n');
+
+  const merged = mergeJsonlDetailed(local, remote);
+  assert.equal(merged.content, mergeJsonlContents(local, remote));
+  assert.deepEqual(merged.malformed, [
+    { side: 'local', lineNumber: 2, raw: '{"truncated":' },
+    { side: 'local', lineNumber: 3, raw: '[1, 2, 3]' },
+    { side: 'remote', lineNumber: 2, raw: 'not-json-at-all' },
+  ]);
+});
+
+test('diverged JSONL sync preserves malformed lines in a sidecar file and reports count (Issue #131)', (t) => {
+  const box = makeSandbox(t);
+  const bare = seedRemoteWithReadme(box);
+  const homeA = join(box.linkBase, 'home-a');
+  const homeB = join(box.linkBase, 'home-b');
+  const vaultA = join(box.linkBase, 'vault-a');
+  const vaultB = join(box.linkBase, 'vault-b');
+  const envA = { ...box.env, KITTO_HOME: homeA, KITTO_HOST: 'pi' };
+  const envB = { ...box.env, KITTO_HOME: homeB, KITTO_HOST: 'codex' };
+
+  assert.equal(runCli(['memory', 'init', '--dir', vaultA, '--repo', bare, '--apply'], envA).status, 0);
+  assert.equal(runCli(['memory', 'init', '--dir', vaultB, '--repo', bare, '--apply'], envB).status, 0);
+
+  const relJsonl = 'projects/acme-12345678/insights.jsonl';
+  const baseLine = JSON.stringify({ id: 'base-1', timestamp: '2026-01-01T00:00:00Z', insight: 'base' });
+  mkdirSync(join(vaultA, 'projects/acme-12345678'), { recursive: true });
+  writeFileSync(join(vaultA, relJsonl), `${baseLine}\n`);
+  assert.equal(runCli(['memory', 'sync', '--apply'], envA).status, 0);
+  assert.equal(runCli(['memory', 'sync', '--apply'], envB).status, 0);
+
+  const rawCorrupt = '{"id":"broken","insight":"interrupted append';
+  const entryA = JSON.stringify({ id: 'a-1', timestamp: '2026-01-02T00:00:00Z', insight: 'from A' });
+  writeFileSync(join(vaultA, relJsonl), `${baseLine}\n${rawCorrupt}\n${entryA}\n`);
+  assert.equal(runCli(['memory', 'sync', '--apply'], envA).status, 0);
+
+  const entryB = JSON.stringify({ id: 'b-1', timestamp: '2026-01-02T00:01:00Z', insight: 'from B' });
+  writeFileSync(join(vaultB, relJsonl), `${baseLine}\n${entryB}\n`);
+  const syncB = runCli(['memory', 'sync', '--apply'], envB);
+  assert.equal(syncB.status, 0, syncB.stderr);
+
+  assert.match(syncB.stdout, /Skipped 1 malformed JSONL line\(s\) in projects\/acme-12345678\/insights\.jsonl; preserved raw lines in/u);
+  const projectDir = join(vaultB, 'projects/acme-12345678');
+  const malformedFiles = readdirSync(projectDir).filter((name) => name.startsWith('insights.malformed-') && name.endsWith('.jsonl'));
+  assert.equal(malformedFiles.length, 1);
+  assert.equal(readFileSync(join(projectDir, malformedFiles[0]), 'utf8'), `${rawCorrupt}\n`);
+
+  const mergedIds = readFileSync(join(vaultB, relJsonl), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line).id as string);
+  assert.deepEqual(mergedIds, ['base-1', 'a-1', 'b-1']);
 });
