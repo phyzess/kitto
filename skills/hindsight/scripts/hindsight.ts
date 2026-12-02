@@ -1,11 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import type { Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
-type Command = 'add' | 'recall' | 'search' | 'promote' | 'archive' | 'migrate' | 'project-key';
+type Command = 'add' | 'recall' | 'search' | 'promote' | 'archive' | 'redact' | 'migrate' | 'project-key';
 type EntryScope = 'project' | 'global';
 type QueryScope = EntryScope | 'all';
 type HostName = 'pi' | 'codex' | 'dsh' | 'agy' | 'unknown';
@@ -21,6 +21,7 @@ type ParsedOptions = {
   keyword: string;
   targetId: string;
   promotedTo: string;
+  reason: string;
   supersedes: string;
   scope: QueryScope | undefined;
   host: HostName | undefined;
@@ -105,6 +106,7 @@ Commands:
   search <keyword> [--limit <n>] [--scope project|global|all] [--include-archived] [--include-docs] [--dir <repo>] [--vault <dir>] [--json]
   promote <id> [--dir <repo>] [--vault <dir>] [--json]
   archive <id> [--promoted-to <ref>] [--scope project|global] [--dir <repo>] [--vault <dir>] [--json]
+  redact <id> [--reason <text>] [--scope project|global] [--dir <repo>] [--vault <dir>] [--json]
   migrate [--dir <repo>] [--vault <dir>] [--json]
   project-key [--dir <repo>] [--vault <dir>] [--json]
 
@@ -138,6 +140,7 @@ function isCommand(value: string): value is Command {
     value === 'search' ||
     value === 'promote' ||
     value === 'archive' ||
+    value === 'redact' ||
     value === 'migrate' ||
     value === 'project-key'
   );
@@ -239,6 +242,7 @@ function parseArguments(argv: readonly string[]): ParseResult {
   let keyword = '';
   let targetId = '';
   let promotedTo = '';
+  let reason = '';
   let supersedes = '';
   let scope: QueryScope | undefined;
   let host: HostName | undefined;
@@ -306,7 +310,7 @@ function parseArguments(argv: readonly string[]): ParseResult {
       supersedes = value.trim();
     } else if (arg === '--scope') {
       const value = nextValue();
-      if (first === 'add' || first === 'archive') {
+      if (first === 'add' || first === 'archive' || first === 'redact') {
         if (!isEntryScope(value)) fail(`invalid --scope value for ${first}: ${value}`);
         scope = value;
       } else if (first === 'recall' || first === 'search') {
@@ -320,12 +324,17 @@ function parseArguments(argv: readonly string[]): ParseResult {
       const value = nextValue();
       if (value.trim().length === 0) fail('--promoted-to requires a non-empty value');
       promotedTo = value.trim();
+    } else if (arg === '--reason') {
+      if (first !== 'redact') fail('--reason is only valid with redact');
+      const value = nextValue();
+      if (value.trim().length === 0) fail('--reason requires a non-empty value');
+      reason = value.trim();
     } else if (arg === '--limit') {
       if (first !== 'recall' && first !== 'search') fail(`--limit is not valid with ${first}`);
       limit = parseLimit(nextValue());
     } else if (first === 'search' && !arg.startsWith('-') && keyword.length === 0) {
       keyword = arg;
-    } else if ((first === 'promote' || first === 'archive') && !arg.startsWith('-') && targetId.length === 0) {
+    } else if ((first === 'promote' || first === 'archive' || first === 'redact') && !arg.startsWith('-') && targetId.length === 0) {
       targetId = arg;
     } else {
       fail(`unknown argument: ${arg}`);
@@ -337,7 +346,7 @@ function parseArguments(argv: readonly string[]): ParseResult {
     if (insight.trim().length === 0) fail('add requires a non-empty --insight');
   }
   if (first === 'search' && keyword.trim().length === 0) fail('search requires a non-empty keyword');
-  if ((first === 'promote' || first === 'archive') && targetId.trim().length === 0) {
+  if ((first === 'promote' || first === 'archive' || first === 'redact') && targetId.trim().length === 0) {
     fail(`${first} requires a non-empty id`);
   }
 
@@ -350,6 +359,7 @@ function parseArguments(argv: readonly string[]): ParseResult {
     keyword,
     targetId: targetId.trim(),
     promotedTo,
+    reason,
     supersedes,
     scope,
     host,
@@ -1021,6 +1031,93 @@ function archiveEntry(options: ParsedOptions, vaultDir: string): void {
   else process.stdout.write(`Archived ${scope} hindsight entry ${options.targetId}\n`);
 }
 
+function buildRedactedRecord(
+  original: Record<string, unknown>,
+  id: string,
+  scope: EntryScope,
+  now: string,
+  reason: string,
+): Record<string, unknown> {
+  const redacted: Record<string, unknown> = {
+    id,
+    timestamp: typeof original.timestamp === 'string' && original.timestamp.length > 0 ? original.timestamp : now,
+    host: isHostName(original.host) ? original.host : 'unknown',
+    scope,
+    context: '[REDACTED]',
+    insight: '[REDACTED]',
+    tags: [],
+    file_paths: [],
+    archived: true,
+    redacted: true,
+    redacted_at: now,
+  };
+  if (typeof original.supersedes === 'string' && original.supersedes.trim().length > 0) {
+    redacted.supersedes = original.supersedes.trim();
+  }
+  if (typeof original.promoted_to === 'string' && original.promoted_to.trim().length > 0) {
+    redacted.promoted_to = original.promoted_to.trim();
+  }
+  if (reason.length > 0) redacted.redacted_reason = reason;
+  return redacted;
+}
+
+function redactEntry(options: ParsedOptions, vaultDir: string): void {
+  const scope: EntryScope = options.scope === 'global' ? 'global' : 'project';
+  const targetFile = scope === 'global' ? globalStorePath(vaultDir) : projectStorePath(vaultDir, resolveProjectIdentity(options.dir).key);
+
+  let rawText: string;
+  try {
+    rawText = readFileSync(targetFile, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`entry not found in ${scope} scope: ${options.targetId}`);
+    }
+    throw error;
+  }
+
+  const clean = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
+  const lines = clean.split(/\r?\n/u);
+  const now = new Date().toISOString();
+  const nextLines: string[] = [];
+  let matched = 0;
+
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      nextLines.push(line);
+      continue;
+    }
+    if (isPlainRecord(parsed) && recordId(parsed) === options.targetId) {
+      matched += 1;
+      nextLines.push(JSON.stringify(buildRedactedRecord(parsed, options.targetId, scope, now, options.reason)));
+    } else {
+      nextLines.push(line);
+    }
+  }
+
+  if (matched === 0) {
+    throw new Error(`entry not found in ${scope} scope: ${options.targetId}`);
+  }
+
+  const tmpFile = `${targetFile}.tmp-${process.pid}-${randomUUID()}`;
+  writeFileSync(tmpFile, `${nextLines.join('\n')}\n`, 'utf8');
+  renameSync(tmpFile, targetFile);
+
+  const summary = {
+    id: options.targetId,
+    scope,
+    file: targetFile,
+    redactedLines: matched,
+    redactedAt: now,
+    ...(options.reason.length > 0 ? { reason: options.reason } : {}),
+  };
+  if (options.json) process.stdout.write(`${JSON.stringify(summary)}\n`);
+  else process.stdout.write(`Redacted ${matched} line(s) for ${scope} hindsight entry ${options.targetId} in ${targetFile}\n`);
+}
+
 function toMigratedEntry(record: Record<string, unknown>, id: string): Record<string, unknown> {
   return {
     ...record,
@@ -1130,6 +1227,7 @@ function main(): number {
   else if (options.command === 'search') searchEntries(options, vaultDir);
   else if (options.command === 'promote') promoteEntry(options, vaultDir);
   else if (options.command === 'archive') archiveEntry(options, vaultDir);
+  else if (options.command === 'redact') redactEntry(options, vaultDir);
   else migrateLegacy(options, vaultDir);
   return 0;
 }

@@ -1050,3 +1050,42 @@ test('memory status reports outstanding conflicts and memory resolve retires the
   const afterStatus = await memoryStatus({ home: homeB, env: envB });
   assert.deepEqual(afterStatus.conflicts, []);
 });
+
+test('redacting a secret-bearing insight unblocks kitto memory sync --apply (Issue #130)', (t) => {
+  const box = makeSandbox(t);
+  const bare = seedRemoteWithReadme(box);
+  const home = join(box.linkBase, 'kitto-home');
+  const vault = join(box.linkBase, 'vault');
+  const projectDir = join(box.linkBase, 'project');
+  mkdirSync(projectDir, { recursive: true });
+  runGit(projectDir, ['init', '-b', 'main'], box.env);
+  const env = { ...box.env, KITTO_HOME: home, KITTO_VAULT_DIR: vault };
+
+  assert.equal(runCli(['memory', 'init', '--dir', vault, '--repo', bare, '--apply'], env).status, 0);
+
+  const hindsightScript = join(repoRoot, 'skills', 'hindsight', 'scripts', 'hindsight.ts');
+  const secretToken = 'ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456';
+  const addRes = spawnSync(
+    process.execPath,
+    [hindsightScript, 'add', '--context', 'deploy', '--insight', `token ${secretToken}`, '--dir', projectDir, '--vault', vault, '--json'],
+    { env, encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(addRes.status, 0, addRes.stderr);
+  const added = JSON.parse(addRes.stdout) as { id: string };
+
+  const blocked = runCli(['memory', 'sync', '--apply'], env, projectDir);
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /hindsight\.ts redact <id>/u);
+  assert.equal(blocked.stderr.includes(secretToken), false);
+
+  const redactRes = spawnSync(process.execPath, [hindsightScript, 'redact', added.id, '--dir', projectDir, '--vault', vault, '--json'], {
+    env,
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  assert.equal(redactRes.status, 0, redactRes.stderr);
+
+  const unblocked = runCli(['memory', 'sync', '--apply', '--json'], env, projectDir);
+  assert.equal(unblocked.status, 0, unblocked.stderr);
+  assert.equal(JSON.parse(unblocked.stdout).pushed, true);
+});
