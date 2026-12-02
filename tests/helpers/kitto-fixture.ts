@@ -57,7 +57,7 @@ export function fixture(t: Pick<TestContext, 'onTestFinished'>): Fixture {
   };
   for (const [name, content] of Object.entries(files)) writeFileSync(join(source, name), content);
   const log = join(temp, 'calls.jsonl');
-  for (const name of ['pi', 'codex', 'dsh', 'pnpm', 'codegraph']) {
+  for (const name of ['pi', 'codex', 'dsh', 'agy', 'pnpm', 'codegraph']) {
     writeFileSync(join(bin, name), `#!${process.execPath}\nrequire(${JSON.stringify(join(root, 'tests/helpers/fake-agent.cjs'))});\n`, {
       mode: 0o755,
     });
@@ -73,6 +73,7 @@ export function fixture(t: Pick<TestContext, 'onTestFinished'>): Fixture {
     DSH_AGENTS_HOME: join(home, '.agents'),
     DSH_HOME: join(home, 'dsh'),
     CODEX_HOME: join(home, 'codex'),
+    AGY_HOME: join(home, 'agy'),
     FAKE_CODEX_STATE: join(home, 'codex/_fake-codex.json'),
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',

@@ -7,6 +7,7 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 
 - Headless worker delegation uses `~/.agents/bin/kitto-node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host <pi|codex> -C <dir> ...`.
 - Add `--json` for machine-readable output. Exit codes are `0` (success), `1` (worker failure, timeout, or signal), `2` (bad usage), and `64` (unknown flag).
+- In Antigravity (`agy`), use native `invoke_subagent` (with `Model: flash_lite|flash|pro|inherit` and `Workspace: share|branch` for parallel writers) or `run_workflow` for delegated work, and reserve `run-worker.ts --host <pi|codex>` for cross-family independent review.
 开发任务的执行形态由**结构、风险面、歧义**决定，不由行数决定。先把任务归到 T0/T1/T2，再分配角色和模型。
 
 ## 0. 开工声明（硬门禁）

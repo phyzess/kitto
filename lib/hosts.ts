@@ -4,6 +4,7 @@ import { loadKittoState } from './state-io.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hosts } from './host-pins.ts';
+import { HOST_NAMES } from './hosts/registry.ts';
 import { kittoHome } from './kitto-home.ts';
 import { isDesktopProfile } from './dsh-profile.ts';
 import { compareVersions, isExactPin, readVersion } from './version-order.ts';
@@ -60,7 +61,9 @@ export function parseHostsArgs(args: string[] = []): HostsOptions {
     } else throw new Error(`Unknown hosts option: ${arg}. Read the Kitto skill or run kitto --help.`);
   }
   if (options.check && options.apply) throw new Error('Choose either --check or --apply for hosts.');
-  if (options.host && !hosts[options.host as HostName]) throw new Error('--host must be pi, codex or dsh.');
+  if (options.host && !hosts[options.host as HostName]) {
+    throw new Error(`--host must be one of ${HOST_NAMES.join(', ')}.`);
+  }
   if (options.version && !isExactPin(options.version)) {
     throw new Error(`--version must be one exact semantic version (got ${options.version}); dist-tags and ranges are refused.`);
   }
@@ -84,7 +87,8 @@ async function readState(): Promise<{ home: string; state: State }> {
   return { home, state };
 }
 
-const appManaged = (state: State, name: HostName) => name === 'dsh' && isDesktopProfile(state.dshProfile);
+const appManaged = (state: State, name: HostName) =>
+  hosts[name].installer === 'native' || (name === 'dsh' && isDesktopProfile(state.dshProfile));
 
 function probeHost(name: HostName): HostProbe {
   const probe = name === 'codex' ? mkdtempSync(join(tmpdir(), 'kitto-codex-hosts-')) : null;
@@ -125,10 +129,13 @@ function buildRows(state: State, options: HostsOptions): HostRow[] {
   const rows = selected.map((name): HostRow => {
     const baseline = hosts[name].version;
     if (appManaged(state, name)) {
-      if (pin)
+      if (pin) {
         throw new Error(
-          'The DSH desktop profile is app-managed; Kitto never installs or pins its CLI. Upgrade it in DeepSeek Harness Desktop.',
+          hosts[name].installer === 'native'
+            ? `${name} is natively managed; Kitto never installs or pins its CLI via npm. Upgrade it with its own updater.`
+            : 'The DSH desktop profile is app-managed; Kitto never installs or pins its CLI. Upgrade it in DeepSeek Harness Desktop.',
         );
+      }
       return { name, appManaged: true, package: hosts[name].package, baseline };
     }
     const target = pin || baseline;

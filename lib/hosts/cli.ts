@@ -30,6 +30,11 @@ export function checkSelectedHosts(
   for (const name of agents) {
     const adapter = adapterFor({} as State, name);
     if (!adapter.available()) {
+      if (hosts[name].installer === 'native') {
+        throw new Error(
+          `${name} is missing. Install it natively (tested baseline ${hosts[name].version}); Kitto does not install ${name} via npm.`,
+        );
+      }
       if (!installAgents) throw new Error(`${name} is missing. Install it natively or add --install-agents (pins ${hosts[name].version}).`);
       const requiredNode = hosts[name].node;
       if (requiredNode && !meetsBaseline(process.versions.node, requiredNode)) {
@@ -49,6 +54,9 @@ export function installMissingHosts(agents: HostName[]): void {
   for (const name of agents) {
     const adapter = adapterFor({} as State, name);
     if (adapter.available()) continue;
+    if (hosts[name].installer === 'native') {
+      throw new Error(`${name} is installed natively; Kitto cannot install it through npm.`);
+    }
     run('npm', ['install', '--global', `${hosts[name].package}@${hosts[name].version}`]);
     const report = adapter.inspect();
     if (report.status !== 'found' || report.actual !== hosts[name].version) {

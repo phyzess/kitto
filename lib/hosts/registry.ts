@@ -41,4 +41,12 @@ export const HOST_SPECS: Record<HostName, HostSpec> = {
     skillFallbackDir: 'skills',
     instructionsFile: 'AGENTS.md',
   },
+  agy: {
+    name: 'agy',
+    label: 'Antigravity CLI (agy)',
+    homeKey: 'agyHome',
+    configDir: 'config/agy',
+    skillFallbackDir: 'skills',
+    instructionsFile: 'AGENTS.md',
+  },
 };

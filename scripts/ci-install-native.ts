@@ -47,7 +47,9 @@ if (!verifyOnly)
       '--no-audit',
       '--no-fund',
       `${pnpmPackage}@${pnpmVersion}`,
-      ...Object.values(hosts).map((host) => `${host.package}@${host.version}`),
+      ...Object.values(hosts)
+        .filter((host) => host.installer !== 'native')
+        .map((host) => `${host.package}@${host.version}`),
     ],
     { stdio: 'inherit' },
   );

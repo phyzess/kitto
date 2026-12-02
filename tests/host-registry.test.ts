@@ -13,7 +13,7 @@ const state: State = {
 };
 
 test('HOST_NAMES follows host pins and every registered host has an adapter', () => {
-  assert.deepEqual(HOST_NAMES, ['pi', 'codex', 'dsh']);
+  assert.deepEqual(HOST_NAMES, ['pi', 'codex', 'dsh', 'agy']);
   assert.deepEqual(HOST_NAMES, Object.keys(hosts));
   for (const name of HOST_NAMES) assert.equal(adapterFor(state, name).name, name);
 });

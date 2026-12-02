@@ -7,6 +7,7 @@ const versions = {
   pi: hosts.pi.version,
   codex: hosts.codex.version,
   dsh: hosts.dsh.version,
+  agy: hosts.agy.version,
   pnpm: pnpmVersion,
   codegraph: '1.6.4',
   ...JSON.parse(process.env.FAKE_HOST_VERSIONS || '{}'),

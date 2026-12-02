@@ -77,7 +77,8 @@ for (const [platform, arch, suffix] of [
   test(`${suffix} selects only the pinned platform and host packages`, (t) => {
     const { run, marker, prefix } = fixture(t);
     assert.match(run(platform, arch), /ENOENT/);
-    assert.deepEqual(readFileSync(marker, 'utf8').trimEnd().split('\n'), [
+    const npmArgs = readFileSync(marker, 'utf8').trimEnd().split('\n');
+    assert.deepEqual(npmArgs, [
       'install',
       '--prefix',
       prefix,
@@ -85,8 +86,14 @@ for (const [platform, arch, suffix] of [
       '--no-audit',
       '--no-fund',
       `@pnpm/exe.${suffix}@${pnpmVersion}`,
-      ...Object.values(hosts).map((host) => `${host.package}@${host.version}`),
+      ...Object.values(hosts)
+        .filter((host) => host.installer !== 'native')
+        .map((host) => `${host.package}@${host.version}`),
     ]);
+    assert.equal(
+      npmArgs.some((arg) => arg.startsWith(`${hosts.agy.package}@`)),
+      false,
+    );
   });
 }
 

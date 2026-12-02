@@ -1,4 +1,5 @@
 import type { HostAction } from '../lib/hosts/action.ts';
+import type { AgyAdapterDeps } from '../lib/hosts/agy.ts';
 import type { CodexAdapterDeps } from '../lib/hosts/codex.ts';
 import type { DshWebAdapterDeps } from '../lib/hosts/dsh-web.ts';
 import type { PiAdapterDeps } from '../lib/hosts/pi.ts';
@@ -6,7 +7,7 @@ import type { RunFunction } from '../lib/process.ts';
 import type { OwnershipLedger } from '../lib/ownership.ts';
 import type { MigrationRecord } from '../lib/state-schema.ts';
 
-export type HostName = 'pi' | 'codex' | 'dsh';
+export type HostName = 'pi' | 'codex' | 'dsh' | 'agy';
 
 export interface RouteRef {
   provider: string;
@@ -148,6 +149,7 @@ export interface State {
   piHome?: string;
   codexHome?: string;
   dshHome?: string;
+  agyHome?: string;
   agentsHome?: string;
   includePrivate?: boolean;
   ready?: boolean;
@@ -211,6 +213,7 @@ export interface HostAdapterDeps {
   pi?: PiAdapterDeps;
   codex?: CodexAdapterDeps;
   dsh?: DshWebAdapterDeps;
+  agy?: AgyAdapterDeps;
 }
 
 export interface DshToolArguments extends Record<string, unknown> {
