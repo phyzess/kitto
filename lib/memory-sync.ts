@@ -30,6 +30,36 @@ export interface MemorySyncOptions extends MemoryOptions {
   branch?: string;
 }
 
+export interface MemoryResolveOptions extends MemoryOptions {
+  dir?: string;
+  keep?: 'local' | 'remote';
+  all?: boolean;
+  paths?: string[];
+}
+
+export interface MemoryResolveAction {
+  kind: 'replace-with-remote' | 'remove-artifact';
+  artifact: string;
+  target?: string;
+  detail: string;
+}
+
+export interface MemoryResolvePlan {
+  home: string;
+  vaultDir: string;
+  vaultSource: 'flag' | 'env' | 'state' | 'default';
+  keep: 'local' | 'remote';
+  outstanding: string[];
+  actions: MemoryResolveAction[];
+}
+
+export interface MemoryResolveResult {
+  applied: boolean;
+  plan: MemoryResolvePlan;
+  resolved: string[];
+  remaining: string[];
+}
+
 export interface MemoryInitAction {
   kind: 'create-dir' | 'clone-repo' | 'init-repo' | 'add-remote' | 'set-remote' | 'set-branch' | 'update-state';
   target: string;
@@ -136,6 +166,7 @@ export interface MemoryStatus {
     legacyPath: string;
     legacyExists: boolean;
   };
+  conflicts: string[];
 }
 
 interface SecretFindingSummary {
@@ -154,9 +185,11 @@ const MEMORY_USAGE = `Kitto Private Memory Vault
   kitto memory init [--dir PATH] [--repo URL] [--branch NAME] [--apply] [--json]
                               Preview or initialize the memory vault and state.json memory config
   kitto memory status [--json]
-                              Show resolved vault path, Git sync state, and legacy hindsight status
+                              Show resolved vault path, Git sync state, conflicts, and legacy hindsight status
   kitto memory sync [--apply] [--json]
                               Preview or sync the memory vault (secret check, JSONL merge, MD conflict files)
+  kitto memory resolve [--keep local|remote] [--all | <path>...] [--apply] [--json]
+                              Preview or retire conflict/malformed vault artifacts (default: --keep local)
 `;
 
 const redactUrl = (value: string): string => value.replace(/\/\/[^/@\s]+@/g, '//***@');
@@ -1328,6 +1361,178 @@ function resolveProjectInfo(
   };
 }
 
+const ARTIFACT_STEM_RE = /^(.+)\.(conflict|malformed)-.+$/u;
+
+function parseArtifactPath(relPath: string): { kind: 'conflict' | 'malformed'; baseRelPath: string } | null {
+  const normalized = relPath.replace(/\\/gu, '/').replace(/^\.\//u, '');
+  const dir = dirname(normalized);
+  const name = basename(normalized);
+  const ext = extname(name);
+  const stemWithMarker = ext ? name.slice(0, -ext.length) : name;
+  const match = ARTIFACT_STEM_RE.exec(stemWithMarker);
+  if (!match) return null;
+  const [, stem, kind] = match;
+  const baseName = `${stem}${ext}`;
+  const baseRelPath = dir === '.' ? baseName : `${dir}/${baseName}`;
+  return { kind: kind as 'conflict' | 'malformed', baseRelPath };
+}
+
+export async function listVaultConflicts(vaultDir: string): Promise<string[]> {
+  if (!pathPresentSync(vaultDir) || !lstatSync(vaultDir).isDirectory()) return [];
+  const found: string[] = [];
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name === '.git') continue;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full, rel);
+      } else if (entry.isFile() && parseArtifactPath(rel) !== null) {
+        found.push(rel);
+      }
+    }
+  };
+  await walk(vaultDir, '');
+  return found.sort(compareStrings);
+}
+
+export async function planMemoryResolve(options: MemoryResolveOptions = {}): Promise<MemoryResolvePlan> {
+  const env = options.env ?? process.env;
+  const home = effectiveHome(options);
+  const state = await readOptionalState(home, true);
+  const { vaultDir, vaultSource } = resolveVaultDir(home, state, env, options.dir);
+  const keep = options.keep ?? 'local';
+  if (keep !== 'local' && keep !== 'remote') throw new Error(`Invalid --keep value: ${keep}. Expected local or remote.`);
+  if (!pathPresentSync(vaultDir) || !lstatSync(vaultDir).isDirectory()) {
+    throw new Error(`Memory vault directory does not exist: ${vaultDir}`);
+  }
+  const outstanding = await listVaultConflicts(vaultDir);
+  const outstandingSet = new Set(outstanding);
+
+  const requestedPaths = options.paths ?? [];
+  if (options.all && requestedPaths.length > 0) {
+    throw new Error('Choose either --all or explicit artifact paths for memory resolve.');
+  }
+  if (options.all && keep === 'remote') {
+    throw new Error('Refusing --all with --keep remote: select each conflict artifact explicitly when replacing local files.');
+  }
+
+  let selected: string[] = [];
+  if (options.all) {
+    selected = [...outstanding];
+  } else if (requestedPaths.length > 0) {
+    const seen = new Set<string>();
+    for (const raw of requestedPaths) {
+      const normalized = raw.replace(/\\/gu, '/').replace(/^\.\//u, '');
+      const full = join(vaultDir, ...normalized.split('/'));
+      if (!isSameOrWithin(full, vaultDir) || sameLocation(full, vaultDir)) {
+        throw new Error(`Artifact path escapes the memory vault: ${raw}`);
+      }
+      if (!outstandingSet.has(normalized)) {
+        throw new Error(`Not a vault conflict or malformed artifact: ${raw}`);
+      }
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        selected.push(normalized);
+      }
+    }
+    selected.sort(compareStrings);
+  }
+
+  const actions: MemoryResolveAction[] = [];
+  const replacedTargets = new Set<string>();
+  for (const artifact of selected) {
+    const parsed = parseArtifactPath(artifact);
+    if (!parsed) throw new Error(`Not a vault conflict or malformed artifact: ${artifact}`);
+    if (keep === 'remote') {
+      if (parsed.kind !== 'conflict' || parsed.baseRelPath.toLowerCase().endsWith('.jsonl')) {
+        throw new Error(
+          `Cannot use --keep remote on ${artifact}: inspect and fold entries manually, then retire the sidecar with --keep local.`,
+        );
+      }
+      if (replacedTargets.has(parsed.baseRelPath)) {
+        throw new Error(`Multiple conflict artifacts target ${parsed.baseRelPath}; pick one artifact for --keep remote.`);
+      }
+      replacedTargets.add(parsed.baseRelPath);
+      actions.push({
+        kind: 'replace-with-remote',
+        artifact,
+        target: parsed.baseRelPath,
+        detail: `Replace ${parsed.baseRelPath} with ${artifact} and remove ${artifact}`,
+      });
+    } else {
+      actions.push({
+        kind: 'remove-artifact',
+        artifact,
+        detail: `Keep local file and remove ${artifact}`,
+      });
+    }
+  }
+
+  return {
+    home,
+    vaultDir,
+    vaultSource,
+    keep,
+    outstanding,
+    actions,
+  };
+}
+
+export async function applyMemoryResolve(plan: MemoryResolvePlan, options: MemoryOptions = {}): Promise<MemoryResolveResult> {
+  const env = options.env ?? process.env;
+  if (plan.actions.length === 0) {
+    throw new Error('Nothing selected to resolve. Pass artifact path(s) or --all (with --keep local).');
+  }
+  return locked(plan.home, async () => {
+    const state = await readOptionalState(plan.home, false);
+    assertVaultSeparation(plan.vaultDir, undefined, state, env);
+    const liveArtifacts = new Set(await listVaultConflicts(plan.vaultDir));
+    for (const action of plan.actions) {
+      if (!liveArtifacts.has(action.artifact)) {
+        throw new Error(`Vault artifact changed since preview (${action.artifact}); rerun kitto memory resolve.`);
+      }
+    }
+    const resolved: string[] = [];
+    for (const action of plan.actions) {
+      const artifactFull = join(plan.vaultDir, ...action.artifact.split('/'));
+      if (action.kind === 'replace-with-remote' && action.target) {
+        const targetFull = join(plan.vaultDir, ...action.target.split('/'));
+        const content = await readFile(artifactFull);
+        await mkdir(dirname(targetFull), { recursive: true });
+        await writeFile(targetFull, content);
+      }
+      await rm(artifactFull, { force: false });
+      resolved.push(action.artifact);
+    }
+    const remaining = await listVaultConflicts(plan.vaultDir);
+    return {
+      applied: true,
+      plan,
+      resolved,
+      remaining,
+    };
+  });
+}
+
+export function formatMemoryResolvePlan(plan: MemoryResolvePlan, apply: boolean): string[] {
+  const lines = [
+    `Memory vault resolve${apply ? '' : ' preview (no writes)'}: ${plan.vaultDir} (keep=${plan.keep})`,
+    `Outstanding artifacts: ${plan.outstanding.length === 0 ? 'none' : plan.outstanding.length}`,
+  ];
+  if (plan.actions.length === 0) {
+    for (const item of plan.outstanding) lines.push(`  - outstanding: ${item}`);
+    if (plan.outstanding.length > 0) {
+      lines.push('Specify path(s) or --all (with --keep local) and rerun with --apply to retire artifacts.');
+    }
+  } else {
+    for (const action of plan.actions) lines.push(`  - ${action.kind}: ${action.detail}`);
+    if (!apply) lines.push('Preview only: rerun with --apply to execute the resolve plan.');
+  }
+  return lines;
+}
+
 export async function memoryStatus(options: MemoryOptions = {}): Promise<MemoryStatus> {
   const env = options.env ?? process.env;
   const home = effectiveHome(options);
@@ -1380,6 +1585,7 @@ export async function memoryStatus(options: MemoryOptions = {}): Promise<MemoryS
       diverged: ahead > 0 && behind > 0,
     },
     project: resolveProjectInfo(cwd, env),
+    conflicts: await listVaultConflicts(vaultDir),
   };
 }
 
@@ -1415,6 +1621,7 @@ export function formatMemoryStatus(status: MemoryStatus): string {
     `Git remote: ${status.git.repo ?? '(none; offline local-only)'}`,
     `Git branch: ${status.git.branch ?? '(none)'}${status.git.head ? ` @ ${status.git.head.slice(0, 7)}` : ''}${status.git.upstream ? ` (tracking ${status.git.upstream})` : ''}`,
     `Git status: ${syncSummary}`,
+    `Conflicts: ${status.conflicts.length === 0 ? 'none' : `${status.conflicts.length} (${status.conflicts.join(', ')})`}`,
     `Project key: ${status.project.key} (${status.project.kind})`,
     `Legacy hindsight: ${status.project.legacyExists ? `present at ${status.project.legacyPath}` : `none (${status.project.legacyPath})`}`,
   ];
@@ -1458,6 +1665,41 @@ function parseSyncFlags(args: string[]): { apply: boolean; check: boolean; json:
   }
   if (apply && check) throw new Error('Choose either --check or --apply for memory sync.');
   return { apply, check, json };
+}
+
+function parseResolveFlags(args: string[]): {
+  keep: 'local' | 'remote';
+  all: boolean;
+  paths: string[];
+  apply: boolean;
+  json: boolean;
+} {
+  let keep: 'local' | 'remote' = 'local';
+  let all = false;
+  let apply = false;
+  let check = false;
+  let json = false;
+  const paths: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--apply') apply = true;
+    else if (arg === '--check') check = true;
+    else if (arg === '--json') json = true;
+    else if (arg === '--all') all = true;
+    else if (arg === '--keep') {
+      const value = args[++i];
+      if (value !== 'local' && value !== 'remote') {
+        throw new Error(`Invalid --keep value: ${value ?? '(missing)'}. Expected local or remote.`);
+      }
+      keep = value;
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown memory resolve option: ${arg}. Use kitto memory --help.`);
+    } else {
+      paths.push(arg);
+    }
+  }
+  if (apply && check) throw new Error('Choose either --check or --apply for memory resolve.');
+  return { keep, all, paths, apply, json };
 }
 
 export async function memoryCommand(args: string[]): Promise<void> {
@@ -1520,6 +1762,24 @@ export async function memoryCommand(args: string[]): Promise<void> {
       if (result.conflicts.length) console.log(`Conflict files preserved: ${result.conflicts.join(', ')}`);
       if (result.pushed) console.log(`Pushed ${plan.branch} to ${redactUrl(plan.remoteUrl ?? 'origin')}.`);
       else if (result.commit) console.log(`Vault at ${result.commit.slice(0, 7)}.`);
+    }
+    return;
+  }
+  if (subcommand === 'resolve') {
+    const opts = parseResolveFlags(rest);
+    const plan = await planMemoryResolve({ keep: opts.keep, all: opts.all, paths: opts.paths });
+    if (!opts.apply) {
+      if (opts.json) console.log(JSON.stringify({ applied: false, plan }, null, 2));
+      else for (const line of formatMemoryResolvePlan(plan, false)) console.log(line);
+      return;
+    }
+    const result = await applyMemoryResolve(plan);
+    if (opts.json) console.log(JSON.stringify(result, null, 2));
+    else {
+      for (const line of formatMemoryResolvePlan(plan, true)) console.log(line);
+      console.log(
+        `Resolved ${result.resolved.length} artifact(s); ${result.remaining.length} remaining. Run kitto memory sync --apply to commit and push.`,
+      );
     }
     return;
   }

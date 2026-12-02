@@ -72,6 +72,8 @@ const help = `Kitto — portable personal agent configuration
                               Show resolved vault path, Git sync status, active project-key and legacy hindsight state
   kitto memory sync [--apply] [--json]
                               Preview or sync the Private Memory Vault (secret scan, JSONL merge, MD conflict files)
+  kitto memory resolve [--keep local|remote] [--all | <path>...] [--apply] [--json]
+                              Preview or retire conflict/malformed Private Memory Vault artifacts
 
 Scoped setup shares AGENTS.md and .agents/skills. Plain setup uses the phyzess/kitto configuration repository.
 After scoped setup, edit the shared files and start a new native agent session.
