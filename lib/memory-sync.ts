@@ -44,7 +44,9 @@ export interface MemoryResolveOptions extends MemoryOptions {
 export interface MemoryResolveAction {
   kind: 'replace-with-remote' | 'remove-artifact';
   artifact: string;
+  artifactHash: string;
   target?: string;
+  targetHash?: string | null;
   detail: string;
 }
 
@@ -1154,13 +1156,13 @@ async function resolveDivergedMerge(
       gitText(vaultDir, ['add', '--', relPath], env);
       mergedJsonlFiles.push(relPath);
       if (merged.malformed.length > 0) {
-        const uniqueRaw = [...new Set(merged.malformed.map((entry) => entry.raw))];
+        const rawLines = merged.malformed.map((entry) => entry.raw);
         const artifactRel = sidecarFilePath(vaultDir, relPath, 'malformed', hostLabel, stamp, usedConflictPaths);
         const fullArtifact = join(vaultDir, ...artifactRel.split('/'));
         await mkdir(dirname(fullArtifact), { recursive: true });
-        await writeFile(fullArtifact, `${uniqueRaw.join('\n')}\n`, 'utf8');
+        await writeFile(fullArtifact, `${rawLines.join('\n')}\n`, 'utf8');
         gitText(vaultDir, ['add', '--', artifactRel], env);
-        malformedJsonlFiles.push({ source: relPath, artifact: artifactRel, count: uniqueRaw.length });
+        malformedJsonlFiles.push({ source: relPath, artifact: artifactRel, count: rawLines.length });
       }
       if (merged.reconciled.length > 0) {
         const losingLines = merged.reconciled.flatMap((item) => item.superseded.map((entry) => JSON.stringify(entry)));
@@ -1406,6 +1408,12 @@ export async function listVaultConflicts(vaultDir: string): Promise<string[]> {
   return found.sort(compareStrings);
 }
 
+async function fileSha256(fullPath: string): Promise<string | null> {
+  if (!pathPresentSync(fullPath)) return null;
+  const content = await readFile(fullPath);
+  return createHash('sha256').update(content).digest('hex');
+}
+
 export async function planMemoryResolve(options: MemoryResolveOptions = {}): Promise<MemoryResolvePlan> {
   const env = options.env ?? process.env;
   const home = effectiveHome(options);
@@ -1454,6 +1462,8 @@ export async function planMemoryResolve(options: MemoryResolveOptions = {}): Pro
   for (const artifact of selected) {
     const parsed = parseArtifactPath(artifact);
     if (!parsed) throw new Error(`Not a vault conflict or malformed artifact: ${artifact}`);
+    const artifactHash = await fileSha256(join(vaultDir, ...artifact.split('/')));
+    if (artifactHash === null) throw new Error(`Vault artifact disappeared while planning: ${artifact}`);
     if (keep === 'remote') {
       if (parsed.kind !== 'conflict' || parsed.baseRelPath.toLowerCase().endsWith('.jsonl')) {
         throw new Error(
@@ -1464,16 +1474,20 @@ export async function planMemoryResolve(options: MemoryResolveOptions = {}): Pro
         throw new Error(`Multiple conflict artifacts target ${parsed.baseRelPath}; pick one artifact for --keep remote.`);
       }
       replacedTargets.add(parsed.baseRelPath);
+      const targetHash = await fileSha256(join(vaultDir, ...parsed.baseRelPath.split('/')));
       actions.push({
         kind: 'replace-with-remote',
         artifact,
+        artifactHash,
         target: parsed.baseRelPath,
+        targetHash,
         detail: `Replace ${parsed.baseRelPath} with ${artifact} and remove ${artifact}`,
       });
     } else {
       actions.push({
         kind: 'remove-artifact',
         artifact,
+        artifactHash,
         detail: `Keep local file and remove ${artifact}`,
       });
     }
@@ -1501,6 +1515,16 @@ export async function applyMemoryResolve(plan: MemoryResolvePlan, options: Memor
     for (const action of plan.actions) {
       if (!liveArtifacts.has(action.artifact)) {
         throw new Error(`Vault artifact changed since preview (${action.artifact}); rerun kitto memory resolve.`);
+      }
+      const liveArtifactHash = await fileSha256(join(plan.vaultDir, ...action.artifact.split('/')));
+      if (liveArtifactHash !== action.artifactHash) {
+        throw new Error(`Vault artifact content changed since preview (${action.artifact}); rerun kitto memory resolve.`);
+      }
+      if (action.kind === 'replace-with-remote' && action.target) {
+        const liveTargetHash = await fileSha256(join(plan.vaultDir, ...action.target.split('/')));
+        if (liveTargetHash !== (action.targetHash ?? null)) {
+          throw new Error(`Target file changed since preview (${action.target}); rerun kitto memory resolve.`);
+        }
       }
     }
     const resolved: string[] = [];
