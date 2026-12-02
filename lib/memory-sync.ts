@@ -70,11 +70,29 @@ export interface MemorySyncPlan {
   actions: MemorySyncAction[];
 }
 
+export interface JsonlMalformedLine {
+  side: 'local' | 'remote';
+  lineNumber: number;
+  raw: string;
+}
+
+export interface JsonlMergeResult {
+  content: string;
+  malformed: JsonlMalformedLine[];
+}
+
+export interface MalformedJsonlArtifact {
+  source: string;
+  artifact: string;
+  count: number;
+}
+
 export interface MemorySyncResult {
   applied: boolean;
   plan: MemorySyncPlan;
   commit: string | null;
   mergedJsonlFiles: string[];
+  malformedJsonlFiles: MalformedJsonlArtifact[];
   conflicts: string[];
   pushed: boolean;
 }
@@ -504,17 +522,26 @@ function commitVaultArgs(vaultDir: string, message: string, env: NodeJS.ProcessE
   return [...gitAuthorPrefix(vaultDir, env), 'commit', '-m', message, ...extraArgs];
 }
 
-function parseJsonlRecords(text: string): Array<Record<string, unknown>> {
+function parseJsonlRecords(
+  text: string,
+  side: 'local' | 'remote',
+): { records: Array<Record<string, unknown>>; malformed: JsonlMalformedLine[] } {
   const clean = text.startsWith('\uFEFF') ? text.slice(1) : text;
   const records: Array<Record<string, unknown>> = [];
-  for (const line of clean.split(/\r?\n/u)) {
+  const malformed: JsonlMalformedLine[] = [];
+  const lines = clean.split(/\r?\n/u);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
     if (line.trim().length === 0) continue;
     try {
       const parsed = JSON.parse(line) as unknown;
       if (isPlainRecord(parsed)) records.push(parsed);
-    } catch {}
+      else malformed.push({ side, lineNumber: index + 1, raw: line });
+    } catch {
+      malformed.push({ side, lineNumber: index + 1, raw: line });
+    }
   }
-  return records;
+  return { records, malformed };
 }
 
 function canonicalValue(value: unknown): unknown {
@@ -572,8 +599,10 @@ function compareTimedRecords(a: Record<string, unknown>, b: Record<string, unkno
   return 0;
 }
 
-export function mergeJsonlContents(localText: string, remoteText: string): string {
-  const combined = [...parseJsonlRecords(localText), ...parseJsonlRecords(remoteText)];
+export function mergeJsonlDetailed(localText: string, remoteText: string): JsonlMergeResult {
+  const localParsed = parseJsonlRecords(localText, 'local');
+  const remoteParsed = parseJsonlRecords(remoteText, 'remote');
+  const combined = [...localParsed.records, ...remoteParsed.records];
   const byId = new Map<string, Array<Record<string, unknown>>>();
   for (const record of combined) {
     const id = recordId(record);
@@ -596,7 +625,12 @@ export function mergeJsonlContents(localText: string, remoteText: string): strin
     folded.push(merged as Record<string, unknown> & { id: string });
   }
   folded.sort((a, b) => compareTimedRecords(a, b) || compareStrings(a.id, b.id));
-  return folded.length ? `${folded.map((entry) => JSON.stringify(entry)).join('\n')}\n` : '';
+  const content = folded.length ? `${folded.map((entry) => JSON.stringify(entry)).join('\n')}\n` : '';
+  return { content, malformed: [...localParsed.malformed, ...remoteParsed.malformed] };
+}
+
+export function mergeJsonlContents(localText: string, remoteText: string): string {
+  return mergeJsonlDetailed(localText, remoteText).content;
 }
 
 function sanitizeSlug(value: string, fallback: string): string {
@@ -609,7 +643,14 @@ function sanitizeSlug(value: string, fallback: string): string {
   return capped.length > 0 ? capped : fallback;
 }
 
-function conflictFilePath(vaultDir: string, relPath: string, hostLabel: string, ts: string, usedPaths: Set<string>): string {
+function sidecarFilePath(
+  vaultDir: string,
+  relPath: string,
+  kind: 'conflict' | 'malformed',
+  hostLabel: string,
+  ts: string,
+  usedPaths: Set<string>,
+): string {
   const dir = dirname(relPath);
   const ext = extname(relPath);
   const stem = basename(relPath, ext);
@@ -617,7 +658,7 @@ function conflictFilePath(vaultDir: string, relPath: string, hostLabel: string, 
   const safeTs = sanitizeSlug(ts.replace(/[:.]/g, '-'), 'ts');
   for (let index = 0; ; index++) {
     const suffix = index === 0 ? '' : `-${index + 1}`;
-    const name = `${stem}.conflict-${safeHost}-${safeTs}${suffix}${ext}`;
+    const name = `${stem}.${kind}-${safeHost}-${safeTs}${suffix}${ext}`;
     const candidate = dir === '.' ? name : `${dir}/${name}`;
     const full = join(vaultDir, ...candidate.split('/'));
     if (!usedPaths.has(candidate) && !pathPresentSync(full)) {
@@ -625,6 +666,10 @@ function conflictFilePath(vaultDir: string, relPath: string, hostLabel: string, 
       return candidate;
     }
   }
+}
+
+function conflictFilePath(vaultDir: string, relPath: string, hostLabel: string, ts: string, usedPaths: Set<string>): string {
+  return sidecarFilePath(vaultDir, relPath, 'conflict', hostLabel, ts, usedPaths);
 }
 
 function unmergedEntries(vaultDir: string, env: NodeJS.ProcessEnv): Map<string, UnmergedStage> {
@@ -950,7 +995,7 @@ async function resolveDivergedMerge(
   localHead: string,
   remoteHead: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ mergedJsonlFiles: string[]; conflicts: string[] }> {
+): Promise<{ mergedJsonlFiles: string[]; malformedJsonlFiles: MalformedJsonlArtifact[]; conflicts: string[] }> {
   const base = mergeBaseOf(vaultDir, localHead, remoteHead, env);
   const localChanged = diffFilesBetween(vaultDir, base, localHead, env);
   const remoteChanged = diffFilesBetween(vaultDir, base, remoteHead, env);
@@ -973,6 +1018,7 @@ async function resolveDivergedMerge(
   }
 
   const mergedJsonlFiles: string[] = [];
+  const malformedJsonlFiles: MalformedJsonlArtifact[] = [];
   const conflicts: string[] = [];
   const hostLabel = env.KITTO_HOST?.trim() || hostname();
   const stamp = new Date().toISOString();
@@ -1000,12 +1046,21 @@ async function resolveDivergedMerge(
         unmerged.delete(relPath);
         continue;
       }
-      const merged = mergeJsonlContents(localBytes ? localBytes.toString('utf8') : '', remoteBytes ? remoteBytes.toString('utf8') : '');
+      const merged = mergeJsonlDetailed(localBytes ? localBytes.toString('utf8') : '', remoteBytes ? remoteBytes.toString('utf8') : '');
       const fullPath = join(vaultDir, ...relPath.split('/'));
       await mkdir(dirname(fullPath), { recursive: true });
-      await writeFile(fullPath, merged, 'utf8');
+      await writeFile(fullPath, merged.content, 'utf8');
       gitText(vaultDir, ['add', '--', relPath], env);
       mergedJsonlFiles.push(relPath);
+      if (merged.malformed.length > 0) {
+        const uniqueRaw = [...new Set(merged.malformed.map((entry) => entry.raw))];
+        const artifactRel = sidecarFilePath(vaultDir, relPath, 'malformed', hostLabel, stamp, usedConflictPaths);
+        const fullArtifact = join(vaultDir, ...artifactRel.split('/'));
+        await mkdir(dirname(fullArtifact), { recursive: true });
+        await writeFile(fullArtifact, `${uniqueRaw.join('\n')}\n`, 'utf8');
+        gitText(vaultDir, ['add', '--', artifactRel], env);
+        malformedJsonlFiles.push({ source: relPath, artifact: artifactRel, count: uniqueRaw.length });
+      }
       unmerged.delete(relPath);
     }
 
@@ -1042,7 +1097,7 @@ async function resolveDivergedMerge(
     if (mergeHeadPath && pathPresentSync(resolve(vaultDir, mergeHeadPath))) {
       gitText(vaultDir, [...gitAuthorPrefix(vaultDir, env), 'commit', '--no-edit'], env);
     }
-    return { mergedJsonlFiles, conflicts };
+    return { mergedJsonlFiles, malformedJsonlFiles, conflicts };
   } catch (error) {
     const mergeHeadPath = gitTryText(vaultDir, ['rev-parse', '--git-path', 'MERGE_HEAD'], env);
     if (mergeHeadPath && pathPresentSync(resolve(vaultDir, mergeHeadPath))) {
@@ -1066,6 +1121,7 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
 
     let fetchedRemoteHead: string | null = null;
     const mergedJsonlFiles: string[] = [];
+    const malformedJsonlFiles: MalformedJsonlArtifact[] = [];
     const conflicts: string[] = [];
     let pushed = false;
 
@@ -1104,6 +1160,7 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
         } else {
           const resolved = await resolveDivergedMerge(plan.vaultDir, head, fetchedRemoteHead, env);
           mergedJsonlFiles.push(...resolved.mergedJsonlFiles);
+          malformedJsonlFiles.push(...resolved.malformedJsonlFiles);
           conflicts.push(...resolved.conflicts);
         }
       } else if (action.kind === 'push-remote') {
@@ -1122,6 +1179,7 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
       plan,
       commit: currentHead(plan.vaultDir, env),
       mergedJsonlFiles,
+      malformedJsonlFiles,
       conflicts,
       pushed,
     };
@@ -1375,6 +1433,9 @@ export async function memoryCommand(args: string[]): Promise<void> {
     else {
       for (const line of formatMemorySyncPlan(plan, true)) console.log(line);
       if (result.mergedJsonlFiles.length) console.log(`Merged JSONL: ${result.mergedJsonlFiles.join(', ')}`);
+      for (const item of result.malformedJsonlFiles) {
+        console.log(`Skipped ${item.count} malformed JSONL line(s) in ${item.source}; preserved raw lines in ${item.artifact}`);
+      }
       if (result.conflicts.length) console.log(`Conflict files preserved: ${result.conflicts.join(', ')}`);
       if (result.pushed) console.log(`Pushed ${plan.branch} to ${redactUrl(plan.remoteUrl ?? 'origin')}.`);
       else if (result.commit) console.log(`Vault at ${result.commit.slice(0, 7)}.`);
