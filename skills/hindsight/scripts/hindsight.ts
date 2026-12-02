@@ -1,6 +1,16 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  chmodSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import type { Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -1145,9 +1155,15 @@ function redactEntry(options: ParsedOptions, vaultDir: string): void {
   const scope: EntryScope = options.scope === 'global' ? 'global' : 'project';
   const targetFile = scope === 'global' ? globalStorePath(vaultDir) : projectStorePath(vaultDir, resolveProjectIdentity(options.dir).key);
 
+  let realTargetFile: string;
+  let originalMode: number;
   let rawText: string;
   try {
-    rawText = readFileSync(targetFile, 'utf8');
+    realTargetFile = realpathSync(targetFile);
+    const st = statSync(realTargetFile);
+    if (!st.isFile()) throw new Error(`store path is not a regular file: ${targetFile}`);
+    originalMode = st.mode & 0o777;
+    rawText = readFileSync(realTargetFile, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       throw new Error(`entry not found in ${scope} scope: ${options.targetId}`);
@@ -1182,20 +1198,21 @@ function redactEntry(options: ParsedOptions, vaultDir: string): void {
     throw new Error(`entry not found in ${scope} scope: ${options.targetId}`);
   }
 
-  const tmpFile = `${targetFile}.tmp-${process.pid}-${randomUUID()}`;
-  writeFileSync(tmpFile, `${nextLines.join('\n')}\n`, 'utf8');
-  renameSync(tmpFile, targetFile);
+  const tmpFile = join(dirname(realTargetFile), `.${basename(realTargetFile)}.tmp-${process.pid}-${randomUUID()}`);
+  writeFileSync(tmpFile, `${nextLines.join('\n')}\n`, { encoding: 'utf8', mode: originalMode });
+  chmodSync(tmpFile, originalMode);
+  renameSync(tmpFile, realTargetFile);
 
   const summary = {
     id: options.targetId,
     scope,
-    file: targetFile,
+    file: realTargetFile,
     redactedLines: matched,
     redactedAt: now,
     ...(options.reason.length > 0 ? { reason: options.reason } : {}),
   };
   if (options.json) process.stdout.write(`${JSON.stringify(summary)}\n`);
-  else process.stdout.write(`Redacted ${matched} line(s) for ${scope} hindsight entry ${options.targetId} in ${targetFile}\n`);
+  else process.stdout.write(`Redacted ${matched} line(s) for ${scope} hindsight entry ${options.targetId} in ${realTargetFile}\n`);
 }
 
 function toMigratedEntry(record: Record<string, unknown>, id: string): Record<string, unknown> {

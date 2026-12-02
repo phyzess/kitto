@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Memory & Hindsight: harden cross-family review findings — revalidate target/artifact hashes in `kitto memory resolve --keep remote`, preserve duplicate malformed JSONL occurrences and counts, and resolve symlinked stores while preserving file permissions in `hindsight.ts redact` (Issues #130, #131, #134).
 - Memory & Hindsight: emit a zero-network remote staleness warning from `hindsight.ts recall` when a remote-backed vault has not been fetched within 24 hours (configurable via `KITTO_VAULT_STALE_HOURS`), and add `--check-remote` to `hindsight.ts recall` and `kitto memory status` (with `git.lastFetchedAt`) to perform a read-only fetch and report `behind > 0` (Issue #133).
 - Memory & Hindsight: add `hindsight.ts redact <id> [--reason <text>] [--scope project|global]` to scrub secret-bearing JSONL entries in place (atomically replacing content fields with `[REDACTED]` and marking `archived: true, redacted: true`) and include recovery guidance in `kitto memory sync` secret-guard errors (Issue #130).
 - Memory: report outstanding `.conflict-*` and `.malformed-*` vault artifacts in `kitto memory status` and add `kitto memory resolve [--keep local|remote] [--all | <path>...] [--apply]` with preview/apply parity to retire resolved conflict artifacts (Issue #134).

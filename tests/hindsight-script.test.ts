@@ -2,13 +2,16 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
 import {
+  chmodSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -1100,4 +1103,30 @@ test('recall warns on stale vault fetch and --check-remote reports behind count 
   const badFlag = run(box, ['search', 'foo', '--check-remote', '--dir', box.repo]);
   assert.equal(badFlag.status, 2);
   assert.match(badFlag.stderr, /--check-remote is only valid with recall/u);
+});
+
+test('redact resolves symlinked JSONL stores in place and preserves restrictive file permissions', (t) => {
+  const box = sandbox(t);
+  initGitRepo(box.repo, box.env);
+
+  const realStoreDir = join(box.root, 'real-store');
+  mkdirSync(realStoreDir, { recursive: true });
+  const realFile = join(realStoreDir, 'insights.jsonl');
+  const secretToken = 'ghp_ZyXwVuTsRqPoNmLkJiHgFeDcBa987654';
+  writeFileSync(
+    realFile,
+    `${JSON.stringify({ id: 'sym-1', timestamp: '2026-01-01T00:00:00Z', scope: 'project', context: 'c', insight: `secret ${secretToken}`, tags: [], file_paths: [] })}\n`,
+    { encoding: 'utf8', mode: 0o600 },
+  );
+  chmodSync(realFile, 0o600);
+
+  const linkFile = projectFile(box);
+  mkdirSync(join(box.vault, 'projects', projectKeyFor(box)), { recursive: true });
+  symlinkSync(realFile, linkFile);
+
+  const res = run(box, ['redact', 'sym-1', '--dir', box.repo, '--json']);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(lstatSync(linkFile).isSymbolicLink(), true);
+  assert.equal(readFileSync(realFile, 'utf8').includes(secretToken), false);
+  assert.equal(statSync(realFile).mode & 0o777, 0o600);
 });

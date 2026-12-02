@@ -1117,3 +1117,53 @@ test('memory status --check-remote fetches remote head and reports behind count 
   assert.equal(liveStatus.git.behind, 1);
   assert.equal(typeof liveStatus.git.lastFetchedAt, 'string');
 });
+
+test('applyMemoryResolve aborts if target file changes after preview and malformed sidecar preserves duplicate occurrences', async (t) => {
+  const box = makeSandbox(t);
+  const bare = seedRemoteWithReadme(box);
+  const homeA = join(box.linkBase, 'home-a');
+  const homeB = join(box.linkBase, 'home-b');
+  const vaultA = join(box.linkBase, 'vault-a');
+  const vaultB = join(box.linkBase, 'vault-b');
+  const envA = { ...box.env, KITTO_HOME: homeA, KITTO_HOST: 'pi' };
+  const envB = { ...box.env, KITTO_HOME: homeB, KITTO_HOST: 'codex' };
+
+  assert.equal(runCli(['memory', 'init', '--dir', vaultA, '--repo', bare, '--apply'], envA).status, 0);
+  assert.equal(runCli(['memory', 'init', '--dir', vaultB, '--repo', bare, '--apply'], envB).status, 0);
+
+  const mdRel = 'projects/acme-12345678/handoffs/race.md';
+  const jsonlRel = 'projects/acme-12345678/insights.jsonl';
+  mkdirSync(join(vaultA, 'projects/acme-12345678/handoffs'), { recursive: true });
+  writeFileSync(join(vaultA, mdRel), '# Base\n');
+  writeFileSync(join(vaultA, jsonlRel), `${JSON.stringify({ id: 'base', timestamp: '2026-01-01T00:00:00Z', insight: 'b' })}\n`);
+  assert.equal(runCli(['memory', 'sync', '--apply'], envA).status, 0);
+  assert.equal(runCli(['memory', 'sync', '--apply'], envB).status, 0);
+
+  writeFileSync(join(vaultA, mdRel), '# Remote\n');
+  writeFileSync(
+    join(vaultA, jsonlRel),
+    `${JSON.stringify({ id: 'base', timestamp: '2026-01-01T00:00:00Z', insight: 'b' })}\n{broken\n{broken\n`,
+  );
+  assert.equal(runCli(['memory', 'sync', '--apply'], envA).status, 0);
+
+  writeFileSync(join(vaultB, mdRel), '# Local\n');
+  writeFileSync(
+    join(vaultB, jsonlRel),
+    `${JSON.stringify({ id: 'base', timestamp: '2026-01-01T00:00:00Z', insight: 'b' })}\n${JSON.stringify({ id: 'b2', timestamp: '2026-01-02T00:00:00Z', insight: 'from B' })}\n`,
+  );
+  const syncB = runCli(['memory', 'sync', '--apply', '--json'], envB);
+  assert.equal(syncB.status, 0, syncB.stderr);
+  const syncJson = JSON.parse(syncB.stdout) as { malformedJsonlFiles: Array<{ artifact: string; count: number }> };
+  assert.equal(syncJson.malformedJsonlFiles.length, 1);
+  assert.equal(syncJson.malformedJsonlFiles[0].count, 2);
+  assert.equal(readFileSync(join(vaultB, syncJson.malformedJsonlFiles[0].artifact), 'utf8'), '{broken\n{broken\n');
+
+  const statusB = await memoryStatus({ home: homeB, env: envB });
+  const mdConflict = statusB.conflicts.find((item) => item.endsWith('.md'));
+  assert.ok(mdConflict);
+
+  const plan = await planMemoryResolve({ home: homeB, keep: 'remote', paths: [mdConflict], env: envB });
+  writeFileSync(join(vaultB, mdRel), '# Newer local edit after preview\n');
+  await assert.rejects(applyMemoryResolve(plan, { env: envB }), /Target file changed since preview/u);
+  assert.equal(readFileSync(join(vaultB, mdRel), 'utf8'), '# Newer local edit after preview\n');
+});
