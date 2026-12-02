@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Rules & Skills: reduce cross-host startup and routing friction in `config/instructions/common.md`, `skills/dev-orchestration/SKILL.md`, and `skills/task-model-routing/SKILL.md` by guarding optional `i-have-adhd` / `hindsight` startup calls, scoping `kitto route probe` to T1/T2 multi-role routing, resolving the first-reply vs. pre-flight contradiction, guarding `agy-consult` against self-invocation on `agy`, and generalizing file-search tool wording (Issue #137; dry-run verified across 5 fresh `pi 1.7.0` `rule-eval` scenarios).
 - Skills: add `woodpecker-ci` skill (`skills/woodpecker-ci/`) for read-only Woodpecker CI pipeline status and failure-log inspection with automatic git-remote repository resolution.
 
 ## 0.10.1
