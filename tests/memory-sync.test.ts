@@ -883,3 +883,98 @@ test('diverged JSONL sync preserves malformed lines in a sidecar file and report
     .map((line) => JSON.parse(line).id as string);
   assert.deepEqual(mergedIds, ['base-1', 'a-1', 'b-1']);
 });
+
+test('mergeJsonlDetailed records divergent same-id edits without resurrecting deleted fields', () => {
+  const older = {
+    id: 'same-1',
+    timestamp: '2026-01-01T00:00:00Z',
+    insight: 'old text',
+    deprecatedField: 'should-not-survive',
+  };
+  const newer = {
+    id: 'same-1',
+    timestamp: '2026-01-02T00:00:00Z',
+    insight: 'new text',
+  };
+  const tombstone = {
+    id: 'tomb-1',
+    timestamp: '2026-01-02T00:00:00Z',
+    archived: true,
+    promoted_to: 'global:g1',
+  };
+  const baseForTomb = {
+    id: 'tomb-1',
+    timestamp: '2026-01-01T00:00:00Z',
+    insight: 'keep base text under tombstone',
+  };
+
+  const local = [JSON.stringify(older), JSON.stringify(baseForTomb)].join('\n');
+  const remote = [JSON.stringify(newer), JSON.stringify(tombstone)].join('\n');
+
+  const ab = mergeJsonlDetailed(local, remote);
+  const ba = mergeJsonlDetailed(remote, local);
+  assert.equal(ab.content, ba.content);
+  assert.deepEqual(ab.reconciled, ba.reconciled);
+
+  const parsed = ab.content
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  const winner = parsed.find((item) => item.id === 'same-1');
+  assert.equal(winner?.insight, 'new text');
+  assert.equal('deprecatedField' in (winner ?? {}), false);
+
+  const archived = parsed.find((item) => item.id === 'tomb-1');
+  assert.equal(archived?.archived, true);
+  assert.equal(archived?.insight, 'keep base text under tombstone');
+
+  assert.equal(ab.reconciled.length, 1);
+  assert.equal(ab.reconciled[0].id, 'same-1');
+  assert.deepEqual(ab.reconciled[0].superseded, [older]);
+});
+
+test('diverged sync with conflicting same-id insights writes .conflict-*.jsonl and names reconciled ids (Issue #132)', (t) => {
+  const box = makeSandbox(t);
+  const bare = seedRemoteWithReadme(box);
+  const homeA = join(box.linkBase, 'home-a');
+  const homeB = join(box.linkBase, 'home-b');
+  const vaultA = join(box.linkBase, 'vault-a');
+  const vaultB = join(box.linkBase, 'vault-b');
+  const envA = { ...box.env, KITTO_HOME: homeA, KITTO_HOST: 'pi' };
+  const envB = { ...box.env, KITTO_HOME: homeB, KITTO_HOST: 'codex' };
+
+  assert.equal(runCli(['memory', 'init', '--dir', vaultA, '--repo', bare, '--apply'], envA).status, 0);
+  assert.equal(runCli(['memory', 'init', '--dir', vaultB, '--repo', bare, '--apply'], envB).status, 0);
+
+  const relJsonl = 'projects/acme-12345678/insights.jsonl';
+  mkdirSync(join(vaultA, 'projects/acme-12345678'), { recursive: true });
+  writeFileSync(join(vaultA, relJsonl), `${JSON.stringify({ id: 'entry-shared', timestamp: '2026-01-01T00:00:00Z', insight: 'base' })}\n`);
+  assert.equal(runCli(['memory', 'sync', '--apply'], envA).status, 0);
+  assert.equal(runCli(['memory', 'sync', '--apply'], envB).status, 0);
+
+  const editA = { id: 'entry-shared', timestamp: '2026-01-02T00:00:00Z', insight: 'machine A version' };
+  const editB = { id: 'entry-shared', timestamp: '2026-01-03T00:00:00Z', insight: 'machine B version' };
+  writeFileSync(join(vaultA, relJsonl), `${JSON.stringify(editA)}\n`);
+  assert.equal(runCli(['memory', 'sync', '--apply'], envA).status, 0);
+
+  writeFileSync(join(vaultB, relJsonl), `${JSON.stringify(editB)}\n`);
+  const syncB = runCli(['memory', 'sync', '--apply'], envB);
+  assert.equal(syncB.status, 0, syncB.stderr);
+
+  assert.match(syncB.stdout, /Reconciled divergent JSONL id\(s\) in projects\/acme-12345678\/insights\.jsonl \(entry-shared\):/u);
+  const projectDir = join(vaultB, 'projects/acme-12345678');
+  const conflictFiles = readdirSync(projectDir).filter((name) => name.startsWith('insights.conflict-') && name.endsWith('.jsonl'));
+  assert.equal(conflictFiles.length, 1);
+
+  const losingEntries = readFileSync(join(projectDir, conflictFiles[0]), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(losingEntries, [editA]);
+
+  const liveEntries = readFileSync(join(vaultB, relJsonl), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(liveEntries, [editB]);
+});
