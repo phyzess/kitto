@@ -20,12 +20,14 @@ import { test } from 'vitest';
 import type { TestContext } from 'vitest';
 import {
   applyMemoryInit,
+  applyMemoryResolve,
   applyMemorySync,
   memoryStatus,
   mergeJsonlContents,
   mergeJsonlDetailed,
   normalizeRemoteUrl,
   planMemoryInit,
+  planMemoryResolve,
   planMemorySync,
 } from '../lib/memory-sync.ts';
 import { sameLocation } from '../lib/paths.ts';
@@ -977,4 +979,74 @@ test('diverged sync with conflicting same-id insights writes .conflict-*.jsonl a
     .split('\n')
     .map((line) => JSON.parse(line) as Record<string, unknown>);
   assert.deepEqual(liveEntries, [editB]);
+});
+
+test('memory status reports outstanding conflicts and memory resolve retires them with preview/apply parity (Issue #134)', async (t) => {
+  const box = makeSandbox(t);
+  const bare = seedRemoteWithReadme(box);
+  const homeA = join(box.linkBase, 'home-a');
+  const homeB = join(box.linkBase, 'home-b');
+  const vaultA = join(box.linkBase, 'vault-a');
+  const vaultB = join(box.linkBase, 'vault-b');
+  const envA = { ...box.env, KITTO_HOME: homeA, KITTO_HOST: 'pi' };
+  const envB = { ...box.env, KITTO_HOME: homeB, KITTO_HOST: 'codex' };
+
+  assert.equal(runCli(['memory', 'init', '--dir', vaultA, '--repo', bare, '--apply'], envA).status, 0);
+  assert.equal(runCli(['memory', 'init', '--dir', vaultB, '--repo', bare, '--apply'], envB).status, 0);
+
+  const mdRel = 'projects/acme-12345678/handoffs/h.md';
+  mkdirSync(join(vaultA, 'projects/acme-12345678/handoffs'), { recursive: true });
+  writeFileSync(join(vaultA, mdRel), '# Base\n');
+  assert.equal(runCli(['memory', 'sync', '--apply'], envA).status, 0);
+  assert.equal(runCli(['memory', 'sync', '--apply'], envB).status, 0);
+
+  writeFileSync(join(vaultA, mdRel), '# Remote Side\n');
+  assert.equal(runCli(['memory', 'sync', '--apply'], envA).status, 0);
+
+  writeFileSync(join(vaultB, mdRel), '# Local Side\n');
+  assert.equal(runCli(['memory', 'sync', '--apply'], envB).status, 0);
+
+  const statusRes = runCli(['memory', 'status', '--json'], envB);
+  assert.equal(statusRes.status, 0, statusRes.stderr);
+  const statusJson = JSON.parse(statusRes.stdout);
+  assert.equal(statusJson.conflicts.length, 1);
+  const conflictRel = statusJson.conflicts[0] as string;
+  assert.match(conflictRel, /^projects\/acme-12345678\/handoffs\/h\.conflict-.*\.md$/u);
+
+  const humanStatus = runCli(['memory', 'status'], envB);
+  assert.equal(humanStatus.status, 0, humanStatus.stderr);
+  assert.match(humanStatus.stdout, new RegExp(`Conflicts: 1 \\(${conflictRel.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}\\)`, 'u'));
+
+  const previewRes = runCli(['memory', 'resolve', '--keep', 'remote', conflictRel, '--json'], envB);
+  assert.equal(previewRes.status, 0, previewRes.stderr);
+  const previewPayload = JSON.parse(previewRes.stdout);
+  assert.equal(previewPayload.applied, false);
+  assert.equal(readFileSync(join(vaultB, mdRel), 'utf8'), '# Local Side\n');
+  assert.equal(existsSync(join(vaultB, conflictRel)), true);
+
+  const plan = await planMemoryResolve({ home: homeB, keep: 'remote', paths: [conflictRel], env: envB });
+  assert.deepEqual(plan.actions, previewPayload.plan.actions);
+  const applied = await applyMemoryResolve(plan, { env: envB });
+  assert.deepEqual(applied.plan, plan);
+  assert.deepEqual(applied.resolved, [conflictRel]);
+  assert.deepEqual(applied.remaining, []);
+  assert.equal(readFileSync(join(vaultB, mdRel), 'utf8'), '# Remote Side\n');
+  assert.equal(existsSync(join(vaultB, conflictRel)), false);
+
+  const jsonlConflict = 'projects/acme-12345678/insights.conflict-codex-2026-01-01T00-00-00-000Z.jsonl';
+  writeFileSync(join(vaultB, jsonlConflict), '{"id":"old","insight":"losing"}\n');
+  await assert.rejects(planMemoryResolve({ home: homeB, keep: 'remote', paths: [jsonlConflict], env: envB }), /Cannot use --keep remote/u);
+  await assert.rejects(planMemoryResolve({ home: homeB, paths: ['../outside.md'], env: envB }), /escapes the memory vault/u);
+  await assert.rejects(planMemoryResolve({ home: homeB, paths: [mdRel], env: envB }), /Not a vault conflict or malformed artifact/u);
+  await assert.rejects(planMemoryResolve({ home: homeB, keep: 'remote', all: true, env: envB }), /Refusing --all with --keep remote/u);
+
+  const pruneAll = runCli(['memory', 'resolve', '--all', '--apply', '--json'], envB);
+  assert.equal(pruneAll.status, 0, pruneAll.stderr);
+  const pruneJson = JSON.parse(pruneAll.stdout);
+  assert.deepEqual(pruneJson.resolved, [jsonlConflict]);
+  assert.deepEqual(pruneJson.remaining, []);
+  assert.equal(existsSync(join(vaultB, jsonlConflict)), false);
+
+  const afterStatus = await memoryStatus({ home: homeB, env: envB });
+  assert.deepEqual(afterStatus.conflicts, []);
 });
