@@ -272,6 +272,7 @@ kitto update --apply  # 拉取配置、刷新 runtime、部署
 ### 工具 Node 与 `kitto-node` 启动器
 
 Kitto 要求 Node 26+。agent 在项目目录里直接运行 `node` 时，mise/nvm 可能给出项目固定的旧版本，所以 Kitto 自己的命令（维护 runner、`kitto route`，以及 `agy-consult`、`context-budget`、`dev-orchestration`、`gh-doctor`、`hindsight`、`jev-decide` 的脚本）都经 `~/.agents/bin/kitto-node` 运行。setup、`update --apply` 与 `sync --apply` 会选出一个与项目无关的 Node 并写入 `state.json` 的 `toolNode`：优先 mise 全局（在 `$HOME` 下运行 `mise which node`，有主版本号符号链接时用它），否则用运行 setup 的 Node。`kitto status` 会核对启动器健康状态并显式报告漂移（`ready` / `missing` / `stale` / `unmanaged`），预览不写入。记录的 Node 被卸载后启动器会提示重新运行 `kitto setup` 并以 127 退出。该路径上的外来文件会被保留并警告，`kitto remove` 只删除 Kitto 自己写的启动器。设计见 [ADR 009](adr/009-tool-node-and-launcher.md)。
+与启动器同一次规划还会部署 `kitto` 命令入口：内容固定为「记录的工具 Node + 运行包里的 `bin/kitto.mjs`」，写两份——`<agentsHome>/bin/kitto`，以及 `~/.local/bin`、`~/bin` 中第一个已在 `PATH` 且可写的目录。两份路径连同内容 hash 记入 `state.json` 的 `cli.entries`；`kitto status` 逐条报告 `ready` / `missing` / `stale` / `unmanaged`，并在 `PATH` 上的 Node 低于 26 时单独提示；`kitto remove` 只删除内容仍与记录一致的入口。目标位置已有外来 `kitto` 时保留并警告。运行包没有 `bin/kitto.mjs`（源码 checkout）时不生成入口。
 
 内置只读诊断与外审工具同样经 `kitto-node` 执行：`gh-doctor`（`~/.agents/skills/gh-doctor/scripts/gh-doctor.ts`）用于离线/在线排查 `gh` CLI token 类型、环境变量覆盖、Checks/Projects v2 权限以及 GitHub classic Projects 弃用引发的 `gh pr edit` 故障（给出 `gh api` 替代方案）；`agy-consult`（`~/.agents/skills/agy-consult/scripts/agy-ask.ts`）通过本机 `agy` CLI 发起只读独立第二意见评审。
 

@@ -16,12 +16,14 @@ Agents run Kitto's own tooling (the maintenance runner, the routing CLI, the `co
 2. **Launcher.** Setup deploys `<agentsHome>/bin/kitto-node` (`~/.agents/bin/kitto-node` by default), an executable POSIX `sh` script (mode 0755) that runs `exec <recorded node> "$@"`. If the recorded node no longer exists it prints a message that tells the user to rerun `kitto setup` and exits 127. The launcher is a Kitto-owned resource of ledger kind `launcher`, scope `shared`, hashed by content. Kitto never overwrites or removes a file at that path unless the live content matches the recorded hash; a foreign or edited file is preserved with a warning, like skills. `kitto remove` deletes an owned launcher and clears `state.toolNode`.
 3. **Use.** Every command that Kitto tells agents to run with Node goes through the launcher by absolute-from-home path, because hosts may not have `~/.agents/bin` on `PATH`. The Kitto maintenance skill is rendered at setup with the launcher's absolute, shell-quoted path.
 4. **Floor.** The Node floor rises to the current Active LTS, `>=26.0.0` (`.node-version` is already 26). The scripts shipped inside skills are TypeScript with erasable syntax and run on this Node by type stripping.
+5. **CLI entry.** Setup deploys a `kitto` entry that runs `exec <recorded node> <runtime>/bin/kitto.mjs "$@"`, so the documented `kitto <command>` no longer depends on the host Node or on the npm global prefix being on `PATH`. It is planned from the same plan object as the launcher and written in two places: `<agentsHome>/bin/kitto`, and the first of `~/.local/bin` or `~/bin` that is already on `PATH` and writable. Both paths are recorded in `state.json` `cli.entries` with their content hash, so `kitto status` reports `ready` / `missing` / `stale` / `unmanaged` per entry and `kitto remove` deletes only entries whose live content still matches the record. A foreign `kitto` file at either path is preserved with a warning, like the launcher. When the running package has no `bin/kitto.mjs` (a source checkout), no entry is planned, because the pinned CLI would not exist.
 
 ## Out of scope
 
 - Host CLIs (Pi, Codex, DSH) keep their own shebang and may still run on the project's Node. See the follow-up in the roadmap.
 - Project Node is untouched: Kitto neither changes project version pins nor installs Node.
 - Windows is not supported by the launcher (POSIX `sh`).
+- The CLI entry pins one runtime path and one Node path; moving `KITTO_HOME` or reinstalling Node requires `kitto setup` again, exactly like the launcher. `kitto status` now also reports the `PATH` Node version when it is below the floor, which is the usual cause of a `kitto` command that runs but exits on the engine check.
 
 ## Consequences
 
