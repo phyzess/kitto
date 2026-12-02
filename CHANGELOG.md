@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Memory: preserve superseded entries in `<stem>.conflict-<host>-<ts>.jsonl` and name reconciled ids when diverged JSONL records share an `id`, replacing field-level overlay on content edits with whole-record winner semantics while keeping tombstone overlays intact (Issue #132).
 - Memory: preserve malformed JSONL lines in a `<stem>.malformed-<host>-<ts>.jsonl` sidecar and report skipped counts during diverged `kitto memory sync --apply` merges instead of dropping them silently (Issue #131).
 - Launcher: deploy a managed `kitto` CLI entry (`<agentsHome>/bin/kitto` plus the first of `~/.local/bin` or `~/bin` that is already on PATH), pinned to the recorded tool Node and the runtime `bin/kitto.mjs`, so the documented `kitto <command>` works even when the host Node comes from a version manager and the global npm prefix is not on PATH. Both paths are recorded under `cli.entries`; `kitto status` reports `ready` / `missing` / `stale` / `unmanaged` per entry and the PATH Node version when it is below the floor; `kitto remove` prints planned entry removals and deletes only entries whose content still matches (Issue #135).
 - Hosts: add Antigravity CLI (`agy`) as a managed Kitto host (`lib/hosts/agy.ts`, `config/agy/AGENTS.md`, `AGY_HOME` defaulting to `~/.gemini/config`) with native subagent/workflow routing guidance in `skills/task-model-routing/SKILL.md` and `skills/dev-orchestration/SKILL.md` (Issue #137; global rule and `~/.agents/skills` discovery verified in isolated scratch `HOME` with `agy 1.5.21`).

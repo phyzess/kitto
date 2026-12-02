@@ -76,9 +76,16 @@ export interface JsonlMalformedLine {
   raw: string;
 }
 
+export interface JsonlReconciledEntry {
+  id: string;
+  winner: Record<string, unknown> & { id: string };
+  superseded: Array<Record<string, unknown>>;
+}
+
 export interface JsonlMergeResult {
   content: string;
   malformed: JsonlMalformedLine[];
+  reconciled: JsonlReconciledEntry[];
 }
 
 export interface MalformedJsonlArtifact {
@@ -87,12 +94,19 @@ export interface MalformedJsonlArtifact {
   count: number;
 }
 
+export interface ReconciledJsonlArtifact {
+  source: string;
+  artifact: string;
+  ids: string[];
+}
+
 export interface MemorySyncResult {
   applied: boolean;
   plan: MemorySyncPlan;
   commit: string | null;
   mergedJsonlFiles: string[];
   malformedJsonlFiles: MalformedJsonlArtifact[];
+  reconciledJsonlEntries: ReconciledJsonlArtifact[];
   conflicts: string[];
   pushed: boolean;
 }
@@ -599,6 +613,17 @@ function compareTimedRecords(a: Record<string, unknown>, b: Record<string, unkno
   return 0;
 }
 
+const TOMBSTONE_KEYS = new Set(['id', 'timestamp', 'archived', 'promoted_to']);
+
+function isTombstoneRecord(record: Record<string, unknown>): boolean {
+  if (record.archived !== true) return false;
+  return Object.keys(record).every((key) => TOMBSTONE_KEYS.has(key));
+}
+
+function recordSortOrder(a: Record<string, unknown>, b: Record<string, unknown>): number {
+  return compareTimedRecords(a, b) || compareStrings(JSON.stringify(canonicalValue(a)), JSON.stringify(canonicalValue(b)));
+}
+
 export function mergeJsonlDetailed(localText: string, remoteText: string): JsonlMergeResult {
   const localParsed = parseJsonlRecords(localText, 'local');
   const remoteParsed = parseJsonlRecords(remoteText, 'remote');
@@ -611,13 +636,40 @@ export function mergeJsonlDetailed(localText: string, remoteText: string): Jsonl
     else byId.set(id, [record]);
   }
   const folded: Array<Record<string, unknown> & { id: string }> = [];
+  const reconciled: JsonlReconciledEntry[] = [];
   for (const [id, group] of byId.entries()) {
-    const ordered = [...group].sort(
-      (a, b) => compareTimedRecords(a, b) || compareStrings(JSON.stringify(canonicalValue(a)), JSON.stringify(canonicalValue(b))),
-    );
-    const merged: Record<string, unknown> = {};
-    for (const item of ordered) {
-      for (const [field, value] of Object.entries(item)) {
+    const uniqueRecords = new Map<string, Record<string, unknown>>();
+    for (const item of group) {
+      const normalized = { ...item, id };
+      const key = JSON.stringify(canonicalValue(normalized));
+      if (!uniqueRecords.has(key)) uniqueRecords.set(key, normalized);
+    }
+    const contentRecords: Array<Record<string, unknown>> = [];
+    const tombstones: Array<Record<string, unknown>> = [];
+    for (const item of uniqueRecords.values()) {
+      if (isTombstoneRecord(item)) tombstones.push(item);
+      else contentRecords.push(item);
+    }
+    contentRecords.sort(recordSortOrder);
+    tombstones.sort(recordSortOrder);
+
+    let merged: Record<string, unknown>;
+    if (contentRecords.length > 0) {
+      const winner = contentRecords[contentRecords.length - 1];
+      merged = { ...winner };
+      if (contentRecords.length > 1) {
+        reconciled.push({
+          id,
+          winner: { ...winner, id } as Record<string, unknown> & { id: string },
+          superseded: contentRecords.slice(0, -1),
+        });
+      }
+    } else {
+      merged = {};
+    }
+
+    for (const tomb of tombstones) {
+      for (const [field, value] of Object.entries(tomb)) {
         if (value !== undefined) merged[field] = value;
       }
     }
@@ -625,8 +677,9 @@ export function mergeJsonlDetailed(localText: string, remoteText: string): Jsonl
     folded.push(merged as Record<string, unknown> & { id: string });
   }
   folded.sort((a, b) => compareTimedRecords(a, b) || compareStrings(a.id, b.id));
+  reconciled.sort((a, b) => compareStrings(a.id, b.id));
   const content = folded.length ? `${folded.map((entry) => JSON.stringify(entry)).join('\n')}\n` : '';
-  return { content, malformed: [...localParsed.malformed, ...remoteParsed.malformed] };
+  return { content, malformed: [...localParsed.malformed, ...remoteParsed.malformed], reconciled };
 }
 
 export function mergeJsonlContents(localText: string, remoteText: string): string {
@@ -995,7 +1048,12 @@ async function resolveDivergedMerge(
   localHead: string,
   remoteHead: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ mergedJsonlFiles: string[]; malformedJsonlFiles: MalformedJsonlArtifact[]; conflicts: string[] }> {
+): Promise<{
+  mergedJsonlFiles: string[];
+  malformedJsonlFiles: MalformedJsonlArtifact[];
+  reconciledJsonlEntries: ReconciledJsonlArtifact[];
+  conflicts: string[];
+}> {
   const base = mergeBaseOf(vaultDir, localHead, remoteHead, env);
   const localChanged = diffFilesBetween(vaultDir, base, localHead, env);
   const remoteChanged = diffFilesBetween(vaultDir, base, remoteHead, env);
@@ -1019,6 +1077,7 @@ async function resolveDivergedMerge(
 
   const mergedJsonlFiles: string[] = [];
   const malformedJsonlFiles: MalformedJsonlArtifact[] = [];
+  const reconciledJsonlEntries: ReconciledJsonlArtifact[] = [];
   const conflicts: string[] = [];
   const hostLabel = env.KITTO_HOST?.trim() || hostname();
   const stamp = new Date().toISOString();
@@ -1061,6 +1120,20 @@ async function resolveDivergedMerge(
         gitText(vaultDir, ['add', '--', artifactRel], env);
         malformedJsonlFiles.push({ source: relPath, artifact: artifactRel, count: uniqueRaw.length });
       }
+      if (merged.reconciled.length > 0) {
+        const losingLines = merged.reconciled.flatMap((item) => item.superseded.map((entry) => JSON.stringify(entry)));
+        const artifactRel = conflictFilePath(vaultDir, relPath, hostLabel, stamp, usedConflictPaths);
+        const fullArtifact = join(vaultDir, ...artifactRel.split('/'));
+        await mkdir(dirname(fullArtifact), { recursive: true });
+        await writeFile(fullArtifact, `${losingLines.join('\n')}\n`, 'utf8');
+        gitText(vaultDir, ['add', '--', artifactRel], env);
+        conflicts.push(artifactRel);
+        reconciledJsonlEntries.push({
+          source: relPath,
+          artifact: artifactRel,
+          ids: merged.reconciled.map((item) => item.id),
+        });
+      }
       unmerged.delete(relPath);
     }
 
@@ -1097,7 +1170,7 @@ async function resolveDivergedMerge(
     if (mergeHeadPath && pathPresentSync(resolve(vaultDir, mergeHeadPath))) {
       gitText(vaultDir, [...gitAuthorPrefix(vaultDir, env), 'commit', '--no-edit'], env);
     }
-    return { mergedJsonlFiles, malformedJsonlFiles, conflicts };
+    return { mergedJsonlFiles, malformedJsonlFiles, reconciledJsonlEntries, conflicts };
   } catch (error) {
     const mergeHeadPath = gitTryText(vaultDir, ['rev-parse', '--git-path', 'MERGE_HEAD'], env);
     if (mergeHeadPath && pathPresentSync(resolve(vaultDir, mergeHeadPath))) {
@@ -1122,6 +1195,7 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
     let fetchedRemoteHead: string | null = null;
     const mergedJsonlFiles: string[] = [];
     const malformedJsonlFiles: MalformedJsonlArtifact[] = [];
+    const reconciledJsonlEntries: ReconciledJsonlArtifact[] = [];
     const conflicts: string[] = [];
     let pushed = false;
 
@@ -1161,6 +1235,7 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
           const resolved = await resolveDivergedMerge(plan.vaultDir, head, fetchedRemoteHead, env);
           mergedJsonlFiles.push(...resolved.mergedJsonlFiles);
           malformedJsonlFiles.push(...resolved.malformedJsonlFiles);
+          reconciledJsonlEntries.push(...resolved.reconciledJsonlEntries);
           conflicts.push(...resolved.conflicts);
         }
       } else if (action.kind === 'push-remote') {
@@ -1180,6 +1255,7 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
       commit: currentHead(plan.vaultDir, env),
       mergedJsonlFiles,
       malformedJsonlFiles,
+      reconciledJsonlEntries,
       conflicts,
       pushed,
     };
@@ -1435,6 +1511,11 @@ export async function memoryCommand(args: string[]): Promise<void> {
       if (result.mergedJsonlFiles.length) console.log(`Merged JSONL: ${result.mergedJsonlFiles.join(', ')}`);
       for (const item of result.malformedJsonlFiles) {
         console.log(`Skipped ${item.count} malformed JSONL line(s) in ${item.source}; preserved raw lines in ${item.artifact}`);
+      }
+      for (const item of result.reconciledJsonlEntries) {
+        console.log(
+          `Reconciled divergent JSONL id(s) in ${item.source} (${item.ids.join(', ')}): losing entries preserved in ${item.artifact}`,
+        );
       }
       if (result.conflicts.length) console.log(`Conflict files preserved: ${result.conflicts.join(', ')}`);
       if (result.pushed) console.log(`Pushed ${plan.branch} to ${redactUrl(plan.remoteUrl ?? 'origin')}.`);
