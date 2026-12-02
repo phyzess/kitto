@@ -165,6 +165,7 @@ export interface State {
   deployed?: SourceRevision;
   keepExistingSkills?: boolean;
   toolNode?: { path: string; version: string; source: 'mise' | 'execPath' };
+  cli?: { entries: Array<{ path: string; hash: string }> };
   routingInstallKind?: 'local' | 'service';
   routingBoundary?: RoutingBoundary;
   memory?: MemoryConfig;

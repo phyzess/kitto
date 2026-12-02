@@ -23,7 +23,15 @@ import { allowStaleLockBreak, locked } from './locks.ts';
 import { available, GIT_NETWORK_TIMEOUT_MS, git, run } from './process.ts';
 import { adapterFor, connectNative } from './hosts/index.ts';
 import { configurationPlan, deploy, sourceRevision } from './kitto-sync.ts';
-import { applyLauncherRemoval, launcherPath, planLauncherRemoval, toolNodeStatus } from './tool-node.ts';
+import {
+  applyLauncherRemoval,
+  cliEntryStatus,
+  engineFloor,
+  launcherPath,
+  pathNodeVersion,
+  planLauncherRemoval,
+  toolNodeStatus,
+} from './tool-node.ts';
 import { HOST_NAMES, HOST_SPECS, isHostName } from './hosts/registry.ts';
 import { availableHost, checkSelectedHosts, hostCliVersions, installMissingHosts } from './hosts/cli.ts';
 import type { HostAction } from './hosts/action.ts';
@@ -247,6 +255,7 @@ async function remove(state: State, apply: boolean): Promise<void> {
   const detachments: Array<{ name: HostName; actions: HostAction[] }> = [];
   const launcher = await planLauncherRemoval(state);
   if (launcher.action !== 'absent') console.log(`launcher ${launcher.action}: ${launcher.target}`);
+  for (const entry of launcher.cli) console.log(`cli ${entry.action}: ${entry.target}`);
   for (const name of remaining) {
     const actions = await adapterFor(state, name).planDetach(state);
     for (const action of actions) await action.preview({ announce: !apply });
@@ -805,6 +814,15 @@ export async function maintain(args: string[]): Promise<void> {
     const toolStatus = await toolNodeStatus(state);
     console.log(`tool-node ${toolStatus.state}: ${toolStatus.target}`);
     if (toolStatus.remediation) console.log(`tool-node remediation: ${toolStatus.remediation}`);
+    for (const cli of await cliEntryStatus(state)) {
+      console.log(`cli ${cli.state}: ${cli.target} (${cli.onPath ? 'on PATH' : 'not on PATH'})`);
+      if (cli.remediation) console.log(`cli remediation: ${cli.remediation}`);
+    }
+    const pathNode = pathNodeVersion();
+    if (pathNode && !meetsBaseline(pathNode, engineFloor()))
+      console.log(
+        `path node: v${pathNode} (below the Node ${engineFloor()} floor; kitto-node and the kitto entry use the recorded tool Node)`,
+      );
     await configurationPlan(state);
     for (const tool of await dependencyPlan(state))
       console.log(`dependency ${tool.available ? 'available' : 'missing'}: ${tool.name} (${tool.reason})`);

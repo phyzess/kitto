@@ -12,8 +12,12 @@ import type { State } from '../types/kitto.d.ts';
 import {
   applyLauncherRemoval,
   applyToolNode,
+  cliEntryStatus,
   launcherContent,
   planLauncherRemoval,
+  launcherPath,
+  pathNodeVersion,
+  planCliEntries,
   planToolNode,
   resolveToolNode,
   toolNodeStatus,
@@ -221,4 +225,121 @@ test('toolNodeStatus reports launcher drift without writing', async (t) => {
   writeFileSync(join(foreignAgentsHome, 'bin', 'kitto-node'), '#!/bin/sh\necho mine\n', { mode: 0o755 });
   const unmanaged = await toolNodeStatus(partialState({ agentsHome: foreignAgentsHome }));
   assert.equal(unmanaged.state, 'unmanaged');
+});
+
+function cliFixture(t: TestContext) {
+  const temp = scratch(t);
+  const agentsHome = join(temp, '.agents');
+  const localBin = join(temp, '.local/bin');
+  const root = join(temp, 'pkg');
+  mkdirSync(localBin, { recursive: true });
+  mkdirSync(join(root, 'bin'), { recursive: true });
+  writeFileSync(join(root, 'bin/kitto.mjs'), 'console.log(process.argv.slice(2).join(" "))\n');
+  const env = { PATH: `${localBin}:/usr/bin:/bin` };
+  const state = partialState({ agentsHome });
+  const toolNode: NonNullable<State['toolNode']> = { path: process.execPath, version: process.versions.node, source: 'execPath' };
+  return { temp, agentsHome, localBin, root, env, state, toolNode };
+}
+
+test('the kitto CLI entry is planned next to the launcher and in a PATH directory, then removed', async (t) => {
+  const { temp, agentsHome, localBin, root, env, state, toolNode } = cliFixture(t);
+  const cli = await planCliEntries(state, toolNode, { env, home: temp, cliPath: join(root, 'bin/kitto.mjs') });
+  assert.deepEqual(
+    cli.map((plan) => plan.placement),
+    ['agents', 'path'],
+  );
+  assert.equal(cli[1].target, join(localBin, 'kitto'));
+  assert.deepEqual(
+    cli.map((plan) => plan.action),
+    ['write', 'write'],
+  );
+  assert.equal(existsSync(cli[0].target), false, 'planning must not write');
+
+  const plan = {
+    toolNode,
+    target: launcherPath(agentsHome),
+    content: launcherContent(toolNode.path),
+    hash: cli[0].hash,
+    action: 'write' as const,
+    cli,
+  };
+  await applyToolNode(state, plan);
+  for (const entry of cli) {
+    assert.equal(lstatSync(entry.target).mode & 0o777, 0o755);
+    const run = spawnSync(entry.target, ['sync', '--apply'], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout.trim(), 'sync --apply');
+  }
+  assert.deepEqual(
+    state.cli?.entries.map((entry) => entry.path),
+    cli.map((entry) => entry.target),
+  );
+  assert.deepEqual(
+    (await cliEntryStatus(state, env)).map((entry) => [entry.state, entry.onPath]),
+    [
+      ['ready', false],
+      ['ready', true],
+    ],
+  );
+
+  const removal = await planLauncherRemoval(state);
+  assert.deepEqual(
+    removal.cli.map((entry) => entry.action),
+    ['remove', 'remove'],
+  );
+  await applyLauncherRemoval(state, removal);
+  for (const entry of cli) assert.equal(existsSync(entry.target), false);
+  assert.equal(state.cli, undefined);
+});
+
+test('a foreign kitto file in a PATH directory is preserved and not recorded', async (t) => {
+  const { temp, agentsHome, localBin, root, env, state, toolNode } = cliFixture(t);
+  writeFileSync(join(localBin, 'kitto'), '#!/bin/sh\necho mine\n', { mode: 0o755 });
+  const cli = await planCliEntries(state, toolNode, { env, home: temp, cliPath: join(root, 'bin/kitto.mjs') });
+  assert.equal(cli.find((plan) => plan.target === join(localBin, 'kitto'))?.action, 'keep');
+  await applyToolNode(state, {
+    toolNode,
+    target: launcherPath(agentsHome),
+    content: launcherContent(toolNode.path),
+    hash: cli[0].hash,
+    action: 'write' as const,
+    cli,
+  });
+  assert.equal(readFileSync(join(localBin, 'kitto'), 'utf8'), '#!/bin/sh\necho mine\n');
+  assert.deepEqual(
+    state.cli?.entries.map((entry) => entry.path),
+    [join(agentsHome, 'bin', 'kitto')],
+  );
+});
+
+test('cli status reports a missing entry with PATH remediation and the PATH node version', async (t) => {
+  const temp = scratch(t);
+  const state = partialState({ agentsHome: join(temp, '.agents') });
+  const [missing] = await cliEntryStatus(state, { PATH: '/usr/bin:/bin' });
+  assert.equal(missing.state, 'missing');
+  assert.equal(missing.onPath, false);
+  assert.match(missing.remediation ?? '', /to PATH/);
+
+  const bin = join(temp, 'nodebin');
+  stubNode(join(bin, 'node'), '24.15.0');
+  assert.equal(pathNodeVersion({ PATH: `${bin}:/usr/bin:/bin` }), '24.15.0');
+});
+
+test('a recorded CLI entry survives a later plan that no longer targets it', async (t) => {
+  const { temp, agentsHome, localBin, root, env, state, toolNode } = cliFixture(t);
+  const cliPath = join(root, 'bin/kitto.mjs');
+  const base = { toolNode, target: launcherPath(agentsHome), content: launcherContent(toolNode.path) };
+  const full = await planCliEntries(state, toolNode, { env, home: temp, cliPath });
+  await applyToolNode(state, { ...base, hash: full[0].hash, action: 'write', cli: full });
+  const withoutPath = await planCliEntries(state, toolNode, { env: { PATH: '/usr/bin:/bin' }, home: temp, cliPath });
+  assert.equal(withoutPath.length, 1);
+  await applyToolNode(state, { ...base, hash: withoutPath[0].hash, action: 'same', cli: withoutPath });
+  assert.deepEqual(
+    state.cli?.entries.map((entry) => entry.path),
+    [join(agentsHome, 'bin', 'kitto'), join(localBin, 'kitto')],
+  );
+  assert.deepEqual(
+    (await cliEntryStatus(state, env)).map((entry) => entry.state),
+    ['ready', 'ready'],
+  );
 });

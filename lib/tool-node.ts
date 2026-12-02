@@ -1,17 +1,20 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import type { State } from '../types/kitto.d.ts';
 import { get, record, release } from './ownership.ts';
-import { packageRoot } from './kitto-home.ts';
+import { kittoHome, packageRoot } from './kitto-home.ts';
 import { meetsBaseline, readVersion } from './version-order.ts';
 import { stateHome } from './state-homes.ts';
+import { sameLocation } from './paths.ts';
 
 export const LAUNCHER_NAME = 'kitto-node';
+export const CLI_ENTRY_NAME = 'kitto';
+const CLI_PATH_DIRS = [join('.local', 'bin'), 'bin'];
 const MISE_KEPT = ['MISE_DATA_DIR', 'MISE_CONFIG_DIR', 'MISE_CACHE_DIR', 'MISE_STATE_DIR'];
 export interface ToolNode {
   path: string;
@@ -21,17 +24,39 @@ export interface ToolNode {
 
 export type LauncherAction = 'write' | 'same' | 'keep';
 
-export interface ToolNodePlan {
-  toolNode: ToolNode;
+export interface CliEntryPlan {
+  placement: 'agents' | 'path';
   target: string;
   content: string;
   hash: string;
   action: LauncherAction;
 }
 
+export interface CliRemovalPlan {
+  target: string;
+  action: 'absent' | 'remove' | 'keep';
+}
+
+export interface CliEntryStatus {
+  target: string;
+  state: 'ready' | 'missing' | 'stale' | 'unmanaged';
+  onPath: boolean;
+  remediation?: string;
+}
+
+export interface ToolNodePlan {
+  toolNode: ToolNode;
+  target: string;
+  content: string;
+  hash: string;
+  action: LauncherAction;
+  cli: CliEntryPlan[];
+}
+
 export interface LauncherRemovalPlan {
   target: string;
   action: 'absent' | 'remove' | 'keep';
+  cli: CliRemovalPlan[];
 }
 
 export type ToolNodeStatusState = 'ready' | 'missing' | 'unmanaged' | 'stale';
@@ -133,6 +158,152 @@ export function launcherContent(nodePath: string): string {
 
 const hashOf = (content: string) => createHash('sha256').update(content).digest('hex');
 
+export function cliScriptPath(): string | null {
+  const runtime = join(kittoHome(), 'runtime', 'bin', 'kitto.mjs');
+  if (existsSync(runtime)) return runtime;
+  const packaged = join(packageRoot, 'bin', 'kitto.mjs');
+  return existsSync(packaged) ? packaged : null;
+}
+
+export function cliEntryContent(nodePath: string, cliPath: string): string {
+  return [
+    '#!/bin/sh',
+    `KITTO_TOOL_NODE=${shellQuote(nodePath)}`,
+    `KITTO_CLI=${shellQuote(cliPath)}`,
+    'if [ ! -x "$KITTO_TOOL_NODE" ]; then',
+    '  echo "kitto: the Node recorded by Kitto is missing: $KITTO_TOOL_NODE. Rerun kitto setup." >&2',
+    '  exit 127',
+    'fi',
+    'if [ ! -f "$KITTO_CLI" ]; then',
+    '  echo "kitto: the Kitto CLI is missing: $KITTO_CLI. Rerun kitto setup." >&2',
+    '  exit 127',
+    'fi',
+    'exec "$KITTO_TOOL_NODE" "$KITTO_CLI" "$@"',
+    '',
+  ].join('\n');
+}
+
+function sameDir(a: string, b: string): boolean {
+  try {
+    return sameLocation(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function sameTarget(a: string, b: string): boolean {
+  return basename(a) === basename(b) && sameDir(dirname(a), dirname(b));
+}
+
+async function readIfFile(path: string): Promise<string | undefined> {
+  try {
+    const stat = await lstat(path);
+    return stat.isFile() ? await readFile(path, 'utf8') : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isWritableDirectory(value: string): boolean {
+  try {
+    if (!statSync(value).isDirectory()) return false;
+    accessSync(value, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function pathEntryDir(home: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const dirs = (env.PATH ?? '').split(delimiter).filter((entry) => entry.length > 0);
+  for (const relative of CLI_PATH_DIRS) {
+    const candidate = join(home, relative);
+    if (!dirs.some((dir) => sameDir(dir, candidate))) continue;
+    if (isWritableDirectory(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function cliEntryPlan(
+  placement: CliEntryPlan['placement'],
+  target: string,
+  content: string,
+  recorded: string | undefined,
+): Promise<CliEntryPlan> {
+  const stat = await lstat(target).catch((): null => null);
+  const live = await readIfFile(target);
+  let action: LauncherAction = 'write';
+  if (stat && !(live !== undefined && recorded === hashOf(live))) action = 'keep';
+  else if (stat && live === content && (stat.mode & 0o777) === 0o755) action = 'same';
+  return { placement, target, content, hash: hashOf(content), action };
+}
+
+export interface CliPlanOptions {
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  cliPath?: string;
+}
+
+export async function planCliEntries(state: State, toolNode: ToolNode, options: CliPlanOptions = {}): Promise<CliEntryPlan[]> {
+  const { env = process.env, home = homedir() } = options;
+  const cliPath = options.cliPath ?? cliScriptPath();
+  if (!cliPath || !existsSync(cliPath)) return [];
+  const content = cliEntryContent(toolNode.path, cliPath);
+  const targets: Array<{ placement: CliEntryPlan['placement']; target: string }> = [
+    { placement: 'agents', target: join(stateHome(state, 'agentsHome'), 'bin', CLI_ENTRY_NAME) },
+  ];
+  const dir = pathEntryDir(home, env);
+  if (dir) {
+    const candidate = join(dir, CLI_ENTRY_NAME);
+    if (!targets.some((entry) => sameTarget(entry.target, candidate))) targets.push({ placement: 'path', target: candidate });
+  }
+  const plans: CliEntryPlan[] = [];
+  for (const entry of targets) {
+    const recorded = state.cli?.entries.find((item) => sameTarget(item.path, entry.target))?.hash;
+    plans.push(await cliEntryPlan(entry.placement, entry.target, content, recorded));
+  }
+  return plans;
+}
+
+export async function cliEntryStatus(state: State, env: NodeJS.ProcessEnv = process.env): Promise<CliEntryStatus[]> {
+  const dirs = (env.PATH ?? '').split(delimiter).filter((entry) => entry.length > 0);
+  const agentsTarget = join(stateHome(state, 'agentsHome'), 'bin', CLI_ENTRY_NAME);
+  const recorded = state.cli?.entries ?? [];
+  const targets: Array<{ target: string; hash: string | undefined }> = [
+    { target: agentsTarget, hash: recorded.find((entry) => sameTarget(entry.path, agentsTarget))?.hash },
+  ];
+  for (const entry of recorded) {
+    if (!targets.some((item) => sameTarget(item.target, entry.path))) targets.push({ target: entry.path, hash: entry.hash });
+  }
+  const recordedNode = state.toolNode?.path;
+  const nodeBroken = recordedNode !== undefined && (!existsSync(recordedNode) || !isExecutable(recordedNode));
+  const statuses: CliEntryStatus[] = [];
+  for (const { target, hash: recordedHash } of targets) {
+    const onPath = dirs.some((dir) => sameDir(dir, dirname(target)));
+    const remediation = onPath ? toolNodeRemediation : `Add ${dirname(target)} to PATH and rerun kitto setup.`;
+    const stat = await lstat(target).catch((): null => null);
+    if (!stat) {
+      statuses.push({ target, state: 'missing', onPath, remediation });
+      continue;
+    }
+    const live = await readIfFile(target);
+    const ownedLive = recordedHash !== undefined && live !== undefined && hashOf(live) === recordedHash;
+    if (!ownedLive) statuses.push({ target, state: 'unmanaged', onPath });
+    else if (nodeBroken || (stat.mode & 0o111) === 0) statuses.push({ target, state: 'stale', onPath, remediation });
+    else statuses.push({ target, state: 'ready', onPath });
+  }
+  return statuses;
+}
+
+export function pathNodeVersion(env: NodeJS.ProcessEnv = process.env): string | null {
+  for (const dir of (env.PATH ?? '').split(delimiter).filter((entry) => entry.length > 0)) {
+    const candidate = join(dir, 'node');
+    if (!existsSync(candidate)) continue;
+    return nodeVersionAt(candidate, env);
+  }
+  return null;
+}
+
 async function liveLauncher(state: State, target: string): Promise<{ stat: Stats | null; live?: string; owned?: boolean }> {
   const stat = await lstat(target).catch((): null => null);
   if (!stat) return { stat: null };
@@ -168,7 +339,11 @@ export async function toolNodeStatus(state: State): Promise<ToolNodeStatus> {
   return { target, state: 'ready' };
 }
 
-export async function planToolNode(state: State, resolved: ToolNode | undefined = undefined): Promise<ToolNodePlan> {
+export async function planToolNode(
+  state: State,
+  resolved: ToolNode | undefined = undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ToolNodePlan> {
   const toolNode = resolved ?? (await resolveToolNode());
   const target = launcherPath(stateHome(state, 'agentsHome'));
   const content = launcherContent(toolNode.path);
@@ -176,7 +351,7 @@ export async function planToolNode(state: State, resolved: ToolNode | undefined 
   const { stat, live, owned } = await liveLauncher(state, target);
   if (stat && !owned) action = 'keep';
   else if (stat && live === content && (stat.mode & 0o777) === 0o755) action = 'same';
-  return { toolNode, target, content, hash: hashOf(content), action };
+  return { toolNode, target, content, hash: hashOf(content), action, cli: await planCliEntries(state, toolNode, { env }) };
 }
 
 export function describeToolNode(plan: ToolNodePlan): void {
@@ -187,25 +362,75 @@ export function describeToolNode(plan: ToolNodePlan): void {
     console.warn(
       `Warning: ${target} exists and is not an unmodified Kitto launcher. Preserved; commands that use it will not follow Kitto's tool Node.`,
     );
+  for (const entry of plan.cli) {
+    console.log(`cli ${entry.action}: ${entry.target}`);
+    if (entry.action === 'keep')
+      console.warn(
+        `Warning: ${entry.target} exists and is not an unmodified Kitto CLI entry. Preserved; that PATH entry will not follow Kitto's tool Node.`,
+      );
+  }
 }
 
 export async function applyToolNode(state: State, plan: ToolNodePlan): Promise<void> {
   state.toolNode = { ...plan.toolNode };
-  if (plan.action === 'keep') return;
-  await mkdir(dirname(plan.target), { recursive: true });
-  await writeFile(plan.target, plan.content, { mode: 0o755 });
-  await chmod(plan.target, 0o755);
-  record(state, 'launcher', 'shared', LAUNCHER_NAME, plan.hash);
+  if (plan.action !== 'keep') {
+    await mkdir(dirname(plan.target), { recursive: true });
+    await writeFile(plan.target, plan.content, { mode: 0o755 });
+    await chmod(plan.target, 0o755);
+    record(state, 'launcher', 'shared', LAUNCHER_NAME, plan.hash);
+  }
+  const written = new Map<string, string>();
+  for (const entry of plan.cli) {
+    if (entry.action === 'keep') continue;
+    await mkdir(dirname(entry.target), { recursive: true });
+    await writeFile(entry.target, entry.content, { mode: 0o755 });
+    await chmod(entry.target, 0o755);
+    written.set(entry.target, entry.hash);
+  }
+  const next: Array<{ path: string; hash: string }> = [];
+  for (const previous of state.cli?.entries ?? []) {
+    const planned = plan.cli.find((entry) => sameTarget(entry.target, previous.path));
+    if (planned) {
+      const hash = written.get(planned.target);
+      if (hash !== undefined) next.push({ path: planned.target, hash });
+      continue;
+    }
+    next.push(previous);
+  }
+  for (const [path, hash] of written) {
+    if (!next.some((entry) => sameTarget(entry.path, path))) next.push({ path, hash });
+  }
+  if (next.length > 0) state.cli = { entries: next };
+  else delete state.cli;
 }
 
 export async function planLauncherRemoval(state: State): Promise<LauncherRemovalPlan> {
   const target = launcherPath(stateHome(state, 'agentsHome'));
   const { stat, owned } = await liveLauncher(state, target);
-  return { target, action: !stat ? 'absent' : owned ? 'remove' : 'keep' };
+  const cli: CliRemovalPlan[] = [];
+  for (const entry of state.cli?.entries ?? []) {
+    const live = await lstat(entry.path).catch((): null => null);
+    const content = live?.isFile() ? await readFile(entry.path, 'utf8') : undefined;
+    cli.push({
+      target: entry.path,
+      action: !live ? 'absent' : content !== undefined && hashOf(content) === entry.hash ? 'remove' : 'keep',
+    });
+  }
+  return { target, action: !stat ? 'absent' : owned ? 'remove' : 'keep', cli };
 }
 
 export async function applyLauncherRemoval(state: State, plan: LauncherRemovalPlan): Promise<void> {
   if (plan.action === 'remove') await rm(plan.target, { force: true });
   if (plan.action !== 'keep') release(state, 'launcher', 'shared', LAUNCHER_NAME);
+  const kept: Array<{ path: string; hash: string }> = [];
+  for (const entry of plan.cli) {
+    if (entry.action === 'remove') await rm(entry.target, { force: true });
+    else if (entry.action === 'keep') {
+      const recorded = state.cli?.entries.find((item) => sameLocation(item.path, entry.target));
+      if (recorded) kept.push(recorded);
+    }
+  }
+  if (kept.length > 0) state.cli = { entries: kept };
+  else delete state.cli;
   delete state.toolNode;
 }
