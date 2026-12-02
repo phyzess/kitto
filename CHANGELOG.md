@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Memory & Hindsight: add `hindsight.ts redact <id> [--reason <text>] [--scope project|global]` to scrub secret-bearing JSONL entries in place (atomically replacing content fields with `[REDACTED]` and marking `archived: true, redacted: true`) and include recovery guidance in `kitto memory sync` secret-guard errors (Issue #130).
 - Memory: report outstanding `.conflict-*` and `.malformed-*` vault artifacts in `kitto memory status` and add `kitto memory resolve [--keep local|remote] [--all | <path>...] [--apply]` with preview/apply parity to retire resolved conflict artifacts (Issue #134).
 - Memory: preserve superseded entries in `<stem>.conflict-<host>-<ts>.jsonl` and name reconciled ids when diverged JSONL records share an `id`, replacing field-level overlay on content edits with whole-record winner semantics while keeping tombstone overlays intact (Issue #132).
 - Memory: preserve malformed JSONL lines in a `<stem>.malformed-<host>-<ts>.jsonl` sidecar and report skipped counts during diverged `kitto memory sync --apply` merges instead of dropping them silently (Issue #131).

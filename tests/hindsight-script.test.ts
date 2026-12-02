@@ -993,3 +993,52 @@ test('search rejects --include-docs on all non-search subcommands with exit code
     assert.match(result.stderr, /^hindsight: --include-docs is only valid with search/u);
   }
 });
+
+test('redact scrubs secret-bearing entries in place, excludes them from recall, and preserves other records (Issue #130)', (t) => {
+  const box = sandbox(t);
+  initGitRepo(box.repo, box.env);
+
+  const safeAdded = JSON.parse(
+    run(box, ['add', '--context', 'safe', '--insight', 'keep this insight', '--dir', box.repo, '--json']).stdout,
+  ) as Entry;
+  const secretToken = 'ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456';
+  const leakyAdded = JSON.parse(
+    run(box, ['add', '--context', `leak ${secretToken}`, '--insight', `token is ${secretToken}`, '--dir', box.repo, '--json']).stdout,
+  ) as Entry;
+
+  assert.equal(run(box, ['archive', leakyAdded.id, '--dir', box.repo]).status, 0);
+  const vaultFile = projectFile(box);
+  assert.equal(readFileSync(vaultFile, 'utf8').includes(secretToken), true);
+
+  const redactedRes = run(box, ['redact', leakyAdded.id, '--reason', 'accidental token', '--dir', box.repo, '--json']);
+  assert.equal(redactedRes.status, 0, redactedRes.stderr);
+  assert.equal(redactedRes.stdout.includes(secretToken), false);
+  assert.equal(redactedRes.stderr.includes(secretToken), false);
+  const redactedJson = JSON.parse(redactedRes.stdout) as { id: string; redactedLines: number; reason: string };
+  assert.equal(redactedJson.id, leakyAdded.id);
+  assert.equal(redactedJson.redactedLines, 2);
+  assert.equal(redactedJson.reason, 'accidental token');
+
+  const rawAfter = readFileSync(vaultFile, 'utf8');
+  assert.equal(rawAfter.includes(secretToken), false);
+
+  const recalled = JSON.parse(run(box, ['recall', '--dir', box.repo, '--json']).stdout) as Entry[];
+  assert.deepEqual(
+    recalled.map((item) => item.id),
+    [safeAdded.id],
+  );
+
+  const allEntries = JSON.parse(run(box, ['recall', '--include-archived', '--dir', box.repo, '--json']).stdout) as Array<
+    Entry & { redacted?: boolean; redacted_reason?: string }
+  >;
+  const scrubbed = allEntries.find((item) => item.id === leakyAdded.id);
+  assert.equal(scrubbed?.archived, true);
+  assert.equal(scrubbed?.redacted, true);
+  assert.equal(scrubbed?.context, '[REDACTED]');
+  assert.equal(scrubbed?.insight, '[REDACTED]');
+  assert.equal(scrubbed?.redacted_reason, 'accidental token');
+
+  const missing = run(box, ['redact', 'no-such-id', '--dir', box.repo]);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /entry not found in project scope/u);
+});

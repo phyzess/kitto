@@ -508,10 +508,14 @@ function scanTextSecrets(relPath: string, text: string): SecretFindingSummary[] 
   return [...findings.values()];
 }
 
-function assertNoSecretFindings(findings: SecretFindingSummary[]): void {
+function assertNoSecretFindings(findings: SecretFindingSummary[], source: 'working-tree' | 'commit-history'): void {
   if (!findings.length) return;
   const list = findings.map((entry) => `${entry.file} (${entry.label})`).join('; ');
-  throw new Error(`Refusing to commit or push vault: literal secret detected in ${list}.`);
+  const hint =
+    source === 'working-tree'
+      ? ' Run "hindsight.ts redact <id>" for JSONL insights or remove the secret from the file, then rerun kitto memory sync.'
+      : ' Redact or remove the secret and rewrite or reset the unpushed local vault commit(s), then rerun kitto memory sync.';
+  throw new Error(`Refusing to commit or push vault: literal secret detected in ${list}.${hint}`);
 }
 
 async function scanPendingVaultFiles(vaultDir: string, pendingFiles: readonly string[], env: NodeJS.ProcessEnv): Promise<void> {
@@ -534,7 +538,7 @@ async function scanPendingVaultFiles(vaultDir: string, pendingFiles: readonly st
       }
     }
   }
-  assertNoSecretFindings(findings);
+  assertNoSecretFindings(findings, 'working-tree');
 }
 
 function scanCommitRangeSecrets(vaultDir: string, baseCommit: string | null, headCommit: string, env: NodeJS.ProcessEnv): void {
@@ -553,7 +557,7 @@ function scanCommitRangeSecrets(vaultDir: string, baseCommit: string | null, hea
       }
     }
   }
-  assertNoSecretFindings(findings);
+  assertNoSecretFindings(findings, 'commit-history');
 }
 
 function gitAuthorPrefix(vaultDir: string, env: NodeJS.ProcessEnv): string[] {
