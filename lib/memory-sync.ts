@@ -30,6 +30,10 @@ export interface MemorySyncOptions extends MemoryOptions {
   branch?: string;
 }
 
+export interface MemoryStatusOptions extends MemoryOptions {
+  checkRemote?: boolean;
+}
+
 export interface MemoryResolveOptions extends MemoryOptions {
   dir?: string;
   keep?: 'local' | 'remote';
@@ -158,6 +162,7 @@ export interface MemoryStatus {
     ahead: number;
     behind: number;
     diverged: boolean;
+    lastFetchedAt: string | null;
   };
   project: {
     cwd: string;
@@ -184,7 +189,7 @@ const MEMORY_USAGE = `Kitto Private Memory Vault
 
   kitto memory init [--dir PATH] [--repo URL] [--branch NAME] [--apply] [--json]
                               Preview or initialize the memory vault and state.json memory config
-  kitto memory status [--json]
+  kitto memory status [--check-remote] [--json]
                               Show resolved vault path, Git sync state, conflicts, and legacy hindsight status
   kitto memory sync [--apply] [--json]
                               Preview or sync the memory vault (secret check, JSONL merge, MD conflict files)
@@ -1537,7 +1542,7 @@ export function formatMemoryResolvePlan(plan: MemoryResolvePlan, apply: boolean)
   return lines;
 }
 
-export async function memoryStatus(options: MemoryOptions = {}): Promise<MemoryStatus> {
+export async function memoryStatus(options: MemoryStatusOptions = {}): Promise<MemoryStatus> {
   const env = options.env ?? process.env;
   const home = effectiveHome(options);
   const cwd = options.cwd ?? process.cwd();
@@ -1552,6 +1557,9 @@ export async function memoryStatus(options: MemoryOptions = {}): Promise<MemoryS
   const sepError = separationError(vaultDir, repo ?? undefined, state, env);
 
   const branch = initialized ? (currentBranch(vaultDir, env) ?? state?.memory?.branch ?? null) : (state?.memory?.branch ?? null);
+  if (options.checkRemote && initialized && originUrl && branch) {
+    gitTryText(vaultDir, ['fetch', 'origin', `refs/heads/${branch}:refs/remotes/origin/${branch}`], env);
+  }
   const head = initialized ? currentHead(vaultDir, env) : null;
   const pendingFiles = initialized ? listPendingFiles(vaultDir, env) : [];
   const upstream = initialized
@@ -1567,6 +1575,18 @@ export async function memoryStatus(options: MemoryOptions = {}): Promise<MemoryS
       const [left, right] = counts.split(/\s+/u).map((part) => Number(part));
       if (Number.isFinite(left)) ahead = left;
       if (Number.isFinite(right)) behind = right;
+    }
+  }
+
+  let lastFetchedAt: string | null = null;
+  if (initialized) {
+    const fetchHeadRel = gitTryText(vaultDir, ['rev-parse', '--git-path', 'FETCH_HEAD'], env);
+    if (fetchHeadRel) {
+      const fetchHeadFull = resolve(vaultDir, fetchHeadRel);
+      if (pathPresentSync(fetchHeadFull)) {
+        const st = lstatSync(fetchHeadFull);
+        if (st.isFile()) lastFetchedAt = new Date(st.mtimeMs).toISOString();
+      }
     }
   }
 
@@ -1587,6 +1607,7 @@ export async function memoryStatus(options: MemoryOptions = {}): Promise<MemoryS
       ahead,
       behind,
       diverged: ahead > 0 && behind > 0,
+      lastFetchedAt,
     },
     project: resolveProjectInfo(cwd, env),
     conflicts: await listVaultConflicts(vaultDir),
@@ -1734,11 +1755,13 @@ export async function memoryCommand(args: string[]): Promise<void> {
   }
   if (subcommand === 'status') {
     let json = false;
+    let checkRemote = false;
     for (const arg of rest) {
       if (arg === '--json') json = true;
+      else if (arg === '--check-remote') checkRemote = true;
       else throw new Error(`Unknown memory status option: ${arg}. Use kitto memory --help.`);
     }
-    const status = await memoryStatus();
+    const status = await memoryStatus({ checkRemote });
     console.log(json ? JSON.stringify(status, null, 2) : formatMemoryStatus(status));
     return;
   }

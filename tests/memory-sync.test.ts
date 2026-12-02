@@ -1089,3 +1089,31 @@ test('redacting a secret-bearing insight unblocks kitto memory sync --apply (Iss
   assert.equal(unblocked.status, 0, unblocked.stderr);
   assert.equal(JSON.parse(unblocked.stdout).pushed, true);
 });
+
+test('memory status --check-remote fetches remote head and reports behind count and lastFetchedAt (Issue #133)', (t) => {
+  const box = makeSandbox(t);
+  const bare = seedRemoteWithReadme(box);
+  const homeA = join(box.linkBase, 'home-a');
+  const homeB = join(box.linkBase, 'home-b');
+  const vaultA = join(box.linkBase, 'vault-a');
+  const vaultB = join(box.linkBase, 'vault-b');
+  const envA = { ...box.env, KITTO_HOME: homeA };
+  const envB = { ...box.env, KITTO_HOME: homeB };
+
+  assert.equal(runCli(['memory', 'init', '--dir', vaultA, '--repo', bare, '--apply'], envA).status, 0);
+  assert.equal(runCli(['memory', 'init', '--dir', vaultB, '--repo', bare, '--apply'], envB).status, 0);
+
+  mkdirSync(join(vaultA, 'global'), { recursive: true });
+  writeFileSync(
+    join(vaultA, 'global/insights.jsonl'),
+    `${JSON.stringify({ id: 'r1', timestamp: '2026-01-01T00:00:00Z', insight: 'new' })}\n`,
+  );
+  assert.equal(runCli(['memory', 'sync', '--apply'], envA).status, 0);
+
+  const cachedStatus = JSON.parse(runCli(['memory', 'status', '--json'], envB).stdout);
+  assert.equal(cachedStatus.git.behind, 0);
+
+  const liveStatus = JSON.parse(runCli(['memory', 'status', '--check-remote', '--json'], envB).stdout);
+  assert.equal(liveStatus.git.behind, 1);
+  assert.equal(typeof liveStatus.git.lastFetchedAt, 'string');
+});

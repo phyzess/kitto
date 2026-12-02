@@ -68,7 +68,7 @@ const help = `Kitto — portable personal agent configuration
   kitto scope remove --workspace-parent PATH
   kitto memory init [--dir PATH] [--repo URL] [--branch NAME] [--apply] [--json]
                               Preview or initialize the Private Memory Vault and record state.json memory config
-  kitto memory status [--json]
+  kitto memory status [--check-remote] [--json]
                               Show resolved vault path, Git sync status, active project-key and legacy hindsight state
   kitto memory sync [--apply] [--json]
                               Preview or sync the Private Memory Vault (secret scan, JSONL merge, MD conflict files)

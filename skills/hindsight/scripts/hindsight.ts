@@ -27,6 +27,7 @@ type ParsedOptions = {
   host: HostName | undefined;
   includeArchived: boolean;
   includeDocs: boolean;
+  checkRemote: boolean;
   limit: number;
   dir: string;
   vault: string | undefined;
@@ -102,7 +103,7 @@ const USAGE = `Usage: hindsight.ts <command> [options]
 
 Commands:
   add --context <text> --insight <text> [--tags <a,b>] [--files <p1,p2>] [--scope project|global] [--host pi|codex|dsh|agy|unknown] [--supersedes <id>] [--dir <repo>] [--vault <dir>] [--json]
-  recall [--limit <n>] [--scope project|global|all] [--include-archived] [--dir <repo>] [--vault <dir>] [--json]
+  recall [--limit <n>] [--scope project|global|all] [--include-archived] [--check-remote] [--dir <repo>] [--vault <dir>] [--json]
   search <keyword> [--limit <n>] [--scope project|global|all] [--include-archived] [--include-docs] [--dir <repo>] [--vault <dir>] [--json]
   promote <id> [--dir <repo>] [--vault <dir>] [--json]
   archive <id> [--promoted-to <ref>] [--scope project|global] [--dir <repo>] [--vault <dir>] [--json]
@@ -248,6 +249,7 @@ function parseArguments(argv: readonly string[]): ParseResult {
   let host: HostName | undefined;
   let includeArchived = false;
   let includeDocs = false;
+  let checkRemote = false;
   let limit = first === 'recall' ? 20 : 10;
   let dir: string | undefined;
   let vault: string | undefined;
@@ -268,6 +270,11 @@ function parseArguments(argv: readonly string[]): ParseResult {
     if (arg === '--include-docs') {
       if (first !== 'search') fail('--include-docs is only valid with search');
       includeDocs = true;
+      continue;
+    }
+    if (arg === '--check-remote') {
+      if (first !== 'recall') fail('--check-remote is only valid with recall');
+      checkRemote = true;
       continue;
     }
 
@@ -365,6 +372,7 @@ function parseArguments(argv: readonly string[]): ParseResult {
     host,
     includeArchived,
     includeDocs,
+    checkRemote,
     limit,
     dir: dir ?? resolve(process.cwd()),
     vault,
@@ -419,23 +427,27 @@ function resolveVaultDir(vaultFlag: string | undefined): string {
   return join(kittoHome, 'vault');
 }
 
-function cleanGitEnv(): NodeJS.ProcessEnv {
+function cleanGitEnv(allowProtocol = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   env.LC_ALL = 'C';
-  env.GIT_ALLOW_PROTOCOL = '';
+  if (!allowProtocol) env.GIT_ALLOW_PROTOCOL = '';
   env.GIT_TERMINAL_PROMPT = '0';
   if (process.env.GIT_CONFIG_NOSYSTEM === '1') env.GIT_CONFIG_NOSYSTEM = '1';
   return env;
 }
 
-function runGit(dir: string, args: readonly string[]): string | null {
+function runGit(
+  dir: string,
+  args: readonly string[],
+  { allowProtocol = false, timeout = 30_000 }: { allowProtocol?: boolean; timeout?: number } = {},
+): string | null {
   const result = spawnSync(
     'git',
     ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0', '-C', dir, ...args],
     {
-      env: cleanGitEnv(),
+      env: cleanGitEnv(allowProtocol),
       encoding: 'utf8',
-      timeout: 30_000,
+      timeout,
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
@@ -938,8 +950,76 @@ function addEntry(options: ParsedOptions, vaultDir: string): void {
   else process.stdout.write(`Added hindsight entry for ${JSON.stringify(entry.context)} [${entry.scope}:${entry.id}]\n`);
 }
 
+const DEFAULT_STALE_HOURS = 24;
+
+function staleThresholdMs(): number {
+  const raw = process.env.KITTO_VAULT_STALE_HOURS;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed * 60 * 60 * 1000;
+  }
+  return DEFAULT_STALE_HOURS * 60 * 60 * 1000;
+}
+
+function reportVaultRemoteStaleness(vaultDir: string, checkRemote: boolean): void {
+  if (!hasGitEntry(vaultDir)) return;
+  const originUrl = runGit(vaultDir, ['config', '--get', 'remote.origin.url']);
+  if (!originUrl) return;
+  const branch = runGit(vaultDir, ['symbolic-ref', '--quiet', '--short', 'HEAD']) ?? 'main';
+
+  if (checkRemote) {
+    const fetched = runGit(vaultDir, ['fetch', 'origin', `refs/heads/${branch}:refs/remotes/origin/${branch}`], {
+      allowProtocol: true,
+      timeout: 15_000,
+    });
+    if (fetched === null) {
+      process.stderr.write('hindsight: remote check failed; showing local vault entries\n');
+      return;
+    }
+  }
+
+  const head = runGit(vaultDir, ['rev-parse', '--verify', 'HEAD']);
+  const upstream =
+    runGit(vaultDir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']) ??
+    (runGit(vaultDir, ['rev-parse', '--verify', `refs/remotes/origin/${branch}`]) ? `origin/${branch}` : null);
+  if (head && upstream) {
+    const counts = runGit(vaultDir, ['rev-list', '--left-right', '--count', `${head}...${upstream}`]);
+    if (counts) {
+      const parts = counts.split(/\s+/u).map((part) => Number(part));
+      const behind = parts[1];
+      if (Number.isFinite(behind) && behind > 0) {
+        process.stderr.write(`hindsight: vault is behind ${upstream} by ${behind} commit(s); run "kitto memory sync --apply" to sync\n`);
+        return;
+      }
+    }
+  }
+
+  if (checkRemote) return;
+
+  const fetchHeadRel = runGit(vaultDir, ['rev-parse', '--git-path', 'FETCH_HEAD']);
+  let lastFetchMs: number | null = null;
+  if (fetchHeadRel) {
+    try {
+      const st = statSync(resolve(vaultDir, fetchHeadRel));
+      if (st.isFile()) lastFetchMs = st.mtimeMs;
+    } catch {}
+  }
+  const thresholdMs = staleThresholdMs();
+  if (lastFetchMs === null) {
+    process.stderr.write(
+      'hindsight: vault remote has not been fetched yet; run "kitto memory sync" or "hindsight.ts recall --check-remote"\n',
+    );
+  } else if (Date.now() - lastFetchMs > thresholdMs) {
+    const ageHours = Math.floor((Date.now() - lastFetchMs) / (60 * 60 * 1000));
+    process.stderr.write(
+      `hindsight: vault remote was last fetched ${ageHours}h ago; run "kitto memory sync" or "hindsight.ts recall --check-remote"\n`,
+    );
+  }
+}
+
 function recallEntries(options: ParsedOptions, vaultDir: string): void {
   const scope: QueryScope = options.scope ?? 'all';
+  reportVaultRemoteStaleness(vaultDir, options.checkRemote);
   let projectKey: string | undefined;
   if (scope === 'project' || scope === 'all') {
     const identity = resolveProjectIdentity(options.dir);

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Memory & Hindsight: emit a zero-network remote staleness warning from `hindsight.ts recall` when a remote-backed vault has not been fetched within 24 hours (configurable via `KITTO_VAULT_STALE_HOURS`), and add `--check-remote` to `hindsight.ts recall` and `kitto memory status` (with `git.lastFetchedAt`) to perform a read-only fetch and report `behind > 0` (Issue #133).
 - Memory & Hindsight: add `hindsight.ts redact <id> [--reason <text>] [--scope project|global]` to scrub secret-bearing JSONL entries in place (atomically replacing content fields with `[REDACTED]` and marking `archived: true, redacted: true`) and include recovery guidance in `kitto memory sync` secret-guard errors (Issue #130).
 - Memory: report outstanding `.conflict-*` and `.malformed-*` vault artifacts in `kitto memory status` and add `kitto memory resolve [--keep local|remote] [--all | <path>...] [--apply]` with preview/apply parity to retire resolved conflict artifacts (Issue #134).
 - Memory: preserve superseded entries in `<stem>.conflict-<host>-<ts>.jsonl` and name reconciled ids when diverged JSONL records share an `id`, replacing field-level overlay on content edits with whole-record winner semantics while keeping tombstone overlays intact (Issue #132).

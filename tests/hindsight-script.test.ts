@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1041,4 +1052,52 @@ test('redact scrubs secret-bearing entries in place, excludes them from recall, 
   const missing = run(box, ['redact', 'no-such-id', '--dir', box.repo]);
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /entry not found in project scope/u);
+});
+
+test('recall warns on stale vault fetch and --check-remote reports behind count (Issue #133)', (t) => {
+  const box = sandbox(t);
+  initGitRepo(box.repo, box.env);
+
+  const bare = join(box.root, 'vault-remote.git');
+  git(box.root, ['init', '--bare', '-b', 'main', bare], box.env);
+
+  const machineA = join(box.root, 'vault-a');
+  git(box.root, ['clone', bare, machineA], box.env);
+  git(machineA, ['config', 'user.email', 'a@example.invalid'], box.env);
+  git(machineA, ['config', 'user.name', 'Machine A'], box.env);
+  writeFileSync(join(machineA, 'README.md'), '# Vault\n');
+  git(machineA, ['add', 'README.md'], box.env);
+  git(machineA, ['commit', '-m', 'seed'], box.env);
+  git(machineA, ['push', '-u', 'origin', 'main'], box.env);
+
+  rmSync(box.vault, { recursive: true, force: true });
+  git(box.root, ['clone', bare, box.vault], box.env);
+
+  const neverFetched = run(box, ['recall', '--dir', box.repo, '--json']);
+  assert.equal(neverFetched.status, 0, neverFetched.stderr);
+  assert.match(neverFetched.stderr, /vault remote has not been fetched yet/u);
+
+  const upToDate = run(box, ['recall', '--check-remote', '--dir', box.repo, '--json']);
+  assert.equal(upToDate.status, 0, upToDate.stderr);
+  assert.doesNotMatch(upToDate.stderr, /vault is behind|has not been fetched|last fetched/u);
+
+  const fetchHead = join(box.vault, '.git', 'FETCH_HEAD');
+  const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  utimesSync(fetchHead, twoDaysAgo, twoDaysAgo);
+  const staleWarn = run(box, ['recall', '--dir', box.repo, '--json']);
+  assert.equal(staleWarn.status, 0, staleWarn.stderr);
+  assert.match(staleWarn.stderr, /vault remote was last fetched \d+h ago/u);
+
+  writeFileSync(join(machineA, 'note.md'), '# Remote update\n');
+  git(machineA, ['add', 'note.md'], box.env);
+  git(machineA, ['commit', '-m', 'remote update'], box.env);
+  git(machineA, ['push', 'origin', 'main'], box.env);
+
+  const behindCheck = run(box, ['recall', '--check-remote', '--dir', box.repo, '--json']);
+  assert.equal(behindCheck.status, 0, behindCheck.stderr);
+  assert.match(behindCheck.stderr, /vault is behind origin\/main by 1 commit\(s\)/u);
+
+  const badFlag = run(box, ['search', 'foo', '--check-remote', '--dir', box.repo]);
+  assert.equal(badFlag.status, 2);
+  assert.match(badFlag.stderr, /--check-remote is only valid with recall/u);
 });
