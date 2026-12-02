@@ -1,6 +1,6 @@
 # Kitto
 
-## Unreleased
+## 0.11.0
 
 - Docs & Skills: document `kitto memory resolve`, `kitto memory status --check-remote`, `hindsight.ts redact <id>`, `hindsight.ts recall --check-remote`, and the 24h `KITTO_VAULT_STALE_HOURS` staleness warning in `README.md`, `docs/usage.md`, `docs/orchestration.md`, and `skills/hindsight/SKILL.md` (dry-run verified across 5 isolated fresh Pi scenarios).
 - Memory & Hindsight: harden cross-family review findings — revalidate target/artifact hashes in `kitto memory resolve --keep remote`, preserve duplicate malformed JSONL occurrences and counts, and resolve symlinked stores while preserving file permissions in `hindsight.ts redact` (Issues #130, #131, #134).
