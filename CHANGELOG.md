@@ -1,5 +1,9 @@
 # Kitto
 
+## Unreleased
+
+- Skills: add `woodpecker-ci` skill (`skills/woodpecker-ci/`) for read-only Woodpecker CI pipeline status and failure-log inspection with automatic git-remote repository resolution.
+
 ## 0.10.1
 
 - Codegraph: a directory counts as a repository only when its `.git` is a file or a directory holding `HEAD`, so an empty `.git` in a parent directory no longer becomes a target. A Codex sandbox left an empty `/tmp/.git` on 2026-12-01, which made `tests/codegraph.test.ts` fail three cases and aborted a release verify.
