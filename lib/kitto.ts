@@ -647,6 +647,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     piHome: old.piHome || resolve(process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi/agent')),
     codexHome: old.codexHome || resolve(process.env.CODEX_HOME || join(homedir(), '.codex')),
     dshHome: old.dshHome || resolve(process.env.DSH_HOME || join(homedir(), '.dsh')),
+    agyHome: old.agyHome || resolve(process.env.AGY_HOME || join(homedir(), '.gemini/config')),
     version: (await json(join(packageRoot, 'package.json'))).version,
   };
   if (options.serviceSetup === true) {
@@ -663,6 +664,11 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
   if (agents.includes(HOST_SPECS.codex.name) && !sameLocation(state.agentsHome, resolve(homedir(), '.agents'))) {
     throw new Error(
       'Codex discovers shared skills in ~/.agents. Use that common root for PI_AGENTS_DIR / DSH_AGENTS_HOME when selecting Codex.',
+    );
+  }
+  if (agents.includes(HOST_SPECS.agy.name) && !sameLocation(state.agentsHome, resolve(homedir(), '.agents'))) {
+    throw new Error(
+      'Antigravity CLI (agy) discovers shared skills in ~/.agents. Use that common root for PI_AGENTS_DIR / DSH_AGENTS_HOME when selecting agy.',
     );
   }
   if (agents.includes(HOST_SPECS.dsh.name) && process.env.DSH_AGENTS_HOME && !sameLocation(process.env.DSH_AGENTS_HOME, state.agentsHome)) {

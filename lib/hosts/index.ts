@@ -1,11 +1,13 @@
 import { isDesktopProfile } from '../dsh-profile.ts';
 import { HOST_NAMES } from './registry.ts';
+import { createAgyAdapter } from './agy.ts';
 import { createCodexAdapter } from './codex.ts';
 import { createDshDesktopAdapter } from './dsh-desktop.ts';
 import { createDshWebAdapter } from './dsh-web.ts';
 import { createPiAdapter } from './pi.ts';
 import type { DeployPlan, HostAdapter, HostAdapterDeps, HostName, PiAdapter, State } from '../../types/kitto.d.ts';
 import type { HostAction } from './action.ts';
+import type { AgyAdapterDeps } from './agy.ts';
 import type { CodexAdapterDeps } from './codex.ts';
 import type { DshWebAdapterDeps } from './dsh-web.ts';
 import type { PiAdapterDeps } from './pi.ts';
@@ -14,18 +16,20 @@ interface Factories {
   pi: (state: State, deps: PiAdapterDeps) => PiAdapter;
   codex: (state: State, deps: CodexAdapterDeps) => HostAdapter;
   dsh: (state: State, deps: DshWebAdapterDeps) => HostAdapter;
+  agy: (state: State, deps: AgyAdapterDeps) => HostAdapter;
 }
 
 const factories: Factories = {
   pi: (state, deps) => createPiAdapter(deps),
   codex: (state, deps) => createCodexAdapter(deps),
   dsh: (state, deps) => (isDesktopProfile(state.dshProfile) ? createDshDesktopAdapter() : createDshWebAdapter(deps)),
+  agy: (state, deps) => createAgyAdapter(deps),
 };
 
 export function adapterFor(state: State, name: 'pi', deps?: HostAdapterDeps): PiAdapter;
 export function adapterFor(state: State, name: HostName, deps?: HostAdapterDeps): HostAdapter;
 export function adapterFor(state: State, name: HostName, deps: HostAdapterDeps = {}): HostAdapter {
-  return factories[name](state, { ...deps.common, ...deps[name] } as PiAdapterDeps & CodexAdapterDeps & DshWebAdapterDeps);
+  return factories[name](state, { ...deps.common, ...deps[name] } as PiAdapterDeps & CodexAdapterDeps & DshWebAdapterDeps & AgyAdapterDeps);
 }
 
 export const selectedAdapters = (state: State, deps: HostAdapterDeps = {}): HostAdapter[] =>

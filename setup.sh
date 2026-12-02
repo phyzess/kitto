@@ -15,7 +15,7 @@ for arg in "$@"; do
 本机已 setup 过则直接 `./setup.sh`，会复用 state 中记录的配置源。
 
 其余参数原样传给 `node dist/bin/kitto.mjs setup`（源码 checkout 会先构建 dist）：
-  --agents pi,codex,dsh        选择宿主
+  --agents pi,codex,dsh,agy    选择宿主
   --source PATH_OR_GIT_URL     配置来源
   --ref BRANCH_OR_TAG          固定配置版本
   --global                     只配置全局规则与 skills

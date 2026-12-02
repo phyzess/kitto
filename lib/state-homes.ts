@@ -1,6 +1,6 @@
 import type { State } from '../types/kitto.d.ts';
 
-export type StateHomeKey = 'piHome' | 'codexHome' | 'dshHome' | 'agentsHome';
+export type StateHomeKey = 'piHome' | 'codexHome' | 'dshHome' | 'agyHome' | 'agentsHome';
 
 export function stateHome(state: State, key: StateHomeKey): string {
   const value = state[key];

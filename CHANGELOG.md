@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Hosts: add Antigravity CLI (`agy`) as a managed Kitto host (`lib/hosts/agy.ts`, `config/agy/AGENTS.md`, `AGY_HOME` defaulting to `~/.gemini/config`) with native subagent/workflow routing guidance in `skills/task-model-routing/SKILL.md` and `skills/dev-orchestration/SKILL.md` (Issue #137; global rule and `~/.agents/skills` discovery verified in isolated scratch `HOME` with `agy 1.5.21`).
 - Rules & Skills: reduce cross-host startup and routing friction in `config/instructions/common.md`, `skills/dev-orchestration/SKILL.md`, and `skills/task-model-routing/SKILL.md` by guarding optional `i-have-adhd` / `hindsight` startup calls, scoping `kitto route probe` to T1/T2 multi-role routing, resolving the first-reply vs. pre-flight contradiction, guarding `agy-consult` against self-invocation on `agy`, and generalizing file-search tool wording (Issue #137; dry-run verified across 5 fresh `pi 1.7.0` `rule-eval` scenarios).
 - Skills: add `woodpecker-ci` skill (`skills/woodpecker-ci/`) for read-only Woodpecker CI pipeline status and failure-log inspection with automatic git-remote repository resolution.
 
