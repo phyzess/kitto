@@ -753,7 +753,7 @@ test('Codex setup fails with a clear error when the Pi MCP source is missing', (
   f.initSource();
   const result = f.cli('setup', '--agents', 'codex', '--source', f.source);
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Codex MCP sync requires a readable Pi MCP source/);
+  assert.match(result.stderr, /MCP sync requires a readable Pi MCP source: Codex MCP sync needs/);
   assert.match(result.stderr, /config\/pi\/mcp\.json/);
   assert.equal(existsSync(join(f.kittoHome, 'state.json')), false);
 });
