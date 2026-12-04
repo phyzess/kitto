@@ -168,6 +168,30 @@ export async function dshMcpNames(home: string | undefined, profile = 'web', { d
   }
 }
 
+export async function agyMcpNames(home: string | undefined): Promise<string[]> {
+  if (!home) return [];
+  const text = await optionalText(join(home, 'mcp_config.json'));
+  if (!text.trim()) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('Cannot read Antigravity MCP declarations from mcp_config.json.');
+  }
+  if (!isRecord(parsed) || (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers))) {
+    throw new Error('Cannot read Antigravity MCP declarations from mcp_config.json.');
+  }
+  const servers = isRecord(parsed.mcpServers) ? parsed.mcpServers : {};
+  const found: string[] = [];
+  for (const [name, entry] of Object.entries(servers)) {
+    if (!isRecord(entry) || (entry.disabled !== undefined && typeof entry.disabled !== 'boolean')) {
+      throw new Error('Cannot read Antigravity MCP declarations from mcp_config.json.');
+    }
+    if (entry.disabled !== true) found.push(name);
+  }
+  return [...new Set(found)].sort();
+}
+
 export async function mcpParity(state: State, options?: McpParityOptions): Promise<McpParity> {
   const hosts: Record<string, string[]> = {},
     globalOnly: string[] = [],
@@ -185,6 +209,7 @@ export async function mcpParity(state: State, options?: McpParityOptions): Promi
     if (isDesktopProfile(state.dshProfile)) globalOnly.push('dsh');
     else await inspect('dsh', () => dshMcpNames(state.dshHome, state.dshProfile || 'web', options));
   }
+  if (state.agents?.includes('agy')) await inspect('agy', () => agyMcpNames(state.agyHome));
   const all = [...new Set(Object.values(hosts).flat())].sort();
   const missing: Record<string, string[]> = {};
   for (const [host, entries] of Object.entries(hosts)) missing[host] = all.filter((name) => !entries.includes(name));

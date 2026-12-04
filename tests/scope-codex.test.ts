@@ -9,6 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { hosts } from '../lib/host-pins.ts';
+import { installCodexScope } from '../lib/scope-codex.ts';
 
 const run = promisify(execFile);
 const packageRoot = process.env.KITTO_TEST_PACKAGE_ROOT
@@ -162,4 +163,56 @@ test('Codex scopes preserve existing hooks and compose with native repo discover
   assert.doesNotMatch(sibling, /workspace-(?:instructions|skill)-fixture/);
   assert.equal(await readFile(join(repo, 'AGENTS.md'), 'utf8'), 'repo-instructions-fixture\n');
   assert.equal((await run('git', ['-C', repo, 'status', '--porcelain'])).stdout, '');
+});
+
+test('installCodexScope updates stale Node path in place and deduplicates repeated Kitto hooks', async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), 'kitto-codex-dedup-'));
+  t.onTestFinished(() => rm(fixture, { recursive: true, force: true }));
+  const codexHome = join(fixture, 'codex');
+  const runtime = join(fixture, 'scope-runtime');
+  await mkdir(codexHome, { recursive: true });
+  const hookPath = join(codexHome, 'hooks.json');
+  await writeFile(
+    hookPath,
+    JSON.stringify({
+      hooks: {
+        SessionStart: [
+          { hooks: [{ type: 'command', command: "echo 'rex'", timeout: 5 }] },
+          {
+            hooks: [
+              {
+                type: 'command',
+                command: "'/old/node-26.8.2/bin/node' '/old/scope-runtime/integration/scoped-codex/session-start.mjs'",
+                statusMessage: 'Loading Kitto scopes',
+              },
+            ],
+          },
+          {
+            hooks: [
+              {
+                type: 'command',
+                command: "'/old/node-26.10.0/bin/node' '/old/scope-runtime/integration/scoped-codex/session-start.mjs'",
+                statusMessage: 'Loading Kitto scopes',
+              },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  const previous = process.env.CODEX_HOME;
+  try {
+    process.env.CODEX_HOME = codexHome;
+    const result = await installCodexScope({ home: fixture, runtime });
+    assert.equal(result.changed, true);
+    const updated = JSON.parse(await readFile(hookPath, 'utf8'));
+    assert.equal(updated.hooks.SessionStart.length, 2);
+    assert.equal(updated.hooks.SessionStart[0].hooks[0].command, "echo 'rex'");
+    assert.match(updated.hooks.SessionStart[1].hooks[0].command, /integration\/scoped-codex\/session-start\.mjs'$/);
+    const second = await installCodexScope({ home: fixture, runtime });
+    assert.equal(second.changed, false);
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+  }
 });

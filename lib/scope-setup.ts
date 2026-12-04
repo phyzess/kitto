@@ -12,7 +12,12 @@ import type { KittoOptions } from './kitto.ts';
 import type { ScopeInstallOptions } from './scope-pi.ts';
 
 const packageDir = fileURLToPath(new URL('../', import.meta.url));
-const installers: Record<string, string> = { pi: 'installPiScope', codex: 'installCodexScope', dsh: 'installDshScope' };
+const installers: Record<string, string> = {
+  pi: 'installPiScope',
+  codex: 'installCodexScope',
+  dsh: 'installDshScope',
+  agy: 'installAgyScope',
+};
 
 async function exists(path: string): Promise<boolean> {
   try {

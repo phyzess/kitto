@@ -116,7 +116,7 @@ export function parseOptions(args: string[]): KittoOptions {
   }
   if (options.agents) {
     options.agents = [...new Set(options.agents.split(','))];
-    if (options.agents.some((name: string) => !isHostName(name))) throw new Error('Agents must be pi,codex,dsh.');
+    if (options.agents.some((name: string) => !isHostName(name))) throw new Error('Agents must be pi,codex,dsh,agy.');
   }
   if (options['include-private'] && options['no-include-private'])
     throw new Error('Choose either --include-private or --no-include-private.');
@@ -128,11 +128,11 @@ export function parseOptions(args: string[]): KittoOptions {
 async function validateSource({ source, agents }: Pick<State, 'source' | 'agents'>): Promise<void> {
   if (git(source, ['rev-parse', '--show-toplevel']) !== (await realpath(source)))
     throw new Error('Source must be the root of a Git checkout.');
-  if (agents.includes(HOST_SPECS.codex.name)) {
+  if (agents.includes(HOST_SPECS.codex.name) || agents.includes(HOST_SPECS.agy.name)) {
     try {
       await codexMcpSource(source);
     } catch (error) {
-      throw new Error(`Codex MCP sync requires a readable Pi MCP source: ${(error as Error).message}`);
+      throw new Error(`MCP sync requires a readable Pi MCP source: ${(error as Error).message}`);
     }
   }
   if (!agents.includes(HOST_SPECS.pi.name)) return;
@@ -563,7 +563,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
   const baseline = await readState();
   const old: Partial<State> = baseline ? await loadKittoState(home, { dryRun: true }) : {};
   const agents = options.agents ? [...new Set([...(old.agents || []), ...options.agents])] : old.agents || HOST_NAMES.filter(availableHost);
-  if (!agents.length) throw new Error('No agent detected. Select --agents pi,codex,dsh; add --install-agents to install missing CLIs.');
+  if (!agents.length) throw new Error('No agent detected. Select --agents pi,codex,dsh,agy; add --install-agents to install missing CLIs.');
   const dshProfile = validateDshProfile(options['dsh-profile'] ?? old.dshProfile ?? 'web');
   if (options['dsh-profile'] && !agents.includes(HOST_SPECS.dsh.name)) throw new Error('--dsh-profile requires DSH.');
   const installPnpm = agents.includes(HOST_SPECS.dsh.name) && !isDesktopProfile(dshProfile) && !available('pnpm');

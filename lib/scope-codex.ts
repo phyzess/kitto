@@ -44,14 +44,46 @@ export async function installCodexScope({
   if (rawGroups !== undefined && !Array.isArray(rawGroups)) throw new Error(`Invalid SessionStart hooks in ${path}`);
   const groups: ConfigObject[] = Array.isArray(rawGroups) ? (rawGroups as ConfigObject[]) : [];
 
+  const adapterSuffix = '/integration/scoped-codex/session-start.mjs';
   const adapter = join(runtime, 'integration/scoped-codex/session-start.mjs');
   const command = [process.execPath, adapter].map(shellQuote).join(' ');
-  const needsHook = !groups.some((group) => {
+  const isKittoHandler = (handler: unknown): boolean =>
+    isObject(handler) &&
+    handler.type === 'command' &&
+    typeof handler.command === 'string' &&
+    (handler.command === command || (handler.statusMessage === 'Loading Kitto scopes' && handler.command.includes(adapterSuffix)));
+
+  let matchedCount = 0;
+  let allExact = true;
+  const normalizedGroups: ConfigObject[] = [];
+  for (const group of groups) {
     const handlers = group?.hooks;
-    return (
-      Array.isArray(handlers) && handlers.some((handler) => isObject(handler) && handler.type === 'command' && handler.command === command)
-    );
-  });
+    if (!Array.isArray(handlers)) {
+      normalizedGroups.push(group);
+      continue;
+    }
+    const nextHandlers: unknown[] = [];
+    for (const handler of handlers) {
+      if (!isKittoHandler(handler)) {
+        nextHandlers.push(handler);
+        continue;
+      }
+      matchedCount += 1;
+      if ((handler as ConfigObject).command !== command) allExact = false;
+      if (matchedCount === 1) {
+        nextHandlers.push({ ...(handler as ConfigObject), type: 'command', command, statusMessage: 'Loading Kitto scopes' });
+      } else {
+        allExact = false;
+      }
+    }
+    if (nextHandlers.length > 0) normalizedGroups.push({ ...group, hooks: nextHandlers });
+  }
+  if (matchedCount === 0) {
+    normalizedGroups.push({
+      hooks: [{ type: 'command', command, statusMessage: 'Loading Kitto scopes' }],
+    });
+  }
+  const needsHook = matchedCount !== 1 || !allExact;
 
   if (global && root === undefined) throw new Error('A global Codex scope install needs the scope root.');
   const skillsLink =
@@ -66,12 +98,7 @@ export async function installCodexScope({
   }
   const link = await needsLink();
   if (!dryRun && needsHook) {
-    hooks.SessionStart = [
-      ...groups,
-      {
-        hooks: [{ type: 'command', command, statusMessage: 'Loading Kitto scopes' }],
-      },
-    ];
+    hooks.SessionStart = normalizedGroups;
     await mkdir(dirname(path), { recursive: true });
     const staging = await mkdtemp(join(dirname(path), '.kitto-hooks-'));
     try {

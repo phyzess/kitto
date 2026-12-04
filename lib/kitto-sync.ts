@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { lstat, readlink, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { applyInstructions, hostSkillRoots, instructionPlan } from './host-config.ts';
+import { planAgyMcp } from './agy-mcp.ts';
 import { planCodexMcp } from './codex-mcp.ts';
 import { present, replaceDirectory, treeHash } from './fs-atomic.ts';
 import { connectNative, planConnect, planDeploy } from './hosts/index.ts';
@@ -15,6 +16,7 @@ import { stateHome } from './state-homes.ts';
 import { saveKittoState } from './state-io.ts';
 import { applyToolNode, describeToolNode, planToolNode } from './tool-node.ts';
 import type { InstructionPlan } from './host-config.ts';
+import type { AgyMcpPlan } from './agy-mcp.ts';
 import type { McpOperation } from './codex-mcp.ts';
 import type { SourceRevision, State } from '../types/kitto.d.ts';
 import type { ToolNodePlan } from './tool-node.ts';
@@ -40,6 +42,7 @@ export interface ConfigurationPlan {
   groups: SkillGroup[];
   instructions: InstructionPlan[];
   mcp: McpOperation[] | undefined;
+  agyMcp: AgyMcpPlan | undefined;
   toolNode: ToolNodePlan;
 }
 
@@ -119,9 +122,10 @@ export async function configurationPlan(state: State): Promise<ConfigurationPlan
   const instructions = await instructionPlan(state);
   for (const plan of instructions) console.log(`instructions ${plan.before === plan.after ? 'same' : 'sync'}: ${plan.target}`);
   const mcp = state.agents.includes(HOST_SPECS.codex.name) ? await planCodexMcp(state) : undefined;
+  const agyMcp = state.agents.includes(HOST_SPECS.agy.name) ? await planAgyMcp(state) : undefined;
   const toolNode = await planToolNode(state);
   describeToolNode(toolNode);
-  return { groups, instructions, mcp, toolNode };
+  return { groups, instructions, mcp, agyMcp, toolNode };
 }
 
 export async function deploy(state: State, apply: boolean, plan: ConfigurationPlan | undefined = undefined): Promise<void> {
