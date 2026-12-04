@@ -1,6 +1,6 @@
 ---
 name: context-budget
-description: 上下文与成本预算：用户问模型消耗、费用、token 用量、预算超支，或说会话太长、要写 handoff、要审计用量时使用。给出 prompt 红线、会话生命周期、子 agent 上下文与只读核查聚合的阈值，并附 DSH 用量审计脚本。
+description: 上下文与成本预算：用户问模型消耗、费用、token 用量、预算超支，或说会话太长、要写 handoff、要审计用量时使用。给出 prompt 红线、会话生命周期、子 agent 上下文与只读核查聚合的阈值，并附 DSH 与 Pi/Claude/Codex 用量审计脚本。
 ---
 
 # context-budget
@@ -47,11 +47,16 @@ DSH 的会话日志是唯一事实来源，`assistant/message` 记录里带 `usa
 
 先看审计状态再引用数字：`COMPLETE`（退出码 `0`）包含无日志或筛选无命中的情况；`PARTIAL`（退出码 `1`）只统计已恢复的用量，即使恢复了零个请求也不是完整报告。诊断统计坏完整行、无法解析的无换行尾行、解压失败和受影响文件数；诊断不输出原始日志或解压器的错误文本。`--json` 在上述两种状态下均输出 JSON，用 `status` 和 `diagnostics` 判断完整性。有候选日志但找不到 `zstd` 时，脚本在 stderr 给出安装提示并以 `2` 退出，不输出摘要。
 
-其他宿主（Pi、Codex）没有同格式日志，用同一张阈值表人工核对：看会话轮数、是否把整段历史发给子 agent、只读核查是否逐个读文件。
+其他宿主（Pi、Claude Code、Codex）使用跨宿主本地 JSONL 用量审计脚本 `host-usage.ts`（只读汇总 `actual` / `allocated` / `estimated` 三种口径美元成本，未定价模型单独列出，绝不静默归零）：
+
+```sh
+~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/host-usage.ts --days 7
+~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/host-usage.ts --hosts pi,codex --project ~/workspace --json
+```
 
 ## handoff 模板
 
-先运行 `~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/handoff.ts --dir <repo> --ticket <id> --goal "<目标>" --verify "<命令>" --vault`，让分支、HEAD 和工作树事实由脚本填入。
+先运行 `~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/handoff.ts --dir <repo> --ticket <id> --goal "<目标>" --verify "<命令>" --vault`，让分支、HEAD 和工作树事实由脚本填入；新会话接手时可运行 `handoff.ts --dir <repo> --check <交接文件路径>` 核验自交接以来分支与 HEAD 是否发生漂移（`unchanged` / `ahead` / `diverged` / `branch_changed`）。
 
 - 跨宿主默认用 `--vault`（可选 `--vault-dir <dir>`）：原子写入私有记忆库 `<vault>/projects/<project-key>/handoffs/<工单或分支>.md`，供后续会话的 `hindsight.ts recall` 索引发现；`--vault` 与 `--out` 互斥。
 - 需要写入自定义位置时改用 `--out <路径>`（如 `$DSH_HOME/handoffs/<工单>-<日期>.md`）。

@@ -12,6 +12,7 @@ type Options = {
   out: string | null;
   vault: boolean;
   vaultDir: string | null;
+  check: string | null;
   json: boolean;
 };
 
@@ -43,7 +44,7 @@ type Handoff = {
   };
 };
 
-const USAGE = `Usage: handoff.ts [--dir <repo>] [--ticket <id>] [--goal <text>] [--verify <cmd>] [--out <path> | --vault [--vault-dir <dir>]] [--json] [-h|--help]
+const USAGE = `Usage: handoff.ts [--dir <repo>] [--ticket <id>] [--goal <text>] [--verify <cmd>] [--out <path> | --vault [--vault-dir <dir>] | --check <file>] [--json] [-h|--help]
 
   --dir <repo>       Repository to inspect (default current directory)
   --ticket <id>      Ticket or work item identifier
@@ -52,10 +53,11 @@ const USAGE = `Usage: handoff.ts [--dir <repo>] [--ticket <id>] [--goal <text>] 
   --out <path>       Write the handoff to this path and print the written path
   --vault            Write the handoff to <vault>/projects/<project-key>/handoffs/<ticket-or-branch>.md
   --vault-dir <dir>  Vault directory override for --vault (default: $KITTO_VAULT_DIR, state.json memory.dir, or $KITTO_HOME/vault)
+  --check <file>     Compare a saved handoff file's branch/HEAD against the current repository (exit 0 unchanged, 1 drifted)
   --json             Print structured JSON instead of Markdown
   -h, --help         Show this help
 
-Exit codes: 0 success, 2 usage or repository error.`;
+Exit codes: 0 success (or unchanged for --check), 1 drifted (--check), 2 usage or repository error.`;
 
 function fail(message: string): never {
   process.stderr.write(`handoff: ${message}\n`);
@@ -71,6 +73,7 @@ function parseArgs(argv: readonly string[]): Options {
     out: null,
     vault: false,
     vaultDir: null,
+    check: null,
     json: false,
   };
 
@@ -102,6 +105,10 @@ function parseArgs(argv: readonly string[]): Options {
       const value = next();
       if (value.trim().length === 0) fail('--vault-dir requires a non-empty value');
       options.vaultDir = resolve(value);
+    } else if (arg === '--check') {
+      const value = next();
+      if (value.trim().length === 0) fail('--check requires a non-empty value');
+      options.check = resolve(value);
     } else if (arg === '--json') {
       options.json = true;
     } else {
@@ -110,6 +117,9 @@ function parseArgs(argv: readonly string[]): Options {
   }
 
   if (options.vault && options.out !== null) fail('--vault and --out cannot be used together');
+  if (options.check !== null && (options.vault || options.out !== null)) {
+    fail('--check cannot be used with --vault or --out');
+  }
   if (options.vaultDir !== null && !options.vault) fail('--vault-dir requires --vault');
 
   return options;
@@ -407,9 +417,68 @@ function writeOutput(path: string, content: string): void {
   }
 }
 
+function parseRecordedGit(filePath: string): { branch: string; head: string } {
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) fail(`handoff file does not exist: ${filePath}`);
+  const raw = readFileSync(filePath, 'utf8');
+  if (raw.trimStart().startsWith('{')) {
+    const parsed = JSON.parse(raw) as unknown;
+    const candidate = isPlainRecord(parsed) && isPlainRecord(parsed.handoff) ? parsed.handoff : parsed;
+    if (isPlainRecord(candidate) && isPlainRecord(candidate.git)) {
+      const branch = candidate.git.branch;
+      const head = candidate.git.head;
+      if (typeof branch === 'string' && typeof head === 'string' && head.length > 0) return { branch, head };
+    }
+    fail(`cannot extract git branch/head from JSON handoff: ${filePath}`);
+  }
+  const branchMatch = /^- 分支：(.+)$/mu.exec(raw);
+  const headMatch = /^- HEAD：([0-9a-f]{7,64})$/imu.exec(raw);
+  if (!branchMatch || !headMatch) fail(`cannot extract recorded branch/HEAD from Markdown handoff: ${filePath}`);
+  return { branch: branchMatch[1].trim(), head: headMatch[1].trim() };
+}
+
+function checkDrift(filePath: string, facts: GitFacts, asJson: boolean): void {
+  const recorded = parseRecordedGit(filePath);
+  let drift: 'unchanged' | 'branch_changed' | 'ahead' | 'diverged' = 'unchanged';
+  if (recorded.branch !== facts.branch) {
+    drift = 'branch_changed';
+  } else if (recorded.head !== facts.head) {
+    const ancestor = spawnSync('git', ['-C', facts.root, 'merge-base', '--is-ancestor', recorded.head, facts.head], {
+      stdio: 'ignore',
+    });
+    drift = ancestor.status === 0 ? 'ahead' : 'diverged';
+  }
+  const report = {
+    handoffFile: filePath,
+    repo: facts.repo,
+    drift,
+    clean: facts.clean,
+    recordedBranch: recorded.branch,
+    currentBranch: facts.branch,
+    recordedHead: recorded.head,
+    currentHead: facts.head,
+  };
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    process.stdout.write(
+      [
+        `Handoff check: ${drift}`,
+        `Branch: ${recorded.branch} -> ${facts.branch}`,
+        `HEAD: ${recorded.head} -> ${facts.head}`,
+        `Worktree: ${facts.clean ? 'clean' : 'dirty'}`,
+      ].join('\n') + '\n',
+    );
+  }
+  process.exitCode = drift === 'unchanged' ? 0 : 1;
+}
+
 function main(): void {
   const options = parseArgs(process.argv.slice(2));
   const facts = readGitFacts(options.dir);
+  if (options.check !== null) {
+    checkDrift(options.check, facts, options.json);
+    return;
+  }
   const handoff = makeHandoff(options, facts);
 
   if (options.vault) {

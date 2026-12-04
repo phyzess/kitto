@@ -207,6 +207,15 @@ test('timeout, nonzero exit, and signal termination return exit code 1 with clea
   const signal = signaled.run(['--host', 'pi', '-C', signaled.workdir, 'prompt']);
   assert.equal(signal.status, 1);
   assert.match(signal.stderr, /worker pi signal \(worker terminated by signal SIGTERM\)/);
+
+  const emptyExitZero = fixture(t);
+  emptyExitZero.stub('pi', { output: '   \n' });
+  const emptyResult = emptyExitZero.run(['--host', 'pi', '-C', emptyExitZero.workdir, '--json', 'prompt']);
+  assert.equal(emptyResult.status, 1);
+  const emptyJson = JSON.parse(emptyResult.stdout) as { status: string; error?: string; answer: string };
+  assert.equal(emptyJson.status, 'failed');
+  assert.equal(emptyJson.answer, '');
+  assert.match(emptyJson.error ?? '', /worker exited 0 with empty output/);
 });
 
 test.for([

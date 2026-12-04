@@ -273,7 +273,12 @@ function runWorker(options: ParsedOptions, prompt: string): number {
     status = 'error';
     errorMessage = spawnError.message;
   } else if (result?.status === 0) {
-    status = 'success';
+    if (text(result?.stdout).trim().length === 0) {
+      status = 'failed';
+      errorMessage = withChildStderr('worker exited 0 with empty output', childStderr);
+    } else {
+      status = 'success';
+    }
   } else {
     status = 'failed';
     errorMessage = withChildStderr(`worker exited with status ${result?.status ?? 'unknown'}`, childStderr);

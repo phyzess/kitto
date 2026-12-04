@@ -227,3 +227,28 @@ test('handoff --vault sanitizes ticket and branch filenames, rejects conflicts, 
   assert.equal(emptyVaultDir.stdout, '');
   assert.match(emptyVaultDir.stderr, /--vault-dir requires a non-empty value/);
 });
+
+test('handoff --check reports unchanged, ahead, and branch_changed drift states', (t) => {
+  const f = fixture(t);
+  const mdOut = join(f.root, 'handoff.md');
+  assert.equal(f.run(['--dir', f.repo, '--ticket', 'KIT-99', '--out', mdOut]).status, 0);
+
+  const same = f.run(['--dir', f.repo, '--check', mdOut, '--json']);
+  assert.equal(same.status, 0, same.stderr);
+  const sameJson = JSON.parse(same.stdout);
+  assert.equal(sameJson.drift, 'unchanged');
+  assert.equal(sameJson.clean, true);
+
+  writeFileSync(join(f.repo, 'README.md'), 'second\n');
+  git(f.repo, ['add', 'README.md']);
+  git(f.repo, ['commit', '-m', 'second commit']);
+
+  const ahead = f.run(['--dir', f.repo, '--check', mdOut, '--json']);
+  assert.equal(ahead.status, 1, ahead.stderr);
+  assert.equal(JSON.parse(ahead.stdout).drift, 'ahead');
+
+  git(f.repo, ['checkout', '-b', 'feat/other']);
+  const branchChanged = f.run(['--dir', f.repo, '--check', mdOut]);
+  assert.equal(branchChanged.status, 1, branchChanged.stderr);
+  assert.match(branchChanged.stdout, /Handoff check: branch_changed/);
+});

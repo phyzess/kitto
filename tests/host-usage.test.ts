@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'vitest';
+import type { TestContext } from 'vitest';
+
+const script = fileURLToPath(new URL('../skills/context-budget/scripts/host-usage.ts', import.meta.url));
+
+test('host-usage aggregates Pi actual, Claude allocated, Codex deduplicated/forked estimated costs, and unpriced models', (t: TestContext) => {
+  const base = mkdtempSync(join(tmpdir(), 'kitto-host-usage-'));
+  t.onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+  const realHome = join(base, 'real-home');
+  const home = join(base, 'linked-home');
+  mkdirSync(join(realHome, '.pi/agent/sessions/proj'), { recursive: true });
+  mkdirSync(join(realHome, '.claude/projects/proj'), { recursive: true });
+  mkdirSync(join(realHome, '.codex/sessions'), { recursive: true });
+  mkdirSync(join(realHome, '.codex/archived_sessions'), { recursive: true });
+  symlinkSync(realHome, home, 'dir');
+
+  const nowIso = new Date().toISOString();
+
+  const piFile = join(realHome, '.pi/agent/sessions/proj/pi-1.jsonl');
+  writeFileSync(
+    piFile,
+    [
+      JSON.stringify({ type: 'session', id: 'pi-sess-1', cwd: '/work/app', timestamp: nowIso }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: nowIso,
+        message: {
+          role: 'assistant',
+          model: 'deepseek/deepseek-flash',
+          usage: { input: 1000, cacheRead: 9000, cacheWrite: 0, output: 500, cost: { total: 0.125 } },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const claudeFile = join(realHome, '.claude/projects/proj/claude-1.jsonl');
+  writeFileSync(
+    claudeFile,
+    [
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'claude-sess-1',
+        cwd: '/work/app',
+        timestamp: nowIso,
+        message: {
+          model: 'claude-sonnet-5-5',
+          usage: { input_tokens: 2000, cache_read_input_tokens: 8000, cache_creation_input_tokens: 0, output_tokens: 1000 },
+        },
+      }),
+      JSON.stringify({ type: 'cost-state', sessionId: 'claude-sess-1', timestamp: nowIso, totalCostUSD: 0.25 }),
+    ].join('\n') + '\n',
+  );
+
+  const codexLive = join(realHome, '.codex/sessions/rollout-1.jsonl');
+  const codexArchived = join(realHome, '.codex/archived_sessions/rollout-1.jsonl');
+  const codexRows =
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: nowIso,
+        payload: { id: 'codex-sess-1', cwd: '/work/app', forked_from_id: 'parent-1' },
+      }),
+      JSON.stringify({ type: 'turn_context', timestamp: nowIso, payload: { cwd: '/work/app', model: 'gpt-6.2-sol' } }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 1_500_000, cached_input_tokens: 1_000_000, output_tokens: 100_000 },
+            last_token_usage: { input_tokens: 500_000, cached_input_tokens: 400_000, output_tokens: 50_000 },
+          },
+        },
+      }),
+      JSON.stringify({
+        type: 'token_usage_record',
+        timestamp: nowIso,
+        payload: { usage: { input_tokens: 500_000, cached_input_tokens: 400_000, output_tokens: 50_000 } },
+      }),
+    ].join('\n') + '\n';
+  writeFileSync(codexArchived, codexRows);
+  writeFileSync(codexLive, codexRows);
+  const later = new Date(Date.now() + 1_000);
+  utimesSync(codexLive, later, later);
+
+  const unpricedCodex = join(realHome, '.codex/sessions/rollout-unpriced.jsonl');
+  writeFileSync(
+    unpricedCodex,
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: nowIso, payload: { id: 'codex-unpriced', cwd: '/other/repo' } }),
+      JSON.stringify({ type: 'turn_context', timestamp: nowIso, payload: { cwd: '/other/repo', model: 'mystery-model-x' } }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: {
+          type: 'token_count',
+          info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 100 } },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const res = spawnSync(process.execPath, [script, '--home', home, '--days', '7', '--json'], { encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.status, 'COMPLETE');
+  assert.equal(parsed.totals.sessions, 4);
+  assert.deepEqual(parsed.unpricedModels, ['mystery-model-x']);
+  assert.equal(Math.abs(parsed.byHost.pi.actualUsd - 0.125) < 1e-9, true);
+  assert.equal(Math.abs(parsed.byHost.claude.allocatedUsd - 0.25) < 1e-9, true);
+  assert.equal(parsed.byHost.codex.input, 101_000);
+  assert.equal(parsed.byHost.codex.cacheRead, 400_000);
+  assert.equal(parsed.byHost.codex.output, 50_100);
+  assert.equal(Math.abs(parsed.byHost.codex.estimatedUsd - 0.74) < 1e-6, true);
+
+  const filtered = spawnSync(process.execPath, [script, '--home', home, '--project', '/work/app', '--price', 'gpt-6.2-sol=4,0.2,20'], {
+    encoding: 'utf8',
+  });
+  assert.equal(filtered.status, 0, filtered.stderr);
+  assert.match(filtered.stdout, /3 sessions/);
+});

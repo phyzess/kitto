@@ -1,5 +1,10 @@
 # Kitto
 
+## Unreleased
+
+- Hosts (`agy`): add Antigravity MCP synchronization (`lib/agy-mcp.ts` managing `$AGY_HOME/mcp_config.json` with ownership ledger preservation and `lib/parity.ts` reporting), Antigravity scoped `SessionStart` hook installation (`lib/scope-agy.ts`, `integration/scoped-agy/session-start.ts`), and in-place Codex `SessionStart` hook deduplication when the tool Node path changes (`lib/scope-codex.ts`).
+- Skills (`context-budget`, `dev-orchestration`): add read-only cross-host session cost audit `host-usage.ts` for Pi, Claude Code, and Codex (`actual` / `allocated` / `estimated` USD provenance), add `--check <file>` Git drift verification to `handoff.ts`, and reject silent empty stdout on exit 0 in `run-worker.ts`.
+
 ## 0.11.0
 
 - Docs & Skills: document `kitto memory resolve`, `kitto memory status --check-remote`, `hindsight.ts redact <id>`, `hindsight.ts recall --check-remote`, and the 24h `KITTO_VAULT_STALE_HOURS` staleness warning in `README.md`, `docs/usage.md`, `docs/orchestration.md`, and `skills/hindsight/SKILL.md` (dry-run verified across 5 isolated fresh Pi scenarios).
