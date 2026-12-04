@@ -168,6 +168,51 @@ async function assertBuiltPackage(): Promise<void> {
   }
 }
 
+async function findDependencyDir(fromDir: string, name: string): Promise<string | undefined> {
+  const segments = name.split('/');
+  const roots = [fromDir];
+  const real = await realpath(fromDir).catch(() => undefined);
+  if (real && !sameLocation(real, fromDir)) roots.push(real);
+  for (const start of roots) {
+    let current = start;
+    while (true) {
+      const candidate = join(current, 'node_modules', ...segments);
+      if (existsSync(join(candidate, 'package.json'))) return candidate;
+      const parent = dirname(current);
+      if (sameLocation(parent, current)) break;
+      current = parent;
+    }
+  }
+  return undefined;
+}
+
+async function copyRuntimeDependencies(sourceRoot: string, destinationRoot: string): Promise<void> {
+  const manifest = await json(join(sourceRoot, 'package.json'));
+  const queue: Array<{ name: string; fromDir: string }> = Object.keys(manifest.dependencies ?? {}).map((name) => ({
+    name,
+    fromDir: sourceRoot,
+  }));
+  const copied = new Set<string>();
+  while (queue.length > 0) {
+    const item = queue.shift();
+    if (!item || copied.has(item.name)) continue;
+    const depDir = await findDependencyDir(item.fromDir, item.name);
+    if (!depDir) throw new Error(`Cannot install Kitto runtime: missing dependency ${item.name} from ${item.fromDir}.`);
+    copied.add(item.name);
+    const target = join(destinationRoot, 'node_modules', ...item.name.split('/'));
+    await mkdir(dirname(target), { recursive: true });
+    await cp(depDir, target, {
+      recursive: true,
+      dereference: true,
+      filter: (source: string) => basename(source) !== 'node_modules',
+    });
+    const depManifest = await json(join(depDir, 'package.json'));
+    for (const transitive of Object.keys(depManifest.dependencies ?? {})) {
+      if (!copied.has(transitive)) queue.push({ name: transitive, fromDir: depDir });
+    }
+  }
+}
+
 async function installRuntime(home: string, old: Partial<State>, agentsHome: string): Promise<string> {
   const next = join(home, 'runtime.next');
   const runtime = join(home, 'runtime');
@@ -179,6 +224,7 @@ async function installRuntime(home: string, old: Partial<State>, agentsHome: str
   for (const name of ['package.json', 'bin', 'lib', 'integration', 'CHANGELOG.md']) {
     await cp(join(packageRoot, name), join(next, name), { recursive: true });
   }
+  await copyRuntimeDependencies(packageRoot, next);
   const skillPath = join(next, 'integration/skills/kitto/SKILL.md');
   const entries: Record<string, string> = { KITTO_RUNNER: 'maintain.mjs', KITTO_CLI: 'kitto.mjs' };
   const launcher = shellQuote(launcherPath(agentsHome));

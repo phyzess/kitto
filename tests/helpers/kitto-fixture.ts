@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, cpSync, lstatSync } from 'node:fs';
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  rmSync,
+  readdirSync,
+  cpSync,
+  lstatSync,
+  symlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -119,6 +130,9 @@ export function release(f: Pick<Fixture, 'temp' | 'env'>, version: string, opera
   mkdirSync(directory);
   for (const name of ['package.json', 'bin', 'lib', 'integration', 'CHANGELOG.md']) {
     cpSync(join(dist, name), join(directory, name), { recursive: true });
+  }
+  if (existsSync(join(root, 'node_modules'))) {
+    symlinkSync(join(root, 'node_modules'), join(directory, 'node_modules'), 'dir');
   }
   for (const name of ['package.json', 'integration/plugin.json']) {
     const file = join(directory, name),

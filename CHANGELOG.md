@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Runtime: copy the resolved runtime `dependencies` closure (`yaml`, `@clack/prompts`, and their transitive packages) into `$KITTO_HOME/runtime/node_modules` during `installRuntime()` so managed `kitto` CLI commands such as `kitto route probe` work outside the source checkout.
 - Hosts (`agy`): add Antigravity MCP synchronization (`lib/agy-mcp.ts` managing `$AGY_HOME/mcp_config.json` with ownership ledger preservation and `lib/parity.ts` reporting), Antigravity scoped `SessionStart` hook installation (`lib/scope-agy.ts`, `integration/scoped-agy/session-start.ts`), and in-place Codex `SessionStart` hook deduplication when the tool Node path changes (`lib/scope-codex.ts`).
 - Skills (`context-budget`, `dev-orchestration`): add read-only cross-host session cost audit `host-usage.ts` for Pi, Claude Code, and Codex (`actual` / `allocated` / `estimated` USD provenance), add `--check <file>` Git drift verification to `handoff.ts`, and reject silent empty stdout on exit 0 in `run-worker.ts`.
 

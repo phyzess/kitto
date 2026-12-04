@@ -193,10 +193,18 @@ test('packed installation survives removal of the npm execution directory', (t) 
     extracted = join(f.temp, 'extracted');
   mkdirSync(extracted);
   good(command('tar', ['-xzf', archive, '-C', extracted], f.env));
+  symlinkSync(join(root, 'node_modules'), join(extracted, 'package/node_modules'), 'dir');
   good(command(process.execPath, [join(extracted, 'package/bin/kitto.mjs'), 'setup', '--agents', 'codex', '--source', f.source], f.env));
   rmSync(extracted, { recursive: true });
   good(f.maintain('status'));
   good(f.maintain('versions'));
+  good(
+    command(
+      process.execPath,
+      [join(requireEnv(f.env, 'KITTO_HOME'), 'runtime/bin/kitto.mjs'), 'route', 'probe', '--no-cache', '--json'],
+      f.env,
+    ),
+  );
 });
 
 test('packed npm artifact excludes personal configuration and all undeclared assets', (t) => {
@@ -268,4 +276,16 @@ test('tampered checkpoint is rejected without changing the active installation',
   assert.match(f.maintain('recover', '--apply').stderr, /checkpoint was modified/);
   assert.equal(readJson(join(requireEnv(f.env, 'KITTO_HOME'), 'state.json')).version, '0.1.0-test.2');
   assert.equal(existsSync(join(requireEnv(f.env, 'KITTO_HOME'), '.lock')), false);
+});
+
+test('installed runtime bundles runtime dependencies so route probe runs outside the source checkout', (t) => {
+  const f = fixture(t),
+    a = release(f, '0.1.0-test.1');
+  good(a('--agents', 'codex', '--source', f.source));
+  const runtime = join(requireEnv(f.env, 'KITTO_HOME'), 'runtime');
+  assert.equal(existsSync(join(runtime, 'node_modules/yaml/package.json')), true);
+  assert.equal(existsSync(join(runtime, 'node_modules/@clack/prompts/package.json')), true);
+  const probed = command(process.execPath, [join(runtime, 'bin/kitto.mjs'), 'route', 'probe', '--no-cache', '--json'], f.env);
+  good(probed);
+  assert.equal(JSON.parse(probed.stdout).schema, 1);
 });
