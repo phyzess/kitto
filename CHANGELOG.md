@@ -1,6 +1,6 @@
 # Kitto
 
-## Unreleased
+## 0.12.1
 
 - Hosts (`agy`): treat an empty or whitespace-only `$AGY_HOME/mcp_config.json` as an empty config, so `kitto update` no longer aborts with `Invalid JSON` when Antigravity left a zero-byte file behind.
 
