@@ -1,5 +1,9 @@
 # Kitto
 
+## Unreleased
+
+- Hosts (`agy`): treat an empty or whitespace-only `$AGY_HOME/mcp_config.json` as an empty config, so `kitto update` no longer aborts with `Invalid JSON` when Antigravity left a zero-byte file behind.
+
 ## 0.12.0
 
 - Runtime: copy the resolved runtime `dependencies` closure (`yaml`, `@clack/prompts`, and their transitive packages) into `$KITTO_HOME/runtime/node_modules` during `installRuntime()` so managed `kitto` CLI commands such as `kitto route probe` work outside the source checkout.

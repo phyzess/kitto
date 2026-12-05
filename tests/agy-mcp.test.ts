@@ -104,3 +104,27 @@ test('planAgyMcp and applyAgyMcp share one plan, preserve unowned entries, and r
   assert.deepEqual(afterDetach.mcpServers.remoteDocs, { serverUrl: 'https://user-override.example.com/mcp' });
   assert.deepEqual(afterDetach.mcpServers.tolaria, { command: 'local-tolaria', args: ['serve'] });
 });
+
+test('empty and whitespace-only Antigravity configs count as an empty config', async (t) => {
+  for (const content of ['', '  \n\t\n']) {
+    const { source, agyHome } = await makeFixture(t);
+    await writeFile(
+      join(source, 'config/pi/mcp.json'),
+      JSON.stringify({ mcpServers: { codegraph: { command: 'codegraph', args: ['serve', '--mcp'] } } }),
+    );
+    const mcpPath = join(agyHome, 'mcp_config.json');
+    await writeFile(mcpPath, content);
+    const state: State = { schema: 2, source, agents: ['agy'], agyHome };
+
+    const plan = await planAgyMcp(state, { log: () => {} });
+    assert.equal(plan.beforeText, content);
+    assert.deepEqual(
+      plan.operations.map((op) => [op.name, op.action]),
+      [['codegraph', 'add']],
+    );
+    await applyAgyMcp(state, { log: () => {}, warn: () => {} });
+
+    const written = JSON.parse(await readFile(mcpPath, 'utf8'));
+    assert.deepEqual(written.mcpServers, { codegraph: { command: 'codegraph', args: ['serve', '--mcp'] } });
+  }
+});

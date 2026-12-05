@@ -81,7 +81,7 @@ async function inspectConfig(
   const beforeText = await readFile(path, 'utf8');
   let parsed: unknown;
   try {
-    parsed = JSON.parse(beforeText);
+    parsed = beforeText.trim() === '' ? {} : JSON.parse(beforeText);
   } catch (error) {
     throw new Error(`Invalid JSON in ${path}: ${(error as Error).message}`);
   }
