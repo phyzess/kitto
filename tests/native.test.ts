@@ -3,7 +3,7 @@ import type { TestContext } from 'vitest';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, cpSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, cpSync, rmSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,6 +72,10 @@ test(
     const sourceHead = run('git', ['-C', source, 'rev-parse', 'HEAD']);
     for (const name of ['package.json', 'bin', 'lib', 'integration', 'CHANGELOG.md']) {
       cpSync(join(root, name), join(previous, name), { recursive: true, filter: (path: string) => !path.includes('__pycache__') });
+    }
+    const nodeModules = existsSync(join(root, 'node_modules')) ? join(root, 'node_modules') : join(root, '..', 'node_modules');
+    if (existsSync(nodeModules)) {
+      symlinkSync(nodeModules, join(previous, 'node_modules'), 'dir');
     }
     for (const name of ['package.json', 'integration/plugin.json']) {
       const data = json(join(previous, name));
