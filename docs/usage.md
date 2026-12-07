@@ -4,7 +4,7 @@
 
 ## 一次设置，自动发现之后新建的工作区
 
-先全局安装 `npm install -g @phyzess/kitto`，再在终端运行 `kitto setup`（已有源码时在源码根目录运行 `./setup.sh --source .`；本机已 setup 过则直接 `./setup.sh` 复用 state 中的配置源）。选择宿主、配置来源和可选依赖，在「工作区父目录」填入存放工作区的目录，例如 `/home/dsh/workspaces`。服务端和终端使用不同账号时，在向导中选择检测到的 DSH 系统服务。每个账号有自己的全局配置目录。要让终端和 DSH 服务读取同一份工作区文件，两边应使用相同的工作区绝对路径，并能读取其中的文件。`--dry-run` 只预览 Kitto setup 的计划，不写盘；旧版 Pi 的 `sync.sh` 预览路径已移除。
+全新机器用一行安装脚本 `curl -fsSL https://raw.githubusercontent.com/phyzess/kitto/main/install.sh | sh` 完成克隆、构建并直接进入 `kitto setup` 向导（源码 checkout 里在根目录运行 `./setup.sh --source .`；本机已 setup 过则直接 `./setup.sh` 复用 state 中的配置源）。选择宿主、配置来源和可选依赖，在「工作区父目录」填入存放工作区的目录，例如 `/home/dsh/workspaces`。服务端和终端使用不同账号时，在向导中选择检测到的 DSH 系统服务。每个账号有自己的全局配置目录。要让终端和 DSH 服务读取同一份工作区文件，两边应使用相同的工作区绝对路径，并能读取其中的文件。`--dry-run` 只预览 Kitto setup 的计划，不写盘；旧版 Pi 的 `sync.sh` 预览路径已移除。
 
 ```text
 /home/dsh/workspaces/
@@ -261,7 +261,7 @@ kitto update          # 预览：远端提交、runtime 与部署计划，不写
 kitto update --apply  # 拉取配置、刷新 runtime、部署
 ```
 
-需要同时升级 Kitto 本体时，先运行 `npm install -g @phyzess/kitto@latest`，再执行 `kitto update --apply`。
+`kitto update --apply` 同时升级配置源和本机 Kitto 程序：`bin/`、`lib/`、`integration/`、`package.json` 等源码路径的哈希变化时，按需 `npm ci`（仅依赖缺失或锁文件变化）并重建 runtime，再用两阶段 handoff 原子替换；只有配置或 skills 改动时完全跳过构建，旧 runtime 仍作为 `runtime.previous` 检查点。曾用 npm 全局安装过 Kitto 的老机器先执行一次 `npm uninstall -g @phyzess/kitto`，避免旧全局包覆盖 `~/.local/bin/kitto` 入口（`kitto status` 会报告 shadow）。设计见 [ADR 013](adr/013-git-first-self-updating-runtime.md)。
 
 `update` 默认只预览（`--check` 是同一预览的显式写法），不写任何文件；`--apply` 依次做三件事：
 
@@ -392,9 +392,8 @@ kitto maintain state-rollback --apply    # 把 state.json 写回 schema 1，并�
 
 `Release drift` 工作流在每次推送到 `main`、每天定时和手动触发时运行 `node scripts/check-release-drift.ts`：它取最新的正式 tag，与 `releases/latest` 对比，不一致就失败并提示用哪条命令补齐。手工发布或跳过 `gh` 那一步留下的缺口，最迟一天内会被它发现。
 
-需要让某台机器复现这一版时，可以把程序和配置都固定到该版本：
+需要让某台机器复现这一版时，程序和配置同源，固定 ref 即可（不再需要安装 npm 包）：
 
 ```bash
-npm install -g @phyzess/kitto@0.2.1
 kitto setup --ref v0.2.1
 ```
