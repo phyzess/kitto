@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Tests (`native`): symlink the workspace `node_modules` into the temporary `previous` package fixture in `tests/native.test.ts` so `installRuntime()` resolves runtime dependencies (`@clack/prompts`) during native upgrade/recovery checks.
 - Rules, Lints & Docs: replace restated agent-facing prose with executable checks (`no-node-test-import`, `no-ts-directives`, `no-debug-tags`, `no-hardcoded-host-arrays`, `scripts/check-docs-drift.ts`, `tests/vendored-skills.test.ts`, `npm run preflight`) and prune docs/skills that failed blinded 3-condition ablation.
 - Runtime & Distribution: switch to a Git-first self-updating global CLI (`lib/source-runtime.ts`, `install.sh`, ADR 013) so `kitto update --apply` incrementally rebuilds and atomically refreshes `$KITTO_HOME/runtime` via two-phase handoff when Kitto source code changes, `kitto status` reports `runtimeCommit` alignment and npm-global PATH shadowing, and `kitto versions` / `updateNotice` track Git commits instead of npm releases.
 
