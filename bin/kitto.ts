@@ -53,12 +53,13 @@ const help = `Kitto — portable personal agent configuration
   kitto recover [--apply]             Preview or restore the last working Kitto runtime
   kitto state-rollback [--apply]      Preview or roll back state.json from schema 2 to schema 1
   kitto maintain <operation> [flags]  Run any maintenance operation explicitly (same as top-level commands)
-  kitto hosts [--check|--apply] [--host NAME] [--version VERSION]
+  kitto hosts [--check|--apply] [--host NAME] [--version VERSION] [--manager npm|tarball]
                                       List selected host CLIs, their Kitto-validated baselines and the
-                                      exact native-manager command. --check (the default) is read-only;
+                                      exact install command. --check (the default) is read-only;
                                       --apply installs only the pinned target, never the latest release.
                                       --host limits this to one selected host; --version pins one host
-                                      to an exact version instead of its baseline.
+                                      to an exact version instead of its baseline. --manager picks the
+                                      install manager when the npm registry cannot serve the target.
   kitto worktree audit [--workspace PATH] [--json]
                               Inventory Git worktrees by estimated size, without writing or cleaning
   kitto worktree start|finish|apply ...

@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { loadKittoState } from './state-io.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hosts } from './host-pins.ts';
+import type { ManagerCommand, ManagerKind } from './host-manager.ts';
+import { isManagerKind, resolveHostManager } from './host-manager.ts';
 import { HOST_NAMES } from './hosts/registry.ts';
 import { kittoHome } from './kitto-home.ts';
 import { isDesktopProfile } from './dsh-profile.ts';
@@ -14,6 +16,7 @@ export interface HostsOptions {
   apply?: boolean;
   host?: HostName;
   version?: string;
+  manager?: ManagerKind;
 }
 
 type HostProbe = { status: 'missing' } | { status: 'unreadable'; detail: string } | { status: 'found'; current: string };
@@ -33,6 +36,9 @@ type ManagedRow = HostProbe & {
   package: string;
   baseline: string;
   target: string;
+  manager: ManagerKind;
+  alternate: ManagerCommand | null;
+  note: string | null;
   command: string[];
   action: RowAction;
 };
@@ -53,7 +59,7 @@ export function parseHostsArgs(args: string[] = []): HostsOptions {
     const arg = args[i];
     if (arg === '--check') options.check = true;
     else if (arg === '--apply') options.apply = true;
-    else if (arg === '--host' || arg === '--version') {
+    else if (arg === '--host' || arg === '--version' || arg === '--manager') {
       const value = args[i + 1];
       if (!value || value.startsWith('-')) throw new Error(`Missing value for ${arg}.`);
       options[arg.slice(2)] = value;
@@ -66,6 +72,9 @@ export function parseHostsArgs(args: string[] = []): HostsOptions {
   }
   if (options.version && !isExactPin(options.version)) {
     throw new Error(`--version must be one exact semantic version (got ${options.version}); dist-tags and ranges are refused.`);
+  }
+  if (options.manager && !isManagerKind(options.manager)) {
+    throw new Error(`--manager must be npm or tarball (got ${options.manager}).`);
   }
   delete options.check;
   return options as HostsOptions;
@@ -139,7 +148,7 @@ function buildRows(state: State, options: HostsOptions): HostRow[] {
       return { name, appManaged: true, package: hosts[name].package, baseline };
     }
     const target = pin || baseline;
-    const command = ['npm', 'install', '--global', `${hosts[name].package}@${target}`];
+    const resolved = resolveHostManager(name, hosts[name], target, options.manager);
     const probe = probeHost(name);
     let action: RowAction;
     if (probe.status !== 'found') action = probe.status === 'missing' ? 'install' : 'unreadable';
@@ -148,7 +157,18 @@ function buildRows(state: State, options: HostsOptions): HostRow[] {
       const order = compareVersions(probe.current, target);
       action = order !== null && order < 0 ? 'upgrade' : pin ? 'pin' : order === 0 ? 'same-build-precedence' : 'newer';
     }
-    return { name, package: hosts[name].package, baseline, target, command, ...probe, action };
+    return {
+      name,
+      package: hosts[name].package,
+      baseline,
+      target,
+      manager: resolved.kind,
+      alternate: resolved.alternate,
+      note: resolved.note,
+      command: resolved.command,
+      ...probe,
+      action,
+    };
   });
   return rows;
 }
@@ -193,7 +213,9 @@ function printRow(row: HostRow) {
   }
   const target = row.target === row.baseline ? row.target : `${row.target} (explicit pin; Kitto baseline ${row.baseline})`;
   console.log(`  ${row.name}: current ${currentLabel(row)}; Kitto baseline ${row.baseline}; target ${target}; ${actionLabel(row)}`);
-  console.log(`      native manager: ${row.command.join(' ')}`);
+  console.log(`      install command: ${row.command.join(' ')}`);
+  if (row.alternate) console.log(`      alternate ${row.alternate.kind} manager: ${row.alternate.command.join(' ')}`);
+  if (row.note) console.log(`      note: ${row.note}`);
   const warning = pinWarning(row);
   if (warning) console.log(warning);
 }
@@ -262,10 +284,19 @@ function applyRows(state: State, rows: HostRow[]) {
     );
     return;
   }
-  if (!npmAvailable()) {
+  for (const row of changes.filter((item) => item.manager === 'tarball')) {
+    if (!existsSync(row.command[1])) {
+      throw new Error(`${row.name}: the tarball updater is missing at ${row.command[1]}. Nothing was changed.`);
+    }
+  }
+  if (changes.some((row) => row.manager === 'npm') && !npmAvailable()) {
+    const fallback = changes.find((row) => row.manager === 'npm' && row.alternate)?.alternate;
     throw new Error(
-      'npm was not found on PATH. Host CLIs are upgraded only through the native npm global manager; ' +
-        "install Node.js/npm or use the host's native manager. Nothing was changed.",
+      'npm was not found on PATH. ' +
+        (fallback
+          ? `Retry with --manager ${fallback.kind}, or install Node.js/npm.`
+          : 'Install Node.js/npm or use the host native manager.') +
+        ' Nothing was changed.',
     );
   }
   const overridden = changes.filter((row) => row.target !== row.baseline);
@@ -274,7 +305,9 @@ function applyRows(state: State, rows: HostRow[]) {
       `Explicit pin overrides the Kitto-validated baseline for ${overridden.map((row) => `${row.name} (${row.baseline} -> ${row.target})`).join(', ')}; only the baseline is validated.`,
     );
   }
-  console.log('Installing pinned versions with the native npm global manager (no npx, no dist-tags):');
+  console.log(
+    `Installing pinned versions with the ${[...new Set(changes.map((row) => row.manager))].join(' + ')} manager (no npx, no dist-tags):`,
+  );
   const changed = [];
   const notChanged = [];
   let failure: { row: ManagedRow; error: unknown } | undefined;
@@ -282,14 +315,22 @@ function applyRows(state: State, rows: HostRow[]) {
     const row = changes[index];
     console.log(`  ${row.name}: current ${currentLabel(row)} -> ${row.target}`);
     console.log(`      ${row.command.join(' ')}`);
+    if (row.note) console.log(`      note: ${row.note}`);
+    if (row.manager === 'tarball' && row.status === 'found' && compareVersions(row.current, row.target) === 1) {
+      console.log(
+        row.name === 'pi'
+          ? '      note: this moves the host backwards; `pi update --rollback` restores the previous version.'
+          : '      note: this moves the host backwards; use the host rollback if it provides one.',
+      );
+    }
     try {
       runCommand(row.command);
       const verified = probeHost(row.name);
       if (verified.status !== 'found' || verified.current !== row.target) {
         throw new Error(
-          `npm finished, but the CLI reports ${
+          `${row.manager} finished, but the CLI reports ${
             verified.status === 'found' ? verified.current : verified.status === 'missing' ? 'not found' : `unreadable (${verified.detail})`
-          } ` + `instead of ${row.target}. Check PATH and the npm global prefix; Kitto wrote no state.`,
+          } ` + `instead of ${row.target}. Check the manager command and the install prefix; Kitto wrote no state.`,
         );
       }
       changed.push(row.name);

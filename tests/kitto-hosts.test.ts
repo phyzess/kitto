@@ -75,8 +75,9 @@ test('kitto hosts check reports selected versions and baselines without writes',
   );
   assert.match(
     result.stdout,
-    new RegExp(String.raw`native manager: npm install --global @earendil-works\/pi-coding-agent@${re(hosts.pi.version)}`),
+    new RegExp(String.raw`install command: npm install --global @earendil-works\/pi-coding-agent@${re(hosts.pi.version)}`),
   );
+  assert.match(result.stdout, /alternate tarball manager: bash .*\/\.local\/share\/pi\/upgrade\.sh --version /);
   assert.match(result.stdout, new RegExp(String.raw`codex: current ${re(hosts.codex.version)}; Kitto baseline ${re(hosts.codex.version)}`));
   assert.doesNotMatch(result.stdout, /dsh/);
   assert.equal(tools.installs().length, 0);
@@ -529,4 +530,48 @@ test('--require-baseline makes an untested host version fatal again', (t) => {
   assert.match(failed.stderr, new RegExp(String.raw`codex: 0\.167\.1 is older than the tested baseline ${re(hosts.codex.version)}`));
   assert.equal(existsSync(join(requireEnv(f.env, 'KITTO_HOME'), 'state.json')), false);
   assert.equal(existsSync(join(requireEnv(f.env, 'PI_CODING_AGENT_DIR'), 'AGENTS.md')), false);
+});
+
+test('kitto hosts --manager tarball delegates to the declared updater and falls back to npm elsewhere', (t) => {
+  const f = fixture(t);
+  good(f.cli('setup', '--agents', 'pi,codex', '--source', f.source));
+  const tools = hostsTools(f, { versions: { pi: '1.4.0', codex: '0.167.1' } });
+  const home = requireEnv(tools.env, 'HOME');
+  const updater = join(home, '.local/share/pi/upgrade.sh');
+
+  const missing = tools.run('hosts', '--manager', 'tarball', '--apply');
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /tarball updater is missing/);
+
+  const shim = join(f.temp, 'tarball-bin');
+  mkdirSync(shim, { recursive: true });
+  writeFileSync(join(shim, 'bash'), '#!/bin/sh\nexec /bin/bash "$@"\n', { mode: 0o755 });
+  tools.env.PATH = `${shim}:${tools.env.PATH ?? ''}`;
+  mkdirSync(join(home, '.local/share/pi'), { recursive: true });
+  writeFileSync(
+    updater,
+    [
+      '#!/bin/bash',
+      'set -eu',
+      `printf '{"command":"bash","args":["--version","%s"]}\\n' "$2" >> "$HOSTS_LOG"`,
+      `${JSON.stringify(process.execPath)} -e "const fs=require('node:fs');const p=process.env.HOSTS_VERSIONS;const d=JSON.parse(fs.readFileSync(p,'utf8'));d.installed={...(d.installed||{}),'@earendil-works/pi-coding-agent':process.argv[1]};fs.writeFileSync(p,JSON.stringify(d))" "$2"`,
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+
+  const result = tools.run('hosts', '--manager', 'tarball', '--apply');
+  good(result);
+  assert.match(result.stdout, /Installing pinned versions with the tarball \+ npm manager/);
+  assert.match(result.stdout, new RegExp(String.raw`verified pi ${re(hosts.pi.version)}`));
+  assert.match(result.stdout, /note: requested tarball, but codex declares no such manager; using npm/);
+  assert.deepEqual(tools.installs(), [{ command: 'npm', args: ['install', '--global', `@openai/codex@${hosts.codex.version}`] }]);
+  assert.deepEqual(
+    tools.calls().filter((call) => call.command === 'bash'),
+    [{ command: 'bash', args: ['--version', hosts.pi.version] }],
+  );
+
+  const bad = tools.run('hosts', '--manager', 'brew');
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /--manager must be npm or tarball/);
 });
