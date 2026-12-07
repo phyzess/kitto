@@ -10,7 +10,6 @@ files:
   - integration/**/*.ts
 ignores:
   - lib/worktree-audit.ts
-  - scripts/release.ts
 rule:
   all:
     - any:

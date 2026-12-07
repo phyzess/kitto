@@ -52,6 +52,24 @@ test('path string equality and regex parsing of YAML or TOML are rejected', () =
   }
 });
 
+test('node:test imports, ts directives, and debug tags are rejected', () => {
+  const root = fixture({
+    'debug.ts': ['export const log = () => console.log("[DEBUG-123] temp");', '// @ts-ignore', 'export const x = 1;', ''].join('\n'),
+  });
+  mkdirSync(join(root, 'tests'));
+  writeFileSync(join(root, 'tests', 'bad.test.ts'), "import { test } from 'node:test';\ntest('x', () => {});\n");
+  try {
+    const result = scan(root);
+    assert.notEqual(result.status, 0);
+    const output = result.stdout + result.stderr;
+    assert.match(output, /no-node-test-import/);
+    assert.match(output, /no-ts-directives/);
+    assert.match(output, /no-debug-tags/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('the symlink-rejection idiom and neutral code pass', () => {
   const root = fixture({
     'good.ts': [

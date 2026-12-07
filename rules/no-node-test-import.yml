@@ -1,0 +1,10 @@
+id: no-node-test-import
+language: TypeScript
+severity: error
+message: Write tests with vitest (import { test } from 'vitest'), not node:test.
+files:
+  - tests/**/*.ts
+rule:
+  any:
+    - pattern: import $$$ from 'node:test'
+    - pattern: import $$$ from "node:test"

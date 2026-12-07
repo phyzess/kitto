@@ -1,0 +1,15 @@
+id: no-debug-tags
+language: TypeScript
+severity: error
+message: Remove temporary [DEBUG-...] instrumentation before committing.
+files:
+  - lib/**/*.ts
+  - bin/**
+  - scripts/**/*.ts
+  - integration/**/*.ts
+rule:
+  any:
+    - kind: string
+      regex: '\[DEBUG-'
+    - kind: template_string
+      regex: '\[DEBUG-'

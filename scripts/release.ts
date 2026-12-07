@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sameLocation } from '../lib/paths.ts';
 import { newerStable } from '../lib/update-notice.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -291,7 +292,7 @@ function release(version: string, publish: boolean, reverify: boolean): void {
 
 function invokedDirectly() {
   try {
-    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+    return Boolean(process.argv[1]) && sameLocation(process.argv[1], fileURLToPath(import.meta.url));
   } catch {
     return false;
   }

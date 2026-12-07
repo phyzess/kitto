@@ -1,0 +1,14 @@
+id: no-ts-directives
+language: TypeScript
+severity: error
+message: Do not add @ts-check, @ts-nocheck, @ts-expect-error, or @ts-ignore directives.
+files:
+  - lib/**/*.ts
+  - bin/**
+  - scripts/**/*.ts
+  - integration/**/*.ts
+  - skills/**/*.ts
+  - tests/**/*.ts
+rule:
+  kind: comment
+  regex: '@ts-(check|nocheck|expect-error|ignore)\b'

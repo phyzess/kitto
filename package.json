@@ -24,6 +24,8 @@
   "scripts": {
     "check:test-wiring": "node scripts/check-test-wiring.ts",
     "lint:invariants": "node scripts/check-invariants.ts",
+    "lint:docs": "node scripts/check-docs-drift.ts",
+    "preflight": "npm run lint:versions && npm run check:test-wiring && npm run lint:invariants && npm run lint:docs && npm run check && npm run build && npm test",
     "typecheck": "vp check --no-fmt --no-lint",
     "check": "vp check",
     "fmt": "vp fmt --write .",
