@@ -52,9 +52,14 @@ test('path string equality and regex parsing of YAML or TOML are rejected', () =
   }
 });
 
-test('node:test imports, ts directives, and debug tags are rejected', () => {
+test('node:test imports, ts directives, debug tags, and hardcoded host arrays are rejected', () => {
   const root = fixture({
-    'debug.ts': ['export const log = () => console.log("[DEBUG-123] temp");', '// @ts-ignore', 'export const x = 1;', ''].join('\n'),
+    'debug.ts': [
+      'export const log = () => console.log("[DEBUG-123] temp");',
+      '// @ts-ignore',
+      "export const allHosts = ['pi', 'codex', 'dsh', 'agy'];",
+      '',
+    ].join('\n'),
   });
   mkdirSync(join(root, 'tests'));
   writeFileSync(join(root, 'tests', 'bad.test.ts'), "import { test } from 'node:test';\ntest('x', () => {});\n");
@@ -65,6 +70,7 @@ test('node:test imports, ts directives, and debug tags are rejected', () => {
     assert.match(output, /no-node-test-import/);
     assert.match(output, /no-ts-directives/);
     assert.match(output, /no-debug-tags/);
+    assert.match(output, /no-hardcoded-host-arrays/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

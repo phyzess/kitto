@@ -6,7 +6,12 @@ import { hosts, pnpmVersion, routingHostVersion } from '../lib/host-pins.ts';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const scanned = ['lib', 'integration', 'bin', 'scripts', '.github'];
 const allowedFiles = new Set(['lib/host-pins.ts']);
-const docs = ['docs/usage.md', 'docs/model-routing.md'];
+const docsDir = join(root, 'docs');
+const docs = statSync(docsDir, { throwIfNoEntry: false })?.isDirectory()
+  ? readdirSync(docsDir)
+      .filter((entry) => entry.endsWith('.md'))
+      .map((entry) => `docs/${entry}`)
+  : [];
 
 const pinned = new Map<string, string>([
   ...Object.entries(hosts).map(([name, host]): [string, string] => [`hosts.${name}.version`, host.version]),

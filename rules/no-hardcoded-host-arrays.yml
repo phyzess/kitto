@@ -1,0 +1,19 @@
+id: no-hardcoded-host-arrays
+language: TypeScript
+severity: error
+message: Do not hardcode host name arrays; import HOST_NAMES or HOST_SPECS from lib/hosts/registry.ts.
+files:
+  - lib/**/*.ts
+  - bin/**
+  - scripts/**/*.ts
+ignores:
+  - lib/hosts/registry.ts
+  - lib/host-pins.ts
+rule:
+  any:
+    - pattern: "['pi', 'codex', $$$]"
+    - pattern: '["pi", "codex", $$$]'
+    - pattern: "['codex', 'pi', $$$]"
+    - pattern: '["codex", "pi", $$$]'
+    - pattern: "['pi', 'codex', 'dsh', $$$]"
+    - pattern: '["pi", "codex", "dsh", $$$]'
