@@ -196,19 +196,21 @@ test('self-update notice is rate-limited, ignores prereleases, and tolerates off
   assert.equal(newerStable('0.2.0-rc.1', '0.1.0'), false);
   assert.equal(newerStable('0.1.0', '0.1.0-dev.0'), true);
   assert.equal(newerStable('0.1.0', '0.2.0'), false);
+  mkdirSync(cache, { recursive: true });
+  writeFileSync(join(cache, 'state.json'), JSON.stringify({ source: f.source }));
   let calls = 0;
-  const fetcher = async () => {
+  const checkGit = () => {
     calls++;
-    return new Response(JSON.stringify({ version: '0.2.0' }));
+    return { local: 'aaaaaaa1111111', remote: 'bbbbbbb2222222' };
   };
-  const notice = await updateNotice(cache, '0.1.0', { fetcher, now: 100 });
+  const notice = await updateNotice(cache, { checkGit, now: 100 });
   assert.ok(notice);
-  assert.match(notice, /0.2.0/);
-  assert.equal(await updateNotice(cache, '0.1.0', { fetcher, now: 200 }), undefined);
+  assert.match(notice, /aaaaaaa -> bbbbbbb/);
+  assert.equal(await updateNotice(cache, { checkGit, now: 200 }), undefined);
   assert.equal(calls, 1);
   assert.equal(
-    await updateNotice(cache, '0.1.0', {
-      fetcher: async () => {
+    await updateNotice(cache, {
+      checkGit: () => {
         throw new Error('offline');
       },
       now: 86_400_101,
@@ -221,15 +223,16 @@ test('self-update notice recovers from a null cache file', async (t) => {
   const f = fixture(t),
     cache = join(f.home, 'notice-null');
   mkdirSync(cache, { recursive: true });
+  writeFileSync(join(cache, 'state.json'), JSON.stringify({ source: f.source }));
   writeFileSync(join(cache, 'update-check.json'), 'null');
   let calls = 0;
-  const fetcher = async () => {
+  const checkGit = () => {
     calls++;
-    return new Response(JSON.stringify({ version: '0.2.0' }));
+    return { local: 'aaaaaaa1111111', remote: 'bbbbbbb2222222' };
   };
-  const notice = await updateNotice(cache, '0.1.0', { fetcher, now: 100 });
+  const notice = await updateNotice(cache, { checkGit, now: 100 });
   assert.ok(notice);
-  assert.match(notice, /0.2.0/);
+  assert.match(notice, /aaaaaaa -> bbbbbbb/);
   assert.equal(calls, 1);
 });
 

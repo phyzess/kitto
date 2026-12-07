@@ -3,7 +3,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile, realpath 
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { dependencyPlan, installDependencies } from './dependencies.ts';
+import { dependencyPlan, executable, installDependencies } from './dependencies.ts';
 import { sameLocation } from './paths.ts';
 import { reportCodeGraphIndexes } from './codegraph.ts';
 import { sourceServers as codexMcpSource } from './codex-mcp.ts';
@@ -23,6 +23,7 @@ import { allowStaleLockBreak, locked } from './locks.ts';
 import { available, GIT_NETWORK_TIMEOUT_MS, git, run } from './process.ts';
 import { adapterFor, connectNative } from './hosts/index.ts';
 import { configurationPlan, deploy, sourceRevision } from './kitto-sync.ts';
+import { SELF_UPDATE_HANDOFF_ENV, buildSourceRuntime, planSourceRuntimeBuild, type SourceRuntimePlan } from './source-runtime.ts';
 import {
   applyLauncherRemoval,
   cliEntryStatus,
@@ -323,17 +324,35 @@ async function remove(state: State, apply: boolean): Promise<void> {
   await saveKittoState(home, state);
 }
 
-async function refreshRuntime(state: State, apply: boolean): Promise<RuntimeRecord | undefined> {
+async function refreshRuntime(
+  state: State,
+  apply: boolean,
+  sourcePlan?: SourceRuntimePlan,
+  remoteAhead = false,
+): Promise<RuntimeRecord | undefined> {
   const home = kittoHome(),
     runtime = join(home, 'runtime');
   const fromInstalledRuntime = sameLocation(packageRoot, runtime);
   const current = state.version;
   if (!apply) {
-    if (fromInstalledRuntime)
-      console.log(
-        `Runtime: ${current} (this entry runs from the installed copy; run update with the intended Kitto package to replace it).`,
-      );
-    else {
+    if (fromInstalledRuntime) {
+      if (sourcePlan?.isKittoSource) {
+        if (sourcePlan.needsRefresh) {
+          const steps = [sourcePlan.needsInstall ? 'npm ci' : null, sourcePlan.needsBuild ? 'build' : null, 'refresh runtime']
+            .filter(Boolean)
+            .join(' + ');
+          console.log(`Runtime: ${current} -> source build (${steps}).`);
+        } else if (remoteAhead) {
+          console.log(`Runtime: ${current} (source checkout will be checked and rebuilt if code changed after fast-forward).`);
+        } else {
+          console.log(`Runtime: ${current} (source code unchanged; build skipped).`);
+        }
+      } else {
+        console.log(
+          `Runtime: ${current} (this entry runs from the installed copy; run update with the intended Kitto package to replace it).`,
+        );
+      }
+    } else {
       const next = (await json(join(packageRoot, 'package.json'))).version;
       console.log(
         next === current
@@ -344,9 +363,13 @@ async function refreshRuntime(state: State, apply: boolean): Promise<RuntimeReco
     return undefined;
   }
   if (fromInstalledRuntime) {
-    console.log(
-      `Runtime: ${current} (the installed maintenance runner cannot replace itself; run update with the intended Kitto package to refresh the code copy).`,
-    );
+    if (sourcePlan?.isKittoSource && !sourcePlan.needsRefresh) {
+      console.log(`Runtime: ${current} (source code unchanged; build skipped).`);
+    } else {
+      console.log(
+        `Runtime: ${current} (the installed maintenance runner cannot replace itself; run update with the intended Kitto package to refresh the code copy).`,
+      );
+    }
     return undefined;
   }
   const installed = await installRuntime(home, state, stateHome(state, 'agentsHome'));
@@ -361,10 +384,18 @@ async function refreshRuntime(state: State, apply: boolean): Promise<RuntimeReco
   return pending;
 }
 
-async function finalizeRuntime(state: State, pending: RuntimeRecord | undefined): Promise<void> {
+async function finalizeRuntime(state: State, pending: RuntimeRecord | undefined, sourcePlan?: SourceRuntimePlan): Promise<void> {
   if (!pending) return;
   state.version = pending.version;
   state.runtimeHash = pending.hash;
+  if (sourcePlan?.isKittoSource) {
+    state.runtimeCommit = sourceRevision(state.source).commit;
+    if (sourcePlan.sourceCodeHash) {
+      state.runtimeSourceHash = sourcePlan.sourceCodeHash;
+      state.sourceBuildHash = sourcePlan.sourceCodeHash;
+    }
+    if (sourcePlan.lockHash) state.sourceLockHash = sourcePlan.lockHash;
+  }
   delete state.pendingRuntime;
   await saveKittoState(kittoHome(), state);
 }
@@ -450,7 +481,7 @@ async function backfillSource(state: State): Promise<void> {
   );
 }
 
-async function updateSource(state: State, apply: boolean): Promise<boolean> {
+async function updateSource(state: State, apply: boolean): Promise<{ updated: boolean; remoteAhead: boolean }> {
   if (!(await present(state.source))) {
     if (!state.sourceUrl) throw restoreError(state, 'The Kitto configuration checkout is missing and no source URL was recorded.');
     if (state.deployed?.detached)
@@ -465,7 +496,7 @@ async function updateSource(state: State, apply: boolean): Promise<boolean> {
     console.log(
       `Restore configuration checkout from ${redactUrl(state.sourceUrl)}${state.sourceRef ? ` (${state.sourceRef})` : ' (remote default branch)'}: ${state.source}`,
     );
-    if (!apply) return false;
+    if (!apply) return { updated: false, remoteAhead: false };
     await cloneSource(kittoHome(), state.source, state.sourceUrl, state.sourceRef ?? undefined);
   }
   if (sourceRevision(state.source).detached) {
@@ -488,7 +519,7 @@ async function updateSource(state: State, apply: boolean): Promise<boolean> {
     console.log(
       `Configuration ${branch}: local ${before.slice(0, 7)}; remote ${head ? head.slice(0, 7) : '(no matching ref)'} (not fetched).`,
     );
-    return false;
+    return { updated: false, remoteAhead: Boolean(head && head !== before) };
   }
   git(state.source, ['fetch', remote]);
   const isAncestor = (earlier: string, later: string) =>
@@ -507,16 +538,20 @@ async function updateSource(state: State, apply: boolean): Promise<boolean> {
       : `Configuration ${branch} fast-forwarded ${before.slice(0, 7)} -> ${after.slice(0, 7)}.`,
   );
   await validateSource(state);
-  return true;
+  return { updated: true, remoteAhead: after !== before };
 }
 
 export async function update(args: string[] = []): Promise<void> {
   if (args.includes('--check') && args.includes('--apply')) throw new Error('Choose either --check or --apply for update.');
   if (args.includes('--include-private') && args.includes('--no-include-private'))
     throw new Error('Choose either --include-private or --no-include-private for update.');
-  const unknown = args.filter((flag: string) => !['--check', '--apply', '--include-private', '--no-include-private'].includes(flag));
+  const allowedFlags = ['--check', '--apply', '--include-private', '--no-include-private', '--rebuild', '--skip-pull'];
+  const unknown = args.filter((flag: string) => !allowedFlags.includes(flag));
   if (unknown.length) throw new Error(`Unknown update option: ${unknown[0]}. Read the Kitto skill.`);
   const apply = args.includes('--apply');
+  const forceRebuild = args.includes('--rebuild');
+  const skipPull = args.includes('--skip-pull');
+  const isHandoff = process.env[SELF_UPDATE_HANDOFF_ENV] === '1';
   const includePrivate = args.includes('--include-private') ? true : args.includes('--no-include-private') ? false : undefined;
   const home = kittoHome();
   const state = await loadKittoState(home, { dryRun: true }).catch((error: NodeJS.ErrnoException): null => {
@@ -528,26 +563,40 @@ export async function update(args: string[] = []): Promise<void> {
     throw new Error('Kitto is detached or removal is incomplete. Use setup to reconnect, or finish remove.');
   console.log(`Kitto ${state.version} update${apply ? '' : ' preview (no writes)'}.`);
   hostCliVersions(state);
+  let handoffEntry: string | undefined;
   const work = async () => {
     if (includePrivate !== undefined) state.includePrivate = includePrivate;
     await backfillSource(state);
-    const updated = await updateSource(state, apply);
+    const sourceResult =
+      skipPull && apply ? (await validateSource(state), { updated: true, remoteAhead: false }) : await updateSource(state, apply);
     if (apply) await loadKittoState(home);
-    if (!updated) {
+    if (!sourceResult.updated) {
+      let sourcePlan: SourceRuntimePlan | undefined;
       if (await present(state.source)) {
         await syncSourceLocation(state, false);
         const plan = await configurationPlan(state);
         await deploy(state, false, plan);
+        sourcePlan = await planSourceRuntimeBuild(state, { forceRebuild });
       }
-      await refreshRuntime(state, false);
+      await refreshRuntime(state, false, sourcePlan, sourceResult.remoteAhead);
       console.log(
         'Preview only: restore the checkout if missing, fetch and fast-forward the source branch, refresh the Kitto runtime copy, then deploy configuration, skills and MCP. No writes.',
       );
       return;
     }
+    const sourcePlan = await planSourceRuntimeBuild(state, { forceRebuild });
+    const fromInstalledRuntime = sameLocation(packageRoot, join(home, 'runtime'));
+    if (fromInstalledRuntime && !isHandoff && sourcePlan.isKittoSource && sourcePlan.needsRefresh) {
+      const builtEntry = buildSourceRuntime(state.source, sourcePlan, state.toolNode?.path);
+      if (sourcePlan.lockHash) state.sourceLockHash = sourcePlan.lockHash;
+      if (sourcePlan.sourceCodeHash) state.sourceBuildHash = sourcePlan.sourceCodeHash;
+      await saveKittoState(home, state);
+      handoffEntry = builtEntry;
+      return;
+    }
     await syncSourceLocation(state, true);
     const plan = await configurationPlan(state);
-    const pending = await refreshRuntime(state, true);
+    const pending = await refreshRuntime(state, true, sourcePlan);
     try {
       await deploy(state, true, plan);
     } catch (error) {
@@ -558,13 +607,27 @@ export async function update(args: string[] = []): Promise<void> {
         );
       throw error;
     }
-    await finalizeRuntime(state, pending);
-    console.log(
-      `Kitto update complete: runtime ${state.version}, configuration ${sourceRevision(state.source).commit.slice(0, 7)}. Restart native hosts to load new plugin code.`,
-    );
+    await finalizeRuntime(state, pending, sourcePlan);
+    const commit = sourceRevision(state.source).commit.slice(0, 7);
+    const runtimeLabel = state.runtimeCommit ? `${state.version} (${state.runtimeCommit.slice(0, 7)})` : state.version;
+    console.log(`Kitto update complete: runtime ${runtimeLabel}, configuration ${commit}. Restart native hosts to load new plugin code.`);
   };
   if (apply) await locked(home, work);
   else await work();
+  if (handoffEntry) {
+    const nodeBin = state.toolNode?.path && existsSync(state.toolNode.path) ? state.toolNode.path : process.execPath;
+    const forwardArgs = ['update', '--apply', '--skip-pull'];
+    if (includePrivate === true) forwardArgs.push('--include-private');
+    else if (includePrivate === false) forwardArgs.push('--no-include-private');
+    const result = spawnSync(nodeBin, [handoffEntry, ...forwardArgs], {
+      stdio: 'inherit',
+      env: { ...process.env, [SELF_UPDATE_HANDOFF_ENV]: '1' },
+    });
+    if (result.error) throw result.error;
+    if ((result.status ?? 1) !== 0) {
+      throw new Error(`Self-update handoff failed with exit code ${result.status ?? 1}.`);
+    }
+  }
 }
 
 const bootstrapMarker = (source: string) => join(source, '.git', 'kitto-bootstrap.json');
@@ -773,8 +836,17 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
       await atomicJson(bootstrapMarker(source), { ...(await json(bootstrapMarker(source)).catch(() => ({}))), ref: options.ref });
     }
     await validateSource(state);
+    const sourcePlan = await planSourceRuntimeBuild(state);
     const plan = await configurationPlan(state);
     await installRuntime(home, old, stateHome(state, 'agentsHome'));
+    if (sourcePlan.isKittoSource) {
+      state.runtimeCommit = sourceRevision(state.source).commit;
+      if (sourcePlan.sourceCodeHash) {
+        state.runtimeSourceHash = sourcePlan.sourceCodeHash;
+        state.sourceBuildHash = sourcePlan.sourceCodeHash;
+      }
+      if (sourcePlan.lockHash) state.sourceLockHash = sourcePlan.lockHash;
+    }
     await saveKittoState(home, state);
     await deploy(state, true, plan);
   });
@@ -817,7 +889,7 @@ export async function maintain(args: string[]): Promise<void> {
     status: [],
     versions: ['--online'],
     sync: ['--apply'],
-    update: ['--check', '--apply', '--include-private', '--no-include-private'],
+    update: ['--check', '--apply', '--include-private', '--no-include-private', '--rebuild', '--skip-pull'],
     export: ['--apply'],
     deps: ['--apply'],
     recover: ['--apply'],
@@ -860,9 +932,24 @@ export async function maintain(args: string[]): Promise<void> {
     const toolStatus = await toolNodeStatus(state);
     console.log(`tool-node ${toolStatus.state}: ${toolStatus.target}`);
     if (toolStatus.remediation) console.log(`tool-node remediation: ${toolStatus.remediation}`);
-    for (const cli of await cliEntryStatus(state)) {
+    const cliEntries = await cliEntryStatus(state);
+    for (const cli of cliEntries) {
       console.log(`cli ${cli.state}: ${cli.target} (${cli.onPath ? 'on PATH' : 'not on PATH'})`);
       if (cli.remediation) console.log(`cli remediation: ${cli.remediation}`);
+    }
+    const resolvedKitto = executable('kitto');
+    const managedTargets = cliEntries.filter((entry) => entry.state === 'ready').map((entry) => entry.target);
+    if (resolvedKitto && managedTargets.length > 0 && !managedTargets.some((target) => sameLocation(resolvedKitto, target))) {
+      console.log(
+        `cli shadow warning: PATH resolves kitto to ${resolvedKitto} instead of ${managedTargets[0]}. Run \`npm uninstall -g @phyzess/kitto\` if a legacy npm global install is shadowing Kitto.`,
+      );
+    }
+    const currentSourceCommit = sourceRevision(state.source).commit;
+    if (state.runtimeCommit) {
+      const aligned = state.runtimeCommit === currentSourceCommit;
+      console.log(
+        `runtime commit: ${state.runtimeCommit.slice(0, 7)} (${aligned ? 'matches source' : `source is ${currentSourceCommit.slice(0, 7)}; run kitto update --apply`})`,
+      );
     }
     const pathNode = pathNodeVersion();
     if (pathNode && !meetsBaseline(pathNode, engineFloor()))

@@ -39,10 +39,11 @@ const help = `Kitto — portable personal agent configuration
                                Collect authorized read-only Go metadata; never dispatches
   kitto setup --break-lock            Continue after a provably abandoned lock (setup/update)
   kitto setup --recover [--dry-run]   Restore the last working Kitto code
-  kitto update [--check|--apply] [--include-private|--no-include-private]
+  kitto update [--check|--apply] [--rebuild] [--include-private|--no-include-private]
                                       Preview (the default; --check makes it explicit) or apply:
-                                      fetch and fast-forward the configuration source, refresh the
-                                      installed runtime copy, then deploy configuration, skills and MCP
+                                      fetch and fast-forward the source branch, rebuild and refresh
+                                      the installed runtime copy when Kitto source code changed,
+                                      then deploy configuration, skills and MCP
   kitto status                        Show deployed state, kitto-node launcher health and CodeGraph indexes
   kitto sync [--apply]                Preview or apply local configuration, skills and MCP deployment
   kitto deps [--apply]                Check or install missing skill and MCP executables

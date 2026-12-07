@@ -1,5 +1,6 @@
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 export function newerStable(candidate: string, current: string): boolean {
   if (!/^\d+\.\d+\.\d+$/.test(candidate) || !/^\d+\.\d+\.\d+(?:-[\w.]+)?$/.test(current)) return false;
@@ -9,10 +10,34 @@ export function newerStable(candidate: string, current: string): boolean {
   return current.includes('-');
 }
 
+export interface GitHeadInfo {
+  local: string;
+  remote: string;
+}
+
+function defaultGitHeadCheck(source: string): GitHeadInfo | undefined {
+  const runGit = (args: string[]): string | undefined => {
+    const result = spawnSync('git', ['-C', source, ...args], { encoding: 'utf8', timeout: 2000 });
+    return result.status === 0 ? result.stdout.trim() : undefined;
+  };
+  const local = runGit(['rev-parse', 'HEAD']);
+  const branch = runGit(['symbolic-ref', '--short', 'HEAD']);
+  if (!local || !branch) return undefined;
+  const remote = runGit(['config', `branch.${branch}.remote`]);
+  const ref = runGit(['config', `branch.${branch}.merge`]);
+  if (!remote || !ref || remote === '.') return undefined;
+  const line = runGit(['ls-remote', remote, ref]);
+  const remoteHead = line?.split('\n')[0]?.split(/\s+/)[0];
+  if (!remoteHead) return undefined;
+  return { local, remote: remoteHead };
+}
+
 export async function updateNotice(
   home: string,
-  current: string,
-  { fetcher = fetch, now = Date.now() }: { fetcher?: typeof fetch; now?: number } = {},
+  {
+    checkGit = defaultGitHeadCheck,
+    now = Date.now(),
+  }: { checkGit?: (source: string) => GitHeadInfo | undefined | Promise<GitHeadInfo | undefined>; now?: number } = {},
 ): Promise<string | undefined> {
   try {
     const path = join(home, 'update-check.json');
@@ -23,11 +48,12 @@ export async function updateNotice(
     } catch {}
     const checkedAt = cache.checkedAt;
     if (typeof checkedAt === 'number' && Number.isFinite(checkedAt) && now - checkedAt < 86_400_000 && now >= checkedAt) return;
+    const state = JSON.parse(await readFile(join(home, 'state.json'), 'utf8')) as { source?: string };
+    if (!state?.source) return;
     await mkdir(home, { recursive: true });
     await writeFile(path, JSON.stringify({ checkedAt: now }), { mode: 0o600 });
-    const result = await fetcher('https://registry.npmjs.org/@phyzess%2fkitto/latest', { signal: AbortSignal.timeout(2000) });
-    if (!result.ok) return;
-    const metadata = await result.json();
-    if (newerStable(metadata.version, current)) return `Kitto ${metadata.version} is available. Ask the Kitto skill to review the update.`;
+    const heads = await checkGit(state.source);
+    if (!heads || heads.local === heads.remote) return;
+    return `Kitto update available (${heads.local.slice(0, 7)} -> ${heads.remote.slice(0, 7)}). Run \`kitto update --apply\`.`;
   } catch {}
 }

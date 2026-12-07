@@ -22,26 +22,34 @@ Kitto 把一套统一的工作规则、确定性 skills 和自适应模型路由
 ### 1. 安装与首次配置
 
 ```bash
-npm install -g @phyzess/kitto
-kitto setup
+curl -fsSL https://raw.githubusercontent.com/phyzess/kitto/main/install.sh | sh
 ```
 
-按向导提示操作：用 ↑↓ 移动、空格勾选宿主（Pi / Codex / DSH）、Enter 确认。
+或手动克隆后安装：
+
+```bash
+git clone https://github.com/phyzess/kitto.git ~/.local/share/kitto/config
+~/.local/share/kitto/config/setup.sh
+```
+
+`setup.sh` 会自动构建 runtime 并把全局命令 `kitto` 部署到 `~/.local/bin/kitto`（以及 `~/.agents/bin/kitto`），**不再需要 `npm install -g @phyzess/kitto`**。如果旧机器曾装过 npm 全局包，执行一次 `npm uninstall -g @phyzess/kitto` 即可避免覆盖全局入口。
+
+按向导提示操作：用 ↑↓ 移动、空格勾选宿主（Pi / Codex / DSH / Agy）、Enter 确认。
 
 - **配置来源**：选「使用默认 Kitto 配置」即可部署本仓库的规则、skills 和原生集成；已有自己的配置仓库时填 Git URL 或本地路径。
-- **从源码安装**：已有源码时在根目录运行 `./setup.sh --source .`；已完成过 setup 的机器直接 `./setup.sh` 会复用 `state.json` 中记录的配置源。
+- **从本地开发仓库试跑**：已有源码 checkout 时在根目录运行 `./setup.sh` 即可本地构建并刷新 runtime（首次无 state 时用 `./setup.sh --source .`）。
 - **首次生效注意**：Codex 需在 `/hooks` 中信任 Kitto 的 SessionStart hook；正在运行的 DSH 非 Desktop 服务需重启对应 profile；宿主登录与私有 MCP 凭据由本机账号自行管理。
 
 ### 2. 跨机器同步与升级 Kitto
 
-在配置仓库修改、提交并推送后，到另一台机器执行：
+在仓库修改配置、skills 或 Kitto 代码本身，提交并 `git push` 后，到另一台机器只需执行一条命令：
 
 ```bash
 kitto update          # 预览变更，不写入
-kitto update --apply  # 拉取配置、刷新 runtime 并部署
+kitto update --apply  # 拉取 Git、按需增量构建并刷新 runtime，再部署规则、skills 与 MCP
 ```
 
-升级 Kitto 本体时，先用 npm 升级全局包再刷新部署：`npm install -g @phyzess/kitto@latest && kitto update --apply`。也可以在 agent 会话里直接说「用 Kitto 检查并同步配置」。
+只改了规则或 skills 时会自动跳过构建；改了 `bin/`、`lib/` 或 `integration/` 时会自动增量构建 `dist/` 并原位原子切换 `$KITTO_HOME/runtime`（保留 `runtime.previous` 回滚检查点）。需要强制重建时可加 `--rebuild`。也可以在 agent 会话里直接说「用 Kitto 检查并同步配置」。
 
 ### 3. 升级宿主 CLI（显式、只升到基线）
 

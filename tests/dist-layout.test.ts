@@ -67,7 +67,8 @@ test('package-root-relative assumptions hold in dist', options, () => {
   ]) {
     assert.match(read(path), /new URL\(["']\.\.\/["'], import\.meta\.url\)/u, path);
   }
-  assert.match(read('integration/pi.mjs'), /new URL\(["']\.\.\/package\.json["'], import\.meta\.url\)/u);
+  assert.match(read('lib/kitto-home.mjs'), /new URL\(["']\.\.\/package\.json["'], import\.meta\.url\)/u);
+  assert.match(read('integration/pi.mjs'), /\.\.\/lib\/kitto-home\.mjs/u);
   assert.match(read('integration/dsh.mjs'), /new URL\(["']\.\/skills\/kitto\/SKILL\.md["'], import\.meta\.url\)/u);
   for (const name of ['paths', 'codegraph', 'dsh-profile']) assert.equal(existsSync(join(dist, 'lib', `${name}.mjs`)), true, name);
   for (const dir of ['scoped-codex', 'scoped-dsh', 'scoped-pi', 'scoped-agy'])

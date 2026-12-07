@@ -1,5 +1,9 @@
 # Kitto
 
+## Unreleased
+
+- Runtime & Distribution: switch to a Git-first self-updating global CLI (`lib/source-runtime.ts`, `install.sh`, [ADR 013](docs/adr/013-git-first-self-updating-runtime.md)) so `kitto update --apply` incrementally rebuilds and atomically refreshes `$KITTO_HOME/runtime` via two-phase handoff when Kitto source code changes, `kitto status` reports `runtimeCommit` alignment and npm-global PATH shadowing, and `kitto versions` / `updateNotice` track Git commits instead of npm releases.
+
 ## 0.12.1
 
 - Hosts (`agy`): treat an empty or whitespace-only `$AGY_HOME/mcp_config.json` as an empty config, so `kitto update` no longer aborts with `Invalid JSON` when Antigravity left a zero-byte file behind.

@@ -146,6 +146,17 @@ async function upstream(kind: string, name: string): Promise<Record<string, unkn
   }
 }
 
+function gitUpstream(source: string): Record<string, unknown> {
+  const branch = query('git', ['-C', source, 'symbolic-ref', '--short', 'HEAD']);
+  if (!branch) return { source: 'git', error: 'detached HEAD' };
+  const remote = query('git', ['-C', source, 'config', `branch.${branch}.remote`]);
+  const ref = query('git', ['-C', source, 'config', `branch.${branch}.merge`]);
+  if (!remote || !ref || remote === '.') return { source: 'git', branch, error: 'no remote tracking branch' };
+  const output = query('git', ['-C', source, 'ls-remote', remote, ref]);
+  const commit = output?.split('\n')[0]?.split(/\s+/)[0] || null;
+  return commit ? { source: 'git', branch, commit } : { source: 'git', branch, error: 'remote ref unavailable' };
+}
+
 export async function versionReport(
   state: State,
   hosts: Record<HostName, HostPin>,
@@ -153,7 +164,17 @@ export async function versionReport(
   online: boolean,
   hashTree: (path: string, flag?: boolean) => Promise<string>,
 ): Promise<{ checkedAt: string; online: boolean; components: VersionRow[] }> {
-  const rows: VersionRow[] = [{ kind: 'npm', owner: 'kitto', name: '@phyzess/kitto', installed: state.version }];
+  const revision = query('git', ['-C', state.source, 'rev-parse', 'HEAD']);
+  const rows: VersionRow[] = [
+    {
+      kind: 'git',
+      owner: 'kitto',
+      name: '@phyzess/kitto',
+      installed: state.version,
+      commit: state.runtimeCommit ?? null,
+      sourceCommit: revision,
+    },
+  ];
   for (const name of state.agents) {
     rows.push({
       kind: 'npm',
@@ -171,7 +192,6 @@ export async function versionReport(
       installed: readVersion(query('pnpm', ['--version'])),
       tested: pnpmVersion,
     });
-  const revision = query('git', ['-C', state.source, 'rev-parse', 'HEAD']);
   if (state.agents.includes(HOST_SPECS.pi.name)) rows.push(...(await piVersions(state, revision)));
   if (state.agents.includes(HOST_SPECS.codex.name)) rows.push(...(await codexVersions(state)));
   if (state.agents.includes(HOST_SPECS.dsh.name)) {
@@ -192,6 +212,8 @@ export async function versionReport(
     rows.push({ ...tool, kind });
   }
   if (online) {
+    const kittoRow = rows.find((row) => row.owner === 'kitto' && row.kind === 'git');
+    if (kittoRow) kittoRow.upstream = gitUpstream(state.source);
     const groups = new Map<string, VersionRow[]>();
     for (const row of rows.filter((row) => ['npm', 'pypi'].includes(row.kind))) {
       const key = `${row.kind}:${row.name}`;

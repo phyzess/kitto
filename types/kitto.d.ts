@@ -162,6 +162,10 @@ export interface State {
   sourceRef?: string | null;
   pendingRuntime?: RuntimeRecord;
   runtimeHash?: string;
+  runtimeCommit?: string;
+  runtimeSourceHash?: string;
+  sourceBuildHash?: string;
+  sourceLockHash?: string;
   deployed?: SourceRevision;
   keepExistingSkills?: boolean;
   toolNode?: { path: string; version: string; source: 'mise' | 'execPath' };
