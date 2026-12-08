@@ -1,6 +1,8 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { isMap, isScalar, parseDocument } from 'yaml';
 import { goMeter, timestamp } from './go-allowance.ts';
 import { kittoHome } from './kitto-home.ts';
@@ -23,6 +25,28 @@ export interface LocalUsageSummary {
   weeklyRequests?: number;
 }
 
+export interface AgyUsageBucketSummary {
+  id: string;
+  window: QuotaWindowKind;
+  remainingFraction: number;
+  resetsAt?: string;
+}
+
+export interface AgyUsageGroupSummary {
+  name: string;
+  status: 'healthy' | 'tight' | 'held-quota';
+  buckets: AgyUsageBucketSummary[];
+}
+
+export interface AgyUsageSummary {
+  groups: AgyUsageGroupSummary[];
+}
+
+export type AgyUsageRunner = (
+  timeoutMs: number,
+  env: Record<string, string | undefined>,
+) => Promise<{ ok: true; stdout: string } | { ok: false; missing?: boolean; reason: string }>;
+
 export interface PoolProbeEntry {
   pool: string;
   upstream: UpstreamId;
@@ -30,6 +54,7 @@ export interface PoolProbeEntry {
   health: EffectivePoolHealth;
   modelHealth?: Record<string, EffectivePoolHealth>;
   goMeter?: GoMeter;
+  agyUsage?: AgyUsageSummary;
   balanceAvailable?: boolean;
   creditRemainingRatio?: number;
   burnRateTight?: boolean;
@@ -61,6 +86,7 @@ export interface RunProbeOptions {
   now?: number;
   timeoutMs?: number;
   fetcher?: (url: string, init: RequestInit) => Promise<Response>;
+  runAgyUsage?: AgyUsageRunner;
   env?: Record<string, string | undefined>;
   localUsage?: Record<string, LocalUsageSummary>;
   holidayOverrides?: readonly string[];
@@ -83,10 +109,12 @@ interface PoolContext {
   store: PoolHealthStore;
   now: number;
   fetcher: Fetcher;
+  runAgyUsage: AgyUsageRunner;
   env: Record<string, string | undefined>;
   piAgentDir: string;
   dshHome: string;
   timeoutMs: number;
+  agyTimeoutMs: number;
 }
 
 const DEFAULT_POOLS: readonly ProbePoolTarget[] = [
@@ -98,12 +126,18 @@ const DEFAULT_POOLS: readonly ProbePoolTarget[] = [
   { pool: 'antigravity', upstream: 'antigravity' },
 ];
 
-const PASSIVE_UPSTREAMS: ReadonlySet<UpstreamId> = new Set(['openai-codex', 'anthropic', 'antigravity']);
+const PASSIVE_UPSTREAMS: ReadonlySet<UpstreamId> = new Set(['openai-codex', 'anthropic']);
 const GO_USAGE_URL = 'https://opencode.ai/inference/go/v1/usage';
 const DEEPSEEK_BALANCE_URL = 'https://api.deepseek.com/user/balance';
 const OPENROUTER_KEY_URL = 'https://openrouter.ai/api/v1/auth/key';
 const MAX_BYTES = 512 * 1024;
 const DEFAULT_TIMEOUT_MS = 5_000;
+const AGY_USAGE_DEFAULT_TIMEOUT_MS = 10_000;
+const AGY_USAGE_MAX_TIMEOUT_MS = 15_000;
+const AGY_TIGHT_REMAINING_RATIO = 0.15;
+const AGY_GEMINI_MODELS: readonly string[] = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.8-flash'];
+const AGY_THIRD_PARTY_MODELS: readonly string[] = ['claude-opus-5-5', 'claude-sonnet-5-5'];
+const runExecFile = promisify(execFile);
 const CREDENTIAL = /^[a-zA-Z0-9_.~-]{1,1024}$/;
 const BURN_RATE_RATIO = 0.8;
 const MIN_CREDIT_RATIO = 0.15;
@@ -419,7 +453,198 @@ function invalidPayload(context: PoolContext, reason: string): ProbeOutcome {
   return { probeMode: 'probe-error', networkUsed: true, extra: { detail: reason }, warnings: [`probe-error:${context.pool}:${reason}`] };
 }
 
+function isExecutableFile(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveAgyBinary(env: Record<string, string | undefined>, homeDir: string): string | null {
+  const override = env.AGY_BIN?.trim();
+  if (override) {
+    const resolved = override.includes('/') ? resolve(override) : override;
+    if (!override.includes('/')) {
+      for (const dir of (env.PATH ?? '').split(delimiter)) {
+        if (!dir) continue;
+        const candidate = resolve(dir, override);
+        if (isExecutableFile(candidate)) return candidate;
+      }
+      return null;
+    }
+    return isExecutableFile(resolved) ? resolved : null;
+  }
+  if (env.PATH !== undefined) {
+    for (const dir of env.PATH.split(delimiter)) {
+      if (!dir) continue;
+      const candidate = resolve(dir, 'agy');
+      if (isExecutableFile(candidate)) return candidate;
+    }
+    if (env.PATH.trim() === '') return null;
+  }
+  return [join(homeDir, '.local', 'bin', 'agy'), '/usr/local/bin/agy'].find(isExecutableFile) ?? null;
+}
+
+function defaultAgyUsageRunner(homeDir: string): AgyUsageRunner {
+  return async (timeoutMs, env) => {
+    const binary = resolveAgyBinary(env, homeDir);
+    if (!binary) return { ok: false, missing: true, reason: 'agy-cli-unavailable' };
+    const bounded = Math.max(1, Math.min(AGY_USAGE_MAX_TIMEOUT_MS, timeoutMs));
+    try {
+      const { stdout } = await runExecFile(binary, ['usage', '--json'], {
+        encoding: 'utf8',
+        timeout: bounded,
+        maxBuffer: MAX_BYTES,
+        env,
+      });
+      return { ok: true, stdout };
+    } catch (error: unknown) {
+      const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null };
+      if (err?.code === 'ENOENT') return { ok: false, missing: true, reason: 'agy-cli-unavailable' };
+      if (err?.killed || err?.code === 'ETIMEDOUT') return { ok: false, reason: 'probe-timeout' };
+      return { ok: false, reason: 'probe-cli-error' };
+    }
+  };
+}
+
+function agyWindowKind(value: unknown): QuotaWindowKind {
+  if (value === '5h') return '5h';
+  if (value === 'weekly') return 'weekly';
+  if (value === 'monthly') return 'monthly';
+  if (value === 'rolling') return 'rolling';
+  return 'unknown';
+}
+
+function agyGroupModels(name: string): readonly string[] {
+  if (/gemini/i.test(name)) return AGY_GEMINI_MODELS;
+  if (/claude|gpt|3p/i.test(name)) return AGY_THIRD_PARTY_MODELS;
+  return [];
+}
+
+function agyOutcome(context: PoolContext, stdout: string): ProbeOutcome {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return invalidPayload(context, 'probe-invalid-json');
+  }
+  const groups = at(parsed, 'command', 'data', 'groups');
+  if (!Array.isArray(groups) || groups.length === 0) return invalidPayload(context, 'probe-invalid-agy-usage');
+
+  const summaries: AgyUsageGroupSummary[] = [];
+  let recognizedCount = 0;
+  let exhaustedCount = 0;
+  let tightCount = 0;
+  let poolResetsAt: string | undefined;
+  let poolWindow: QuotaWindowKind | undefined;
+
+  for (const rawGroup of groups) {
+    const group = asRecord(rawGroup);
+    const name = typeof group?.name === 'string' ? group.name.trim() : '';
+    const rawBuckets = Array.isArray(group?.buckets) ? group.buckets : null;
+    if (!name || !rawBuckets || rawBuckets.length === 0) return invalidPayload(context, 'probe-invalid-agy-usage');
+
+    const buckets: AgyUsageBucketSummary[] = [];
+    let groupStatus: 'healthy' | 'tight' | 'held-quota' = 'healthy';
+    let groupWindow: QuotaWindowKind | undefined;
+    let groupResetsAt: string | undefined;
+
+    for (const rawBucket of rawBuckets) {
+      const bucket = asRecord(rawBucket);
+      const id = typeof bucket?.id === 'string' && bucket.id.trim() ? bucket.id.trim() : 'bucket';
+      const remaining = bucket?.remaining_fraction;
+      if (!finiteNumber(remaining) || remaining < 0 || remaining > 1) return invalidPayload(context, 'probe-invalid-agy-usage');
+      const win = agyWindowKind(bucket?.window);
+      const rawReset = typeof bucket?.reset_time === 'string' ? bucket.reset_time : undefined;
+      const resetMs = rawReset ? timestamp(rawReset) : Number.NaN;
+      const validReset = Number.isFinite(resetMs) && resetMs > context.now ? new Date(resetMs).toISOString() : undefined;
+      buckets.push({ id, window: win, remainingFraction: remaining, ...(validReset && { resetsAt: validReset }) });
+
+      if (remaining <= 0) {
+        groupStatus = 'held-quota';
+        if (validReset && (!groupResetsAt || timestamp(validReset) > timestamp(groupResetsAt))) {
+          groupResetsAt = validReset;
+          groupWindow = win;
+        } else if (!groupWindow) {
+          groupWindow = win;
+        }
+      } else if (remaining <= AGY_TIGHT_REMAINING_RATIO && groupStatus !== 'held-quota') {
+        groupStatus = 'tight';
+        if (!groupWindow) groupWindow = win;
+        if (validReset && (!groupResetsAt || timestamp(validReset) > timestamp(groupResetsAt))) groupResetsAt = validReset;
+      }
+    }
+
+    summaries.push({ name, status: groupStatus, buckets });
+    const models = agyGroupModels(name);
+    if (models.length > 0) {
+      recognizedCount += 1;
+      if (groupStatus === 'held-quota') exhaustedCount += 1;
+      else if (groupStatus === 'tight') tightCount += 1;
+      if (groupResetsAt && (!poolResetsAt || timestamp(groupResetsAt) > timestamp(poolResetsAt))) {
+        poolResetsAt = groupResetsAt;
+        poolWindow = groupWindow;
+      }
+      const modelReason =
+        groupStatus === 'held-quota'
+          ? 'agy-quota-exhausted'
+          : groupStatus === 'tight'
+            ? 'agy-quota-pressure-high'
+            : 'agy-quota-within-limits';
+      for (const model of models) {
+        writeProbe(context, {
+          model,
+          status: groupStatus,
+          ...(groupWindow && { window: groupWindow }),
+          ...(groupResetsAt && { resetsAt: groupResetsAt }),
+          reason: modelReason,
+        });
+      }
+    }
+  }
+
+  if (recognizedCount > 0 && exhaustedCount === recognizedCount) {
+    writeProbe(context, {
+      status: 'held-quota',
+      ...(poolWindow && { window: poolWindow }),
+      ...(poolResetsAt && { resetsAt: poolResetsAt }),
+      reason: 'agy-all-groups-exhausted',
+    });
+  } else if (exhaustedCount > 0 || tightCount > 0) {
+    writeProbe(context, {
+      status: 'tight',
+      ...(poolWindow && { window: poolWindow }),
+      ...(poolResetsAt && { resetsAt: poolResetsAt }),
+      reason: exhaustedCount > 0 ? 'agy-partial-group-exhausted' : 'agy-quota-pressure-high',
+    });
+  } else {
+    writeProbe(context, {
+      status: 'healthy',
+      reason: 'agy-usage-within-limits',
+    });
+  }
+
+  return { probeMode: 'active-api', networkUsed: true, extra: { agyUsage: { groups: summaries } }, warnings: [] };
+}
+
 async function activeProbe(context: PoolContext): Promise<ProbeOutcome> {
+  if (context.upstream === 'antigravity') {
+    const result = await context.runAgyUsage(context.agyTimeoutMs, context.env);
+    if (!result.ok) {
+      if (result.missing) {
+        return { probeMode: 'passive-only', networkUsed: false, extra: { detail: result.reason }, warnings: [] };
+      }
+      return {
+        probeMode: 'probe-error',
+        networkUsed: true,
+        extra: { detail: result.reason },
+        warnings: [`probe-error:${context.pool}:${result.reason}`],
+      };
+    }
+    return agyOutcome(context, result.stdout);
+  }
   const key = credential(context.env, context.upstream, context.piAgentDir, context.dshHome);
   if (!key) return { probeMode: 'missing-credential', networkUsed: false, extra: {}, warnings: [] };
   const headers = { Accept: 'application/json', Authorization: `Bearer ${key}` };
@@ -551,32 +776,38 @@ export async function runRoutingProbe(options: RunProbeOptions = {}): Promise<Pr
     store,
     now,
     fetcher: options.fetcher ?? globalThis.fetch,
+    runAgyUsage: options.runAgyUsage ?? defaultAgyUsageRunner(homeDir),
     env,
     piAgentDir,
     dshHome,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    agyTimeoutMs: options.timeoutMs ?? AGY_USAGE_DEFAULT_TIMEOUT_MS,
   };
-  const results = await Promise.all(
+  const probedTargets = await Promise.all(
     targets.map(async (target: ProbePoolTarget) => {
       const context: PoolContext = { ...contextBase, pool: target.pool, upstream: target.upstream };
       const probed = await probePool(context, allowNetwork);
-      const modelHealth = poolModelHealth(target, recorded);
-      const entry: PoolProbeEntry = {
-        pool: target.pool,
-        upstream: target.upstream,
-        probeMode: probed.outcome.probeMode,
-        health: probed.health,
-        ...(modelHealth && { modelHealth }),
-        ...probed.entry,
-      };
-      return {
-        key: keys.get(`${target.upstream}\0${target.pool}`) ?? target.pool,
-        entry,
-        warnings: probed.outcome.warnings,
-        networkUsed: probed.outcome.networkUsed,
-      };
+      return { target, probed };
     }),
   );
+  const refreshed = store.listAll(now);
+  const results = probedTargets.map(({ target, probed }) => {
+    const modelHealth = poolModelHealth(target, refreshed);
+    const entry: PoolProbeEntry = {
+      pool: target.pool,
+      upstream: target.upstream,
+      probeMode: probed.outcome.probeMode,
+      health: probed.health,
+      ...(modelHealth && { modelHealth }),
+      ...probed.entry,
+    };
+    return {
+      key: keys.get(`${target.upstream}\0${target.pool}`) ?? target.pool,
+      entry,
+      warnings: probed.outcome.warnings,
+      networkUsed: probed.outcome.networkUsed,
+    };
+  });
   const pools: Record<string, PoolProbeEntry> = {};
   let networkUsed = false;
   for (const result of results) {

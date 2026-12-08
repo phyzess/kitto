@@ -179,10 +179,28 @@ const CANONICAL_ENTRIES: readonly CanonicalModelEntry[] = [
     pricing: { longContextThreshold: 200_000, base: [15, 1.5, 75], long: [30, 3, 112.5] },
   },
   {
+    canonicalId: 'anthropic/claude-opus-5-5',
+    family: 'anthropic',
+    tier: 2,
+    premium: true,
+    contextWindow: 200_000,
+    capabilities: { tools: true, reasoning: true, vision: true },
+    pricing: { longContextThreshold: 200_000, base: [4, 0.2, 20], long: [8, 0.4, 30] },
+  },
+  {
     canonicalId: 'google/gemini-4-neon',
     family: 'google',
     tier: 2,
     premium: true,
+    contextWindow: 1_000_000,
+    capabilities: { tools: true, reasoning: true, vision: true },
+    pricing: { longContextThreshold: Number.POSITIVE_INFINITY, base: [0, 0, 0], long: [0, 0, 0] },
+  },
+  {
+    canonicalId: 'google/gemini-4-carbon',
+    family: 'google',
+    tier: 1,
+    premium: false,
     contextWindow: 1_000_000,
     capabilities: { tools: true, reasoning: true, vision: true },
     pricing: { longContextThreshold: Number.POSITIVE_INFINITY, base: [0, 0, 0], long: [0, 0, 0] },
@@ -227,8 +245,11 @@ const ROUTES: readonly (readonly [string, string])[] = [
   ['anthropic/claude-sonnet-5-5', 'anthropic/claude-sonnet-5-5'],
   ['anthropic/claude-opus-4-6', 'anthropic/claude-opus-4-6'],
   ['antigravity/gemini-4-neon', 'google/gemini-4-neon'],
+  ['antigravity/gemini-4-carbon', 'google/gemini-4-carbon'],
   ['antigravity/gemini-4-hydrogen', 'google/gemini-4-hydrogen'],
   ['antigravity/gemini-3.8-flash', 'google/gemini-3.8-flash'],
+  ['antigravity/claude-opus-5-5', 'anthropic/claude-opus-5-5'],
+  ['antigravity/claude-sonnet-5-5', 'anthropic/claude-sonnet-5-5'],
 ];
 
 export const BUILTIN_ROUTE_CANONICAL: ReadonlyMap<string, string> = new Map(ROUTES);

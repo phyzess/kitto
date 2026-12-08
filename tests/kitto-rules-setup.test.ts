@@ -87,7 +87,7 @@ test('Codex and DSH i-have-adhd skills are model-invocable and shared rules guar
   assert.match(common, /若当前会话已挂载 `i-have-adhd` skill.*未部署时跳过，勿在文件系统搜索/);
   assert.match(common, /加载 `hindsight` skill.*hindsight\.ts recall --limit 20.*简单独立问答或工具不可用时跳过/);
   assert.doesNotMatch(common, /\.pi\/hindsight\.jsonl/);
-  assert.match(common, /当前宿主不是 `agy`/);
+  assert.match(common, /agy-consult.*不同家族/);
   assert.match(common, /pending-route/);
   assert.match(common, /T0、单模型单人任务跳过/);
   assert.match(common, /无独立工具时用 `rg`\/`find`/);

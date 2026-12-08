@@ -70,6 +70,7 @@ export interface PoolFailureInput {
 export interface PoolProbeResultInput {
   pool: string;
   upstream: UpstreamId;
+  model?: string;
   status: 'healthy' | 'tight' | 'held-quota' | 'held-outage' | 'auth-broken';
   window?: QuotaWindowKind;
   resetsAt?: string;
@@ -415,7 +416,7 @@ export function createPoolHealthStore(kittoHomePath: string): PoolHealthStore {
       });
     },
     recordProbeResult(input: PoolProbeResultInput, now: number = Date.now()): PoolHealthRecord {
-      const { pool, upstream } = verifiedIdentity(input.pool, input.upstream);
+      const { pool, upstream, model } = verifiedIdentity(input.pool, input.upstream, input.model);
       if (!STORED_STATUSES.includes(input.status)) throw new Error('Unsupported probe status.');
       if (input.window !== undefined && !validWindow(input.window)) throw new Error('Unsupported quota window.');
       const observedAt = observation(input.observedAt, now);
@@ -432,6 +433,7 @@ export function createPoolHealthStore(kittoHomePath: string): PoolHealthStore {
         schema: 1,
         pool,
         upstream,
+        ...(model !== undefined && { model }),
         status: input.status,
         updatedAt: iso(now),
         observedAt,
@@ -441,7 +443,7 @@ export function createPoolHealthStore(kittoHomePath: string): PoolHealthStore {
         ...(resetsAt !== undefined && { resetsAt }),
         ...(input.reason !== undefined && { reason: input.reason }),
       };
-      return transaction(kittoHomePath, fileName(upstream, pool), (path: string) => {
+      return transaction(kittoHomePath, fileName(upstream, pool, model), (path: string) => {
         writePrivate(path, record);
         return record;
       });

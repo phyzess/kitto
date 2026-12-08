@@ -14,7 +14,7 @@ import type { PoolReleaseRequest, QuotaFailureEvidence } from './routing-state.t
 import type { FailureKind, QuotaWindowKind } from './routing-pool-health.ts';
 import type { ProbePoolTarget, ProbeSnapshot } from './routing-probe.ts';
 import type { ResolvePlanInput, RoutingPolicyMode } from './routing-resolver.ts';
-import type { HostRoute } from '../types/kitto.d.ts';
+import type { HostName, HostRoute } from '../types/kitto.d.ts';
 
 interface CommandInput extends Record<string, unknown> {
   host?: {
@@ -36,7 +36,7 @@ interface CommandOutput {
 
 const help = `Usage: kitto route plan|check|resolve --input FILE
        kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]
-       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]
+       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh|agy [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]
        kitto route go-metadata --input FILE --allow-network
        kitto route permit|record-quota|release-pool --input FILE --operator
        kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--now ISO] [--no-cache] [--json]
@@ -50,7 +50,7 @@ const failureUsage =
   'Usage: kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--model ID] [--window WINDOW] [--resets-at ISO] [--reason TEXT] [--now ISO]';
 const clearUsage = 'Usage: kitto route clear-pool --pool POOL --upstream UPSTREAM [--model ID] [--reason TEXT] [--now ISO]';
 const resolveUsage =
-  'Usage: kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]\n       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]';
+  'Usage: kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]\n       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh|agy [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]';
 const policies: readonly RoutingPolicyMode[] = ['balanced', 'cost-first', 'quality-first'];
 const failureKinds: readonly FailureKind[] = ['quota', 'rate_limit', 'outage', 'auth'];
 const quotaWindows: readonly QuotaWindowKind[] = ['5h', 'rolling', 'weekly', 'monthly', 'balance', 'unknown'];
@@ -203,13 +203,14 @@ function verifiedProbe(value: Record<string, unknown>, message: string): ProbeSn
   return value as unknown as ProbeSnapshot;
 }
 
-function catalogResolveRoutes(host: 'pi' | 'codex' | 'dsh'): HostRoute[] {
+function catalogResolveRoutes(host: HostName): HostRoute[] {
   return [...BUILTIN_ROUTE_CANONICAL].flatMap(([identity, canonicalId]) => {
     const separator = identity.indexOf('/');
     if (separator < 1) return [];
     const provider = identity.slice(0, separator);
     const model = identity.slice(separator + 1);
     if (!isSupportedUpstream(provider)) return [];
+    if (host === 'agy' && provider !== 'antigravity') return [];
     const canonical = CANONICAL_MODELS.get(canonicalId);
     if (!canonical) return [];
     const billing =
@@ -250,7 +251,7 @@ function shortcutResolveInput(role: string, tier: string, host: string, excludeF
     throw new Error(`Invalid --exclude-family "${excludeFamily}": expected a family name without "/".`);
   if (excludeFamily !== undefined && !role.toLowerCase().includes('review'))
     throw new Error('--exclude-family is only supported for review roles.');
-  const hostKind = host as 'pi' | 'codex' | 'dsh';
+  const hostKind = host as HostName;
   const family = excludeFamily?.toLowerCase();
   const excludedModel = family
     ? ([...CANONICAL_MODELS.values()].find((entry) => entry.family === family)?.canonicalId ?? `${family}/excluded`)
@@ -261,7 +262,7 @@ function shortcutResolveInput(role: string, tier: string, host: string, excludeF
     autoFailover: true,
     host: {
       kind: hostKind,
-      surface: hostKind === 'dsh' ? 'teams' : 'subagent',
+      surface: hostKind === 'dsh' ? 'teams' : hostKind === 'agy' ? 'headless' : 'subagent',
       session: 'kitto-route-cli',
       observedAt: new Date(now).toISOString(),
       routes: catalogResolveRoutes(hostKind),
@@ -378,6 +379,9 @@ export async function routeCommand(args: string[]): Promise<void> {
     if (input.host?.kind === 'codex') {
       const { evaluateCodexTaskRoutes } = await import('../integration/codex-task-routing.ts');
       output = evaluateCodexTaskRoutes(input);
+    } else if (input.host?.kind === 'agy') {
+      const { evaluateAgyTaskRoutes } = await import('../integration/agy-task-routing.ts');
+      output = evaluateAgyTaskRoutes(input);
     } else if (input.host?.kind === 'dsh') {
       const { evaluateDshTaskRoutes } = await import('../integration/dsh-task-routing.ts');
       const nativeSession = process.env.DSH_SESSION_ID;

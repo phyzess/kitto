@@ -18,7 +18,7 @@ Use the operator's signed-in Antigravity CLI. Each call starts a separate `agy` 
 - For deployments elsewhere, resolve `scripts/agy-ask.ts` against the skill's base directory.
 - stdout carries the answer. stderr reports status, model, token counts, duration and conversation ID.
 - Exit 0 answer, 1 failure or empty answer, 2 bad usage, 64 unknown flag.
-- `-m` accepts a base model such as `gemini-4-neon` with `-e high`, or a full ID such as `gemini-4-hydrogen-high`. A full ID omits `--effort` unless `-e` or `AGY_ASK_EFFORT` sets it explicitly. The defaults are `gemini-4-neon` and `high`.
+- `-m` accepts a base model such as `gemini-4-neon` with `-e high`, or a full ID such as `gemini-4-hydrogen-high` or `claude-opus-5-5-high`. A full ID omits `--effort` unless `-e` or `AGY_ASK_EFFORT` sets it explicitly. The defaults are `gemini-4-neon` and `high`. When invoking from inside an `agy` session for independent review, pass an explicit `-m` from a different model family than the current session.
 - `-t` accepts durations like `30s` or `15m`, bare seconds like `60`, and `0` to wait until the turn completes. The default is `15m`.
 - `-r <conv-id>` continues that conversation for revision rounds.
 - `--selftest` runs against a stub and spends no quota.

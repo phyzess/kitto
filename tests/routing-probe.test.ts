@@ -200,7 +200,7 @@ test('offline probe reports UTC pricing windows and ledger state without using t
   assert.equal(snapshot.pools['opencode-go'].probeMode, 'skipped-offline');
   assert.equal(snapshot.pools['openai-codex'].probeMode, 'passive-only');
   assert.equal(snapshot.pools['anthropic'].probeMode, 'passive-only');
-  assert.equal(snapshot.pools['antigravity'].probeMode, 'passive-only');
+  assert.equal(snapshot.pools['antigravity'].probeMode, 'skipped-offline');
   assert.equal(snapshot.pools['antigravity'].health.status, 'healthy');
   assert.equal(snapshot.pools['deepseek-official'].health.status, 'held-quota');
   assert.equal(snapshot.pools['deepseek-official'].health.available, false);
@@ -782,38 +782,121 @@ test('probe rejects Pi and DSH credential files with unsafe POSIX permissions', 
   }
 });
 
-test('Antigravity catalog entries are Google-family subscription models and probe passively', async (t) => {
+test('Antigravity catalog covers Gemini 4 and Claude 5.5 and probes agy usage JSON actively', async (t) => {
   assert.ok(SUPPORTED_UPSTREAMS.includes('antigravity'));
-  const models: Array<readonly [string, string, 0 | 1 | 2]> = [
-    ['gemini-4-neon', 'google/gemini-4-neon', 2],
-    ['gemini-4-hydrogen', 'google/gemini-4-hydrogen', 1],
-    ['gemini-3.8-flash', 'google/gemini-3.8-flash', 0],
+  const models: Array<readonly [string, string, string, 0 | 1 | 2]> = [
+    ['gemini-4-neon', 'google/gemini-4-neon', 'google', 2],
+    ['gemini-4-carbon', 'google/gemini-4-carbon', 'google', 1],
+    ['gemini-4-hydrogen', 'google/gemini-4-hydrogen', 'google', 1],
+    ['gemini-3.8-flash', 'google/gemini-3.8-flash', 'google', 0],
+    ['claude-opus-5-5', 'anthropic/claude-opus-5-5', 'anthropic', 2],
+    ['claude-sonnet-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic', 1],
   ];
-  for (const [model, canonicalId, tier] of models) {
+  for (const [model, canonicalId, family, tier] of models) {
     const entry = lookupBuiltinRoute('antigravity', model);
     assert.ok(entry);
     assert.equal(entry.canonicalId, canonicalId);
-    assert.equal(entry.family, 'google');
+    assert.equal(entry.family, family);
     assert.equal(entry.tier, tier);
     assert.deepEqual(entry.capabilities, { tools: true, reasoning: true, vision: true });
-    assert.deepEqual(entry.pricing.base, [0, 0, 0]);
-    assert.deepEqual(entry.pricing.long, [0, 0, 0]);
   }
+
   let fetches = 0;
-  const snapshot = await runRoutingProbe({
+  const fallback = await runRoutingProbe({
     kittoHomePath: temporaryHome(t),
     pools: [{ pool: 'antigravity', upstream: 'antigravity' }],
     allowNetwork: true,
     writeCache: false,
     now,
-    env: {},
+    env: { PATH: '' },
     fetcher: async () => {
       fetches += 1;
       return Response.json({});
     },
   });
   assert.equal(fetches, 0);
-  assert.equal(snapshot.networkUsed, false);
-  assert.equal(snapshot.pools.antigravity.probeMode, 'passive-only');
-  assert.equal(snapshot.pools.antigravity.health.available, true);
+  assert.equal(fallback.networkUsed, false);
+  assert.equal(fallback.pools.antigravity.probeMode, 'passive-only');
+  assert.equal(fallback.pools.antigravity.detail, 'agy-cli-unavailable');
+  assert.equal(fallback.pools.antigravity.health.available, true);
+
+  const partialPayload = JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.4, reset_time: '2026-11-20T00:00:00Z' },
+              { id: 'gemini-5h', window: '5h', remaining_fraction: 0, reset_time: '2026-11-16T07:00:00Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.92, reset_time: '2026-11-21T00:00:00Z' },
+              { id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const active = await runRoutingProbe({
+    kittoHomePath: temporaryHome(t),
+    pools: [{ pool: 'antigravity', upstream: 'antigravity' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    runAgyUsage: async () => ({ ok: true, stdout: partialPayload }),
+  });
+  assert.equal(active.networkUsed, true);
+  assert.equal(active.pools.antigravity.probeMode, 'active-api');
+  assert.equal(active.pools.antigravity.health.status, 'tight');
+  assert.equal(active.pools.antigravity.health.available, true);
+  assert.equal(active.pools.antigravity.modelHealth?.['gemini-4-neon']?.status, 'held-quota');
+  assert.equal(active.pools.antigravity.modelHealth?.['gemini-4-neon']?.available, false);
+  assert.equal(active.pools.antigravity.modelHealth?.['claude-opus-5-5']?.status, 'healthy');
+  assert.equal(active.pools.antigravity.modelHealth?.['claude-opus-5-5']?.available, true);
+  assert.equal(active.pools.antigravity.agyUsage?.groups.length, 2);
+  assert.equal(active.pools.antigravity.agyUsage?.groups[1]?.buckets[1]?.resetsAt, undefined);
+
+  const allExhausted = await runRoutingProbe({
+    kittoHomePath: temporaryHome(t),
+    pools: [{ pool: 'antigravity', upstream: 'antigravity' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    runAgyUsage: async () => ({
+      ok: true,
+      stdout: JSON.stringify({
+        command: {
+          data: {
+            groups: [
+              { name: 'Gemini Models', buckets: [{ id: 'g', window: '5h', remaining_fraction: 0, reset_time: '2026-11-16T07:00:00Z' }] },
+              {
+                name: 'Claude and GPT models',
+                buckets: [{ id: 'c', window: 'weekly', remaining_fraction: 0, reset_time: '2026-11-22T00:00:00Z' }],
+              },
+            ],
+          },
+        },
+      }),
+    }),
+  });
+  assert.equal(allExhausted.pools.antigravity.health.status, 'held-quota');
+  assert.equal(allExhausted.pools.antigravity.health.available, false);
+
+  const malformed = await runRoutingProbe({
+    kittoHomePath: temporaryHome(t),
+    pools: [{ pool: 'antigravity', upstream: 'antigravity' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    runAgyUsage: async () => ({ ok: true, stdout: '{invalid' }),
+  });
+  assert.equal(malformed.pools.antigravity.probeMode, 'probe-error');
+  assert.ok(malformed.warnings.includes('probe-error:antigravity:probe-invalid-json'));
 });

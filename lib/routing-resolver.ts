@@ -105,6 +105,7 @@ const SURFACES: Record<string, Set<string>> = {
   dsh: new Set(['teams', 'subagent']),
   pi: new Set(['current', 'subagent']),
   codex: new Set(['current', 'subagent']),
+  agy: new Set(['current', 'subagent', 'workflow', 'swarm', 'headless']),
 };
 const DATA = new Set(['public', 'personal', 'internal', 'restricted']);
 const BILLING = new Set(['subscription', 'go-included', 'metered']);
