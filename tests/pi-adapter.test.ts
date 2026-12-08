@@ -607,3 +607,19 @@ test('a mise tool installed at the wrong version is not treated as present', asy
     lines.join('\n'),
   );
 });
+
+test('shared Pi settings isolate edit-allowlisted built-in subagents from hashline extension overrides', (t: TestContext) => {
+  const f = fixture(t);
+  const shared = readJson(f.shared);
+  const packages: string[] = shared.packages.map((entry: string | { source?: string }) =>
+    typeof entry === 'string' ? entry : (entry.source ?? ''),
+  );
+  assert.ok(packages.some((pkg) => pkg.includes('pi-subagents')));
+  assert.ok(packages.some((pkg) => pkg.includes('pi-hashline-edit-pro')));
+  assert.deepEqual(shared.subagents?.agentOverrides?.worker?.extensions, []);
+  assert.deepEqual(shared.subagents?.agentOverrides?.delegate?.extensions, []);
+  f.ok('pull');
+  const deployed = readJson(f.machine);
+  assert.deepEqual(deployed.subagents?.agentOverrides?.worker?.extensions, []);
+  assert.deepEqual(deployed.subagents?.agentOverrides?.delegate?.extensions, []);
+});

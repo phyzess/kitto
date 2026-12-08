@@ -82,14 +82,15 @@ test('agy-ask passes the pinned defaults and read-only settings, scrubs Google A
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'OK\n');
-  assert.match(result.stderr, /agy SUCCESS \| gemini-4-neon\/high \| in 10 out 2 think 1 cache 0 \| 1.5s \| conv conv-1/);
+  assert.match(result.stderr, /agy SUCCESS \| gemini-4-neon-high \| in 10 out 2 think 1 cache 0 \| 1.5s \| conv conv-1/);
 
   const { args, cwd, apiKeys: receivedKeys } = fake.invocation();
   assert.deepEqual(
     receivedKeys,
     apiKeys.map(() => null),
   );
-  assert.deepEqual(args.slice(0, 8), ['-p', 'name a color', '--output-format', 'json', '--model', 'gemini-4-neon', '--effort', 'high']);
+  assert.deepEqual(args.slice(0, 6), ['-p', 'name a color', '--output-format', 'json', '--model', 'gemini-4-neon-high']);
+  assert.equal(flag(args, '--effort'), undefined);
   assert.equal(flag(args, '--print-timeout'), '15m');
   assert.equal(flag(args, '--add-dir'), cwd);
   const settings = JSON.parse(flag(args, '--settings') ?? '');

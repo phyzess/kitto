@@ -16,6 +16,16 @@
     "npm:@plannotator/pi-extension@0.29.0",
     "git:github.com/ayghri/i-have-adhd@1ecea1993b7fce257ffbd686c070948b5e07eda6"
   ],
+  "subagents": {
+    "agentOverrides": {
+      "worker": {
+        "extensions": []
+      },
+      "delegate": {
+        "extensions": []
+      }
+    }
+  },
   "theme": "dark",
   "showHardwareCursor": true
 }
