@@ -12,8 +12,8 @@ Usage:
 
 Options:
   -C, --dir DIR        working directory (default: current directory)
-  -m, --model ID       model id (default: gemini-4-neon, or AGY_ASK_MODEL)
-  -e, --effort LEVEL   low|medium|high|xhigh|max (default: high, or AGY_ASK_EFFORT)
+  -m, --model ID       model id (default: gemini-4-neon-high, or AGY_ASK_MODEL)
+  -e, --effort LEVEL   low|medium|high|xhigh|max (optional; omitted by default unless set via -e or AGY_ASK_EFFORT)
   -t, --timeout DUR    print-mode time limit, bare seconds, or 0 (default: 15m, or AGY_ASK_TIMEOUT)
   -r, --resume ID      continue an earlier conversation by id
       --json-schema F  file or inline JSON schema for structured output
@@ -25,8 +25,8 @@ stdout carries the answer alone. stderr carries status, usage, duration and conv
 Environment: AGY_BIN, AGY_ASK_MODEL, AGY_ASK_EFFORT, AGY_ASK_TIMEOUT.
 Exit codes: 0 answer, 1 agy failure or empty answer, 2 bad usage, 64 unknown flag.`;
 
-const MODEL = process.env.AGY_ASK_MODEL || 'gemini-4-neon';
-const EFFORT = process.env.AGY_ASK_EFFORT || 'high';
+const MODEL = process.env.AGY_ASK_MODEL || 'gemini-4-neon-high';
+const EFFORT = process.env.AGY_ASK_EFFORT || '';
 const TIMEOUT = process.env.AGY_ASK_TIMEOUT || '15m';
 const MAX_PROMPT_BYTES = 100 * 1024;
 
@@ -296,7 +296,7 @@ function run(options: Options): void {
 
   const workdir = workingDirectory(options.dir);
   const { normalized, durationMs } = parseDuration(options.timeout);
-  const includeEffort = options.effortExplicit || !/-(low|medium|high|xhigh|max)$/.test(options.model);
+  const includeEffort = options.effortExplicit && options.effort.length > 0;
   const modelLabel = includeEffort ? `${options.model}/${options.effort}` : options.model;
 
   const args = ['-p', options.prompt, '--output-format', 'json', '--model', options.model];

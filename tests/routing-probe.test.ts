@@ -900,3 +900,104 @@ test('Antigravity catalog covers Gemini 4 and Claude 5.5 and probes agy usage JS
   assert.equal(malformed.pools.antigravity.probeMode, 'probe-error');
   assert.ok(malformed.warnings.includes('probe-error:antigravity:probe-invalid-json'));
 });
+
+test('anthropic probe detects expired or signed-out Claude CLI auth and recovers on valid login', async (t) => {
+  const home = temporaryHome(t);
+  const expired = await runRoutingProbe({
+    kittoHomePath: home,
+    pools: [{ pool: 'anthropic', upstream: 'anthropic' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    runClaudeAuth: async () => ({
+      ok: true,
+      stdout: `${JSON.stringify({ loggedIn: true, loginExpiresAt: iso(now - 60_000) })}\nB `,
+    }),
+  });
+  assert.equal(expired.networkUsed, false);
+  assert.equal(expired.pools.anthropic.probeMode, 'active-api');
+  assert.equal(expired.pools.anthropic.health.status, 'auth-broken');
+  assert.equal(expired.pools.anthropic.health.available, false);
+  assert.equal(expired.pools.anthropic.health.reason, 'claude-login-expired');
+
+  const signedOut = await runRoutingProbe({
+    kittoHomePath: temporaryHome(t),
+    pools: [{ pool: 'anthropic', upstream: 'anthropic' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    runClaudeAuth: async () => ({ ok: true, stdout: JSON.stringify({ loggedIn: false }) }),
+  });
+  assert.equal(signedOut.pools.anthropic.health.status, 'auth-broken');
+  assert.equal(signedOut.pools.anthropic.health.reason, 'claude-not-logged-in');
+
+  const recovered = await runRoutingProbe({
+    kittoHomePath: home,
+    pools: [{ pool: 'anthropic', upstream: 'anthropic' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    runClaudeAuth: async () => ({
+      ok: true,
+      stdout: JSON.stringify({ loggedIn: true, loginExpiresAt: iso(now + 3_600_000) }),
+    }),
+  });
+  assert.equal(recovered.pools.anthropic.health.status, 'healthy');
+  assert.equal(recovered.pools.anthropic.health.available, true);
+
+  const missingCli = await runRoutingProbe({
+    kittoHomePath: temporaryHome(t),
+    pools: [{ pool: 'anthropic', upstream: 'anthropic' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    runClaudeAuth: async () => ({ ok: false, missing: true, reason: 'claude-cli-unavailable' }),
+  });
+  assert.equal(missingCli.pools.anthropic.probeMode, 'passive-only');
+  assert.equal(missingCli.pools.anthropic.detail, 'claude-cli-unavailable');
+  assert.equal(missingCli.pools.anthropic.health.available, true);
+
+  const heldHome = temporaryHome(t);
+  createPoolHealthStore(heldHome).recordFailure(
+    { pool: 'anthropic', upstream: 'anthropic', kind: 'quota', resetsAt: iso(now + 3_600_000) },
+    now,
+  );
+  const keptHold = await runRoutingProbe({
+    kittoHomePath: heldHome,
+    pools: [{ pool: 'anthropic', upstream: 'anthropic' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    runClaudeAuth: async () => ({
+      ok: true,
+      stdout: JSON.stringify({ loggedIn: true, loginExpiresAt: iso(now + 3_600_000) }),
+    }),
+  });
+  assert.equal(keptHold.pools.anthropic.health.status, 'held-quota');
+  assert.equal(keptHold.pools.anthropic.health.available, false);
+
+  const invalidJson = await runRoutingProbe({
+    kittoHomePath: temporaryHome(t),
+    pools: [{ pool: 'anthropic', upstream: 'anthropic' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    runClaudeAuth: async () => ({ ok: true, stdout: 'not-json' }),
+  });
+  assert.equal(invalidJson.pools.anthropic.probeMode, 'probe-error');
+  assert.ok(invalidJson.warnings.includes('probe-error:anthropic:probe-invalid-claude-auth'));
+
+  const fakeBinDir = temporaryHome(t);
+  const fakeClaude = join(fakeBinDir, 'claude');
+  writeFileSync(fakeClaude, `#!${process.execPath}\nprocess.stdout.write('{"loggedIn":false}\\n');\nprocess.exit(1);\n`, { mode: 0o755 });
+  const nonZeroSignedOut = await runRoutingProbe({
+    kittoHomePath: temporaryHome(t),
+    pools: [{ pool: 'anthropic', upstream: 'anthropic' }],
+    allowNetwork: true,
+    writeCache: false,
+    now,
+    env: { CLAUDE_BIN: fakeClaude, PATH: '' },
+  });
+  assert.equal(nonZeroSignedOut.pools.anthropic.health.status, 'auth-broken');
+  assert.equal(nonZeroSignedOut.pools.anthropic.health.reason, 'claude-not-logged-in');
+});

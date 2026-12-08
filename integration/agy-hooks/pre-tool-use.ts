@@ -208,17 +208,27 @@ function flagValue(words: string[], names: readonly string[]): string | undefine
   return undefined;
 }
 
+const SCRIPT_RUNNERS = new Set(['node', 'kitto-node', 'bun', 'deno', 'tsx', 'ts-node', 'npx', 'pnpm', 'yarn']);
+
+function scriptInvocationIndex(words: string[], pattern: RegExp): number {
+  if (!words.length) return -1;
+  if (pattern.test(words[0])) return 0;
+  const bin = words[0].split('/').pop() ?? '';
+  if (!SCRIPT_RUNNERS.has(bin)) return -1;
+  return words.findIndex((word, index) => index > 0 && pattern.test(word));
+}
+
 function checkSameFamilySegment(
   words: string[],
   envVars: Record<string, string>,
   sessionFamily: string,
   processEnv: Record<string, string | undefined>,
 ): PreToolUseDecision | null {
-  const agyAskIndex = words.findIndex((word) => /(?:^|\/)agy-ask\.ts$/u.test(word));
+  const agyAskIndex = scriptInvocationIndex(words, /(?:^|\/)agy-ask\.ts$/u);
   if (agyAskIndex >= 0) {
     const rest = words.slice(agyAskIndex + 1);
     if (rest.some((word) => word === '--selftest' || word === '-h' || word === '--help')) return null;
-    const requestedModel = flagValue(rest, ['-m', '--model']) ?? envVars.AGY_ASK_MODEL ?? processEnv.AGY_ASK_MODEL ?? 'gemini-4-neon';
+    const requestedModel = flagValue(rest, ['-m', '--model']) ?? envVars.AGY_ASK_MODEL ?? processEnv.AGY_ASK_MODEL ?? 'gemini-4-neon-high';
     const targetFamily = inferFamily(requestedModel);
     if (targetFamily && targetFamily === sessionFamily) {
       return {
@@ -228,7 +238,7 @@ function checkSameFamilySegment(
     }
   }
 
-  const runWorkerIndex = words.findIndex((word) => /(?:^|\/)run-worker\.ts$/u.test(word));
+  const runWorkerIndex = scriptInvocationIndex(words, /(?:^|\/)run-worker\.ts$/u);
   if (runWorkerIndex >= 0) {
     const rest = words.slice(runWorkerIndex + 1);
     if (rest.some((word) => word === '-h' || word === '--help')) return null;

@@ -47,6 +47,11 @@ export type AgyUsageRunner = (
   env: Record<string, string | undefined>,
 ) => Promise<{ ok: true; stdout: string } | { ok: false; missing?: boolean; reason: string }>;
 
+export type ClaudeAuthRunner = (
+  timeoutMs: number,
+  env: Record<string, string | undefined>,
+) => Promise<{ ok: true; stdout: string } | { ok: false; missing?: boolean; reason: string }>;
+
 export interface PoolProbeEntry {
   pool: string;
   upstream: UpstreamId;
@@ -87,6 +92,7 @@ export interface RunProbeOptions {
   timeoutMs?: number;
   fetcher?: (url: string, init: RequestInit) => Promise<Response>;
   runAgyUsage?: AgyUsageRunner;
+  runClaudeAuth?: ClaudeAuthRunner;
   env?: Record<string, string | undefined>;
   localUsage?: Record<string, LocalUsageSummary>;
   holidayOverrides?: readonly string[];
@@ -110,6 +116,7 @@ interface PoolContext {
   now: number;
   fetcher: Fetcher;
   runAgyUsage: AgyUsageRunner;
+  runClaudeAuth: ClaudeAuthRunner;
   env: Record<string, string | undefined>;
   piAgentDir: string;
   dshHome: string;
@@ -487,6 +494,94 @@ function resolveAgyBinary(env: Record<string, string | undefined>, homeDir: stri
   return [join(homeDir, '.local', 'bin', 'agy'), '/usr/local/bin/agy'].find(isExecutableFile) ?? null;
 }
 
+function resolveClaudeBinary(env: Record<string, string | undefined>, homeDir: string): string | null {
+  const override = env.CLAUDE_BIN?.trim();
+  if (override) {
+    const resolved = override.includes('/') ? resolve(override) : override;
+    if (!override.includes('/')) {
+      for (const dir of (env.PATH ?? '').split(delimiter)) {
+        if (!dir) continue;
+        const candidate = resolve(dir, override);
+        if (isExecutableFile(candidate)) return candidate;
+      }
+      return null;
+    }
+    return isExecutableFile(resolved) ? resolved : null;
+  }
+  if (env.PATH !== undefined) {
+    for (const dir of env.PATH.split(delimiter)) {
+      if (!dir) continue;
+      const candidate = resolve(dir, 'claude');
+      if (isExecutableFile(candidate)) return candidate;
+    }
+    if (env.PATH.trim() === '') return null;
+  }
+  return [join(homeDir, '.local', 'bin', 'claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'].find(isExecutableFile) ?? null;
+}
+
+function defaultClaudeAuthRunner(homeDir: string): ClaudeAuthRunner {
+  return async (timeoutMs, env) => {
+    const binary = resolveClaudeBinary(env, homeDir);
+    if (!binary) return { ok: false, missing: true, reason: 'claude-cli-unavailable' };
+    const bounded = Math.max(1, Math.min(DEFAULT_TIMEOUT_MS, timeoutMs));
+    try {
+      const { stdout } = await runExecFile(binary, ['auth', 'status'], {
+        encoding: 'utf8',
+        timeout: bounded,
+        maxBuffer: MAX_BYTES,
+        env,
+      });
+      return { ok: true, stdout };
+    } catch (error: unknown) {
+      const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null; stdout?: string | Buffer };
+      if (err?.code === 'ENOENT') return { ok: false, missing: true, reason: 'claude-cli-unavailable' };
+      if (err?.killed || err?.code === 'ETIMEDOUT') return { ok: false, reason: 'probe-timeout' };
+      const stdout = typeof err?.stdout === 'string' ? err.stdout : Buffer.isBuffer(err?.stdout) ? err.stdout.toString('utf8') : '';
+      if (parseJsonObject(stdout)) return { ok: true, stdout };
+      return { ok: false, reason: 'probe-cli-error' };
+    }
+  };
+}
+
+function parseJsonObject(stdout: string): Record<string, unknown> | undefined {
+  const start = stdout.indexOf('{');
+  const end = stdout.lastIndexOf('}');
+  if (start < 0 || end <= start) return undefined;
+  try {
+    return asRecord(JSON.parse(stdout.slice(start, end + 1)));
+  } catch {
+    return undefined;
+  }
+}
+
+function claudeAuthOutcome(context: PoolContext, stdout: string): ProbeOutcome {
+  const parsed = parseJsonObject(stdout);
+  if (!parsed || typeof parsed.loggedIn !== 'boolean') {
+    return {
+      probeMode: 'probe-error',
+      networkUsed: false,
+      extra: { detail: 'probe-invalid-claude-auth' },
+      warnings: [`probe-error:${context.pool}:probe-invalid-claude-auth`],
+    };
+  }
+  if (!parsed.loggedIn) {
+    writeProbe(context, { status: 'auth-broken', reason: 'claude-not-logged-in' });
+    return { probeMode: 'active-api', networkUsed: false, extra: {}, warnings: [] };
+  }
+  if (typeof parsed.loginExpiresAt === 'string') {
+    const expiresAt = Date.parse(parsed.loginExpiresAt);
+    if (Number.isFinite(expiresAt) && expiresAt <= context.now) {
+      writeProbe(context, { status: 'auth-broken', reason: 'claude-login-expired' });
+      return { probeMode: 'active-api', networkUsed: false, extra: {}, warnings: [] };
+    }
+  }
+  const current = safeEffective(context);
+  if (current.status === 'auth-broken' || current.status === 'needs-reprobe') {
+    writeProbe(context, { status: 'healthy', reason: 'claude-auth-valid' });
+  }
+  return { probeMode: 'active-api', networkUsed: false, extra: {}, warnings: [] };
+}
+
 function defaultAgyUsageRunner(homeDir: string): AgyUsageRunner {
   return async (timeoutMs, env) => {
     const binary = resolveAgyBinary(env, homeDir);
@@ -679,6 +774,30 @@ async function probePool(
     return { outcome: { probeMode, networkUsed: false, extra: {}, warnings: [] }, health: safeEffective(context), entry: {} };
   }
   if (PASSIVE_UPSTREAMS.has(context.upstream)) {
+    if (context.upstream === 'anthropic') {
+      const result = await context.runClaudeAuth(context.timeoutMs, context.env);
+      if (!result.ok) {
+        if (result.missing) {
+          return {
+            outcome: { probeMode: 'passive-only', networkUsed: false, extra: { detail: result.reason }, warnings: [] },
+            health: safeEffective(context),
+            entry: { detail: result.reason },
+          };
+        }
+        return {
+          outcome: {
+            probeMode: 'probe-error',
+            networkUsed: false,
+            extra: { detail: result.reason },
+            warnings: [`probe-error:${context.pool}:${result.reason}`],
+          },
+          health: safeEffective(context),
+          entry: { detail: result.reason },
+        };
+      }
+      const outcome = claudeAuthOutcome(context, result.stdout);
+      return { outcome, health: safeEffective(context), entry: outcome.extra };
+    }
     return {
       outcome: { probeMode: 'passive-only', networkUsed: false, extra: {}, warnings: [] },
       health: safeEffective(context),
@@ -777,6 +896,7 @@ export async function runRoutingProbe(options: RunProbeOptions = {}): Promise<Pr
     now,
     fetcher: options.fetcher ?? globalThis.fetch,
     runAgyUsage: options.runAgyUsage ?? defaultAgyUsageRunner(homeDir),
+    runClaudeAuth: options.runClaudeAuth ?? defaultClaudeAuthRunner(homeDir),
     env,
     piAgentDir,
     dshHome,
