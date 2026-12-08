@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { lstat, readlink, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { applyInstructions, hostSkillRoots, instructionPlan } from './host-config.ts';
+import { planAgyHooks } from './agy-hooks.ts';
 import { planAgyMcp } from './agy-mcp.ts';
 import { planCodexMcp } from './codex-mcp.ts';
 import { present, replaceDirectory, treeHash } from './fs-atomic.ts';
@@ -16,6 +17,7 @@ import { stateHome } from './state-homes.ts';
 import { saveKittoState } from './state-io.ts';
 import { applyToolNode, describeToolNode, planToolNode } from './tool-node.ts';
 import type { InstructionPlan } from './host-config.ts';
+import type { AgyHooksPlan } from './agy-hooks.ts';
 import type { AgyMcpPlan } from './agy-mcp.ts';
 import type { McpOperation } from './codex-mcp.ts';
 import type { SourceRevision, State } from '../types/kitto.d.ts';
@@ -43,6 +45,7 @@ export interface ConfigurationPlan {
   instructions: InstructionPlan[];
   mcp: McpOperation[] | undefined;
   agyMcp: AgyMcpPlan | undefined;
+  agyHooks: AgyHooksPlan | undefined;
   toolNode: ToolNodePlan;
 }
 
@@ -124,14 +127,17 @@ export async function configurationPlan(state: State): Promise<ConfigurationPlan
   const mcp = state.agents.includes(HOST_SPECS.codex.name) ? await planCodexMcp(state) : undefined;
   const agyMcp = state.agents.includes(HOST_SPECS.agy.name) ? await planAgyMcp(state) : undefined;
   const toolNode = await planToolNode(state);
+  const agyHooks = state.agents.includes(HOST_SPECS.agy.name)
+    ? await planAgyHooks(state, { runtime: join(kittoHome(), 'runtime'), nodePath: toolNode.toolNode.path })
+    : undefined;
   describeToolNode(toolNode);
-  return { groups, instructions, mcp, agyMcp, toolNode };
+  return { groups, instructions, mcp, agyMcp, agyHooks, toolNode };
 }
 
 export async function deploy(state: State, apply: boolean, plan: ConfigurationPlan | undefined = undefined): Promise<void> {
-  const { groups, instructions, toolNode } = plan ?? (await configurationPlan(state));
+  const { groups, instructions, agyHooks, toolNode } = plan ?? (await configurationPlan(state));
   const deployment = apply ? sourceRevision(state.source) : undefined;
-  const { sync, postSkills } = planDeploy(state);
+  const { sync, postSkills } = planDeploy(state, { deps: { agy: { hooksPlan: agyHooks } } });
   for (const action of sync) await (apply ? action.apply() : action.preview());
   if (!apply) {
     const connectable = state.ready

@@ -12,23 +12,30 @@ function requireEnv(env: NodeJS.ProcessEnv, key: string): string {
   return value;
 }
 
-test('agy addendum and task-model-routing skill document native subagents and cross-family guard', () => {
+test('agy addendum and task-model-routing skill document native surfaces and family-based review guard', () => {
   const addendum = readFileSync(join(root, 'config/agy/AGENTS.md'), 'utf8');
   assert.match(addendum, /\$AGY_HOME\/AGENTS\.md/);
   assert.match(addendum, /invoke_subagent/);
-  assert.match(addendum, /禁止.*`agy-consult`/);
-  assert.match(addendum, /run-worker\.ts --host <pi\|codex>/);
+  assert.match(addendum, /run_workflow/);
+  assert.match(addendum, /agy-swarm/);
+  assert.match(addendum, /\/boost/);
+  assert.match(addendum, /\/teamwork/);
+  assert.match(addendum, /\/goal/);
+  assert.match(addendum, /严禁同家族自审/);
+  assert.match(addendum, /run-worker\.ts --host agy/);
   const routing = readFileSync(join(root, 'skills/task-model-routing/SKILL.md'), 'utf8');
   assert.match(routing, /Antigravity \(`agy`\)/);
   assert.match(routing, /flash_lite/);
+  assert.match(routing, /agy usage --json/);
+  assert.match(routing, /Claude 5\.5/);
 });
 
-test('createAgyAdapter exposes MCP sync, connect note, and detach actions', () => {
+test('createAgyAdapter exposes MCP and hook sync, connect note, and detach actions', () => {
   const adapter = createAgyAdapter();
   assert.equal(adapter.name, 'agy');
-  assert.equal(adapter.plan({ schema: 2, source: '', agents: ['agy'] }).length, 1);
+  assert.equal(adapter.plan({ schema: 2, source: '', agents: ['agy'] }).length, 2);
   assert.equal(adapter.planConnect({ schema: 2, source: '', agents: ['agy'] }).length, 1);
-  assert.equal((adapter.planDetach({ schema: 2, source: '', agents: ['agy'] }) as unknown[]).length, 2);
+  assert.equal((adapter.planDetach({ schema: 2, source: '', agents: ['agy'] }) as unknown[]).length, 3);
 });
 
 test('kitto setup, sync, hosts, and remove manage agy rules and preserve local content', (t) => {
@@ -43,12 +50,15 @@ test('kitto setup, sync, hosts, and remove manage agy rules and preserve local c
   mkdirSync(agyHome, { recursive: true });
   const target = join(agyHome, 'AGENTS.md');
   const mcpTarget = join(agyHome, 'mcp_config.json');
+  const hooksTarget = join(agyHome, 'hooks.json');
   writeFileSync(target, 'Local agy note\n');
   writeFileSync(mcpTarget, JSON.stringify({ mcpServers: { tolaria: { command: 'node', args: ['index.js'] } } }, null, 2));
+  writeFileSync(hooksTarget, JSON.stringify({ 'local-hook': { PreToolUse: [] } }, null, 2));
   commitAll(f, 'agy fixture');
 
   good(f.cli('setup', '--agents', 'agy', '--source', f.source, '--dry-run'));
   assert.equal(readFileSync(target, 'utf8'), 'Local agy note\n');
+  assert.deepEqual(readJson(hooksTarget), { 'local-hook': { PreToolUse: [] } });
 
   good(f.cli('setup', '--agents', 'agy', '--source', f.source));
   const deployed = readFileSync(target, 'utf8');
@@ -63,6 +73,16 @@ test('kitto setup, sync, hosts, and remove manage agy rules and preserve local c
   const deployedMcp = readJson(mcpTarget);
   assert.deepEqual(deployedMcp.mcpServers.tolaria, { command: 'node', args: ['index.js'] });
   assert.deepEqual(deployedMcp.mcpServers.codegraph, { command: 'codegraph', args: ['serve', '--mcp'] });
+  const deployedHooks = readJson(hooksTarget);
+  assert.deepEqual(deployedHooks['local-hook'], { PreToolUse: [] });
+  assert.ok(deployedHooks['kitto-guards']);
+  const kittoHome = requireEnv(f.env, 'KITTO_HOME');
+  const expectedPreTool = join(kittoHome, 'runtime', 'integration/agy-hooks/pre-tool-use.mjs');
+  const expectedPreInv = join(kittoHome, 'runtime', 'integration/agy-hooks/pre-invocation.mjs');
+  assert.equal(existsSync(expectedPreTool), true);
+  assert.equal(existsSync(expectedPreInv), true);
+  assert.match(JSON.stringify(deployedHooks['kitto-guards']), /integration\/agy-hooks\/pre-tool-use\.mjs/);
+  assert.match(JSON.stringify(deployedHooks['kitto-guards']), /integration\/agy-hooks\/pre-invocation\.mjs/);
 
   const commonPath = join(f.source, 'config/instructions/common.md');
   writeFileSync(commonPath, readFileSync(commonPath, 'utf8').replace('shared-marker', 'shared-marker-v2'));
@@ -86,4 +106,6 @@ test('kitto setup, sync, hosts, and remove manage agy rules and preserve local c
   assert.match(readFileSync(target, 'utf8'), /^Local agy note\n/);
   const detachedMcp = readJson(mcpTarget);
   assert.deepEqual(detachedMcp.mcpServers, { tolaria: { command: 'node', args: ['index.js'] } });
+  const detachedHooks = readJson(hooksTarget);
+  assert.deepEqual(detachedHooks, { 'local-hook': { PreToolUse: [] } });
 });

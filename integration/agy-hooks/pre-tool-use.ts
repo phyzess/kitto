@@ -1,0 +1,376 @@
+import { fileURLToPath } from 'node:url';
+import { sameLocation } from '../../lib/paths.ts';
+
+export interface PreToolUseInput {
+  modelName?: unknown;
+  toolCall?: {
+    name?: unknown;
+    args?: Record<string, unknown>;
+  };
+}
+
+export interface PreToolUseDecision {
+  decision?: 'allow' | 'deny' | 'ask' | 'force_ask';
+  reason?: string;
+}
+
+export interface PreToolUseOptions {
+  env?: Record<string, string | undefined>;
+}
+
+const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=(.*)$/u;
+const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env']);
+
+function inferFamily(model: string): string | undefined {
+  const lower = model.toLowerCase();
+  if (lower.includes('gemini')) return 'google';
+  if (lower.includes('claude')) return 'anthropic';
+  if (lower.includes('gpt') || /\bo[134]\b/u.test(lower)) return 'openai';
+  if (lower.includes('deepseek')) return 'deepseek';
+  if (lower.includes('grok')) return 'xai';
+  return undefined;
+}
+
+function splitSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  const flush = () => {
+    const trimmed = current.trim();
+    if (trimmed) segments.push(trimmed);
+    current = '';
+  };
+
+  for (let index = 0; index < command.length; index += 1) {
+    const ch = command[index];
+    const next = command[index + 1];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '$' && next === '(') {
+      flush();
+      index += 1;
+      continue;
+    }
+    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')' || ch === '`') {
+      flush();
+      continue;
+    }
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      flush();
+      index += 1;
+      continue;
+    }
+    if (ch === '|' || ch === '&') {
+      flush();
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+  return segments;
+}
+
+function tokenize(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let hasToken = false;
+
+  for (let index = 0; index < segment.length; index += 1) {
+    const ch = segment[index];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/u.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+function unwrapSegment(tokens: string[]): { envVars: Record<string, string>; words: string[] } {
+  const envVars: Record<string, string> = {};
+  let index = 0;
+
+  while (index < tokens.length) {
+    const word = tokens[index];
+    const assign = ENV_ASSIGN.exec(word);
+    if (assign) {
+      const eq = word.indexOf('=');
+      envVars[word.slice(0, eq)] = assign[1];
+      index += 1;
+      continue;
+    }
+    if (word === 'sudo' || word === 'command' || word === 'nohup') {
+      index += 1;
+      while (index < tokens.length && tokens[index].startsWith('-')) {
+        const flag = tokens[index];
+        index += 1;
+        if (word === 'sudo' && (flag === '-u' || flag === '-g' || flag === '-C' || flag === '-h')) index += 1;
+      }
+      continue;
+    }
+    if (word === 'env') {
+      index += 1;
+      while (index < tokens.length) {
+        const next = tokens[index];
+        if (next === '-u' || next === '-C' || next === '-S') {
+          index += 2;
+          continue;
+        }
+        if (next.startsWith('-')) {
+          index += 1;
+          continue;
+        }
+        const envAssign = ENV_ASSIGN.exec(next);
+        if (envAssign) {
+          const eq = next.indexOf('=');
+          envVars[next.slice(0, eq)] = envAssign[1];
+          index += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (word === 'timeout') {
+      index += 1;
+      while (index < tokens.length && tokens[index].startsWith('-')) {
+        const flag = tokens[index];
+        index += 1;
+        if (flag === '-k' || flag === '-s' || flag === '--kill-after' || flag === '--signal') index += 1;
+      }
+      if (index < tokens.length) index += 1;
+      continue;
+    }
+    break;
+  }
+
+  return { envVars, words: tokens.slice(index) };
+}
+
+function flagValue(words: string[], names: readonly string[]): string | undefined {
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index];
+    if (word === '--') break;
+    if (names.includes(word)) return words[index + 1];
+    for (const name of names) {
+      if (word.startsWith(`${name}=`)) return word.slice(name.length + 1);
+    }
+  }
+  return undefined;
+}
+
+function checkSameFamilySegment(
+  words: string[],
+  envVars: Record<string, string>,
+  sessionFamily: string,
+  processEnv: Record<string, string | undefined>,
+): PreToolUseDecision | null {
+  const agyAskIndex = words.findIndex((word) => /(?:^|\/)agy-ask\.ts$/u.test(word));
+  if (agyAskIndex >= 0) {
+    const rest = words.slice(agyAskIndex + 1);
+    if (rest.some((word) => word === '--selftest' || word === '-h' || word === '--help')) return null;
+    const requestedModel = flagValue(rest, ['-m', '--model']) ?? envVars.AGY_ASK_MODEL ?? processEnv.AGY_ASK_MODEL ?? 'gemini-4-neon';
+    const targetFamily = inferFamily(requestedModel);
+    if (targetFamily && targetFamily === sessionFamily) {
+      return {
+        decision: 'deny',
+        reason: `Kitto policy guard: blocked same-family agy-consult self-invocation (${sessionFamily}). Pass an explicit cross-family -m model (for example claude-opus-5-5-high) or delegate via run-worker.ts --host codex|pi.`,
+      };
+    }
+  }
+
+  const runWorkerIndex = words.findIndex((word) => /(?:^|\/)run-worker\.ts$/u.test(word));
+  if (runWorkerIndex >= 0) {
+    const rest = words.slice(runWorkerIndex + 1);
+    if (rest.some((word) => word === '-h' || word === '--help')) return null;
+    const host = flagValue(rest, ['--host']);
+    const mode = flagValue(rest, ['--mode']) ?? 'read-only';
+    if (host === 'agy' && mode !== 'write') {
+      const requestedModel = flagValue(rest, ['--model']);
+      const targetFamily = requestedModel ? inferFamily(requestedModel) : sessionFamily;
+      if (targetFamily && targetFamily === sessionFamily) {
+        return {
+          decision: 'deny',
+          reason: `Kitto policy guard: blocked same-family read-only run-worker --host agy self-invocation (${sessionFamily}). Pass an explicit cross-family --model or use --host codex|pi.`,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+function isDangerousRmTarget(target: string): boolean {
+  const normalized = target.trim();
+  return (
+    normalized === '/' ||
+    normalized === '/*' ||
+    normalized === '~' ||
+    normalized === '~/' ||
+    normalized === '~/*' ||
+    normalized === '$HOME' ||
+    normalized === '$HOME/' ||
+    normalized === '$HOME/*' ||
+    normalized === '${HOME}' ||
+    normalized === '${HOME}/' ||
+    normalized === '${HOME}/*'
+  );
+}
+
+function checkDestructiveSegment(words: string[]): PreToolUseDecision | null {
+  if (!words.length) return null;
+  const bin = words[0].split('/').pop() ?? '';
+
+  if (bin === 'git') {
+    let index = 1;
+    while (index < words.length && words[index].startsWith('-')) {
+      const flag = words[index];
+      index += 1;
+      if (GIT_VALUE_FLAGS.has(flag)) index += 1;
+    }
+    const sub = words[index];
+    const rest = words.slice(index + 1);
+    if (sub === 'push') {
+      const hasForce = rest.some(
+        (arg) =>
+          arg === '--force' ||
+          arg === '--force-with-lease' ||
+          arg.startsWith('--force-with-lease=') ||
+          (/^-[a-zA-Z]+$/u.test(arg) && arg.includes('f')) ||
+          (arg.startsWith('+') && arg.length > 1),
+      );
+      if (hasForce) return { decision: 'force_ask', reason: 'Kitto guard: force push requires explicit user confirmation.' };
+    } else if (sub === 'reset' && rest.includes('--hard')) {
+      return { decision: 'force_ask', reason: 'Kitto guard: git reset --hard requires explicit user confirmation.' };
+    } else if (sub === 'clean') {
+      const hasForce = rest.some((arg) => arg === '--force' || (/^-[a-zA-Z]+$/u.test(arg) && arg.includes('f')));
+      if (hasForce) return { decision: 'force_ask', reason: 'Kitto guard: git clean -f requires explicit user confirmation.' };
+    }
+  }
+
+  if (bin === 'rm') {
+    let recursive = false;
+    let force = false;
+    let endOfFlags = false;
+    const targets: string[] = [];
+    for (const arg of words.slice(1)) {
+      if (!endOfFlags && arg === '--') {
+        endOfFlags = true;
+        continue;
+      }
+      if (!endOfFlags && arg.startsWith('--')) {
+        if (arg === '--recursive') recursive = true;
+        if (arg === '--force') force = true;
+        continue;
+      }
+      if (!endOfFlags && arg.startsWith('-') && arg.length > 1) {
+        if (arg.includes('r') || arg.includes('R')) recursive = true;
+        if (arg.includes('f')) force = true;
+        continue;
+      }
+      targets.push(arg);
+    }
+    if (recursive && force && targets.some(isDangerousRmTarget)) {
+      return { decision: 'force_ask', reason: 'Kitto guard: recursive root/home removal requires explicit user confirmation.' };
+    }
+  }
+
+  return null;
+}
+
+export function evaluatePreToolUse(payload: PreToolUseInput, options: PreToolUseOptions = {}): PreToolUseDecision {
+  const toolName = typeof payload.toolCall?.name === 'string' ? payload.toolCall.name : '';
+  if (toolName !== 'run_command') return {};
+  const args = payload.toolCall?.args;
+  const command = typeof args?.CommandLine === 'string' ? args.CommandLine : '';
+  if (!command.trim()) return {};
+
+  const sessionModel = typeof payload.modelName === 'string' ? payload.modelName : '';
+  const sessionFamily = inferFamily(sessionModel);
+  const env = options.env ?? process.env;
+
+  let destructiveDecision: PreToolUseDecision | null = null;
+  for (const segment of splitSegments(command)) {
+    const tokens = tokenize(segment);
+    if (!tokens.length) continue;
+    const { envVars, words } = unwrapSegment(tokens);
+    if (sessionFamily) {
+      const blocked = checkSameFamilySegment(words, envVars, sessionFamily, env);
+      if (blocked) return blocked;
+    }
+    if (!destructiveDecision) {
+      destructiveDecision = checkDestructiveSegment(words);
+    }
+  }
+
+  return destructiveDecision ?? {};
+}
+
+async function runCli(): Promise<void> {
+  process.stdin.setEncoding('utf8');
+  let raw = '';
+  for await (const chunk of process.stdin) raw += chunk;
+  let payload: PreToolUseInput = {};
+  if (raw.trim()) {
+    try {
+      payload = JSON.parse(raw) as PreToolUseInput;
+    } catch {
+      process.stdout.write('{}\n');
+      return;
+    }
+  }
+  process.stdout.write(`${JSON.stringify(evaluatePreToolUse(payload))}\n`);
+}
+
+if (process.argv[1] && sameLocation(process.argv[1], fileURLToPath(import.meta.url))) {
+  await runCli();
+}
