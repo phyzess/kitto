@@ -169,3 +169,60 @@ test('host-usage aggregates Pi actual, Claude allocated, Codex deduplicated/fork
   assert.match(filtered.stdout, /4 sessions/);
   assert.match(filtered.stdout, /1 agy session\(s\) omitted by --project/);
 });
+
+test('host-usage parses DSH zstd sessions, isolates malformed lines, and reports missing zstd', (t: TestContext) => {
+  const base = mkdtempSync(join(tmpdir(), 'kitto-host-usage-dsh-'));
+  t.onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+  const bin = join(base, 'bin');
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, 'zstd'),
+    `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' -e 'const fs=require("node:fs");process.stdout.write(fs.readFileSync(process.argv[1]))' "$2"\n`,
+    { mode: 0o755 },
+  );
+
+  const nowMs = Date.now();
+  const sessDir = join(base, '.dsh', 'sessions', 'proj', 'dsh-sess-1');
+  mkdirSync(sessDir, { recursive: true });
+  writeFileSync(
+    join(sessDir, 'session.v4.jsonl.zstd'),
+    [
+      JSON.stringify({ type: 'session', cwd: '/work/app', createdAt: nowMs }),
+      JSON.stringify({
+        type: 'assistant/message',
+        time: nowMs,
+        data: {
+          usage: { inputTokens: 1000, cacheReadTokens: 4000, outputTokens: 200 },
+          message: { source: { provider: 'openai-codex', model: 'gpt-6.2-sol' } },
+        },
+      }),
+      'PRIVATE_BAD_LINE',
+      JSON.stringify({
+        type: 'assistant/message',
+        time: nowMs,
+        data: { usage: { inputTokens: -1 } },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const ok = spawnSync(process.execPath, [script, '--home', base, '--hosts', 'dsh', '--days', '7', '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: bin },
+  });
+  assert.equal(ok.status, 0, ok.stderr);
+  const parsed = JSON.parse(ok.stdout);
+  assert.equal(parsed.totals.sessions, 1);
+  assert.equal(parsed.byHost.dsh.calls, 1);
+  assert.equal(parsed.byHost.dsh.input, 1000);
+  assert.equal(parsed.byHost.dsh.cacheRead, 4000);
+  assert.equal(parsed.byHost.dsh.output, 200);
+  assert.match(parsed.diagnostics.join('\n'), /skipped 2 malformed line/);
+  assert.doesNotMatch(ok.stdout, /PRIVATE_/);
+
+  const missingZstd = spawnSync(process.execPath, [script, '--home', base, '--hosts', 'dsh', '--days', '7', '--json'], {
+    encoding: 'utf8',
+    env: { HOME: base, PATH: join(base, 'empty-bin') },
+  });
+  assert.equal(missingZstd.status, 2);
+  assert.match(missingZstd.stderr, /install zstd/i);
+});

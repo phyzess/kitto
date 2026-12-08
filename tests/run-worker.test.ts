@@ -243,6 +243,8 @@ test('Agy dispatch parses JSON output, enforces read-only settings, scrubs API k
       'claude-opus-5-5',
       '--effort',
       'high',
+      '-r',
+      'conv-42',
       '--json-schema',
       '{"type":"string"}',
       '--json',
@@ -271,6 +273,7 @@ test('Agy dispatch parses JSON output, enforces read-only settings, scrubs API k
   assert.ok(inv.args.includes('--settings'));
   assert.equal(inv.args[inv.args.indexOf('--mode') + 1], 'plan');
   assert.ok(inv.args.includes('--effort'));
+  assert.equal(inv.args[inv.args.indexOf('--conversation') + 1], 'conv-42');
   assert.ok(inv.args.includes('--json-schema'));
 
   const rw = f.run(['--host', 'agy', '-C', f.workdir, '--mode', 'write', '--allow-slash-commands', '/goal fix tests']);
@@ -292,6 +295,7 @@ test.for([
   { args: ['--host', 'pi', 'prompt'], status: 2, message: /missing -C/ },
   { args: ['--host', 'pi', '-C', '.', '--mode', 'unsafe', 'prompt'], status: 2, message: /mode must be/ },
   { args: ['--host', 'pi', '-C', '.', '--effort', 'high', 'prompt'], status: 2, message: /only supported with --host agy/ },
+  { args: ['--host', 'pi', '-C', '.', '--resume', 'conv-1', 'prompt'], status: 2, message: /only supported with --host agy/ },
   { args: ['--host', 'agy', '-C', '.', '--effort', 'turbo', 'prompt'], status: 2, message: /--effort must be/ },
   { args: ['--host', 'pi', '-C', '.', '--timeout', '1.5m', 'prompt'], status: 2, message: /cannot parse duration/ },
   { args: ['--host', 'pi', '-C', '.', '--prompt-file', './missing-prompt'], status: 2, message: /cannot read prompt file/ },

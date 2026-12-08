@@ -14,11 +14,14 @@ import type { State } from '../types/kitto.d.ts';
 const preToolScript = fileURLToPath(new URL('../integration/agy-hooks/pre-tool-use.ts', import.meta.url));
 const preInvScript = fileURLToPath(new URL('../integration/agy-hooks/pre-invocation.ts', import.meta.url));
 
-test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on destructive shell commands including wrappers and multiline', () => {
+test('PreToolUse hook blocks same-family run-worker and prompts on destructive shell commands including wrappers and multiline', () => {
   const blockedDefault = evaluatePreToolUse(
     {
       modelName: 'gemini-4-neon-high',
-      toolCall: { name: 'run_command', args: { CommandLine: 'node ~/.agents/skills/agy-consult/scripts/agy-ask.ts "review"' } },
+      toolCall: {
+        name: 'run_command',
+        args: { CommandLine: 'node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo "review"' },
+      },
     },
     { env: {} },
   );
@@ -30,33 +33,15 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
       modelName: 'gemini-4-neon-high',
       toolCall: {
         name: 'run_command',
-        args: { CommandLine: 'git commit -m "chore" && node ~/.agents/skills/agy-consult/scripts/agy-ask.ts "review"' },
+        args: {
+          CommandLine:
+            'git commit -m "chore" && node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo "review"',
+        },
       },
     },
     { env: {} },
   );
   assert.equal(chainedFlags.decision, 'deny');
-
-  const inlineEnvBlocked = evaluatePreToolUse(
-    {
-      modelName: 'claude-opus-5-5-high',
-      toolCall: {
-        name: 'run_command',
-        args: { CommandLine: 'AGY_ASK_MODEL=claude-sonnet-5-5-high node agy-ask.ts "review"' },
-      },
-    },
-    { env: {} },
-  );
-  assert.equal(inlineEnvBlocked.decision, 'deny');
-
-  const processEnvBlocked = evaluatePreToolUse(
-    {
-      modelName: 'claude-opus-5-5-high',
-      toolCall: { name: 'run_command', args: { CommandLine: 'node agy-ask.ts "review"' } },
-    },
-    { env: { AGY_ASK_MODEL: 'claude-sonnet-5-5' } },
-  );
-  assert.equal(processEnvBlocked.decision, 'deny');
 
   const runWorkerSameFamily = evaluatePreToolUse(
     {
@@ -99,26 +84,14 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
   );
   assert.deepEqual(runWorkerCrossFamily, { decision: 'allow' });
 
-  const allowedCrossFamily = evaluatePreToolUse(
+  const allowedHelp = evaluatePreToolUse(
     {
       modelName: 'gemini-4-neon-high',
-      toolCall: {
-        name: 'run_command',
-        args: { CommandLine: 'node ~/.agents/skills/agy-consult/scripts/agy-ask.ts -m claude-opus-5-5-high "review"' },
-      },
+      toolCall: { name: 'run_command', args: { CommandLine: 'node skills/dev-orchestration/scripts/run-worker.ts --help' } },
     },
     { env: {} },
   );
-  assert.deepEqual(allowedCrossFamily, { decision: 'allow' });
-
-  const allowedSelftest = evaluatePreToolUse(
-    {
-      modelName: 'gemini-4-neon-high',
-      toolCall: { name: 'run_command', args: { CommandLine: 'node agy-ask.ts --selftest' } },
-    },
-    { env: {} },
-  );
-  assert.deepEqual(allowedSelftest, { decision: 'allow' });
+  assert.deepEqual(allowedHelp, { decision: 'allow' });
 
   for (const cmd of [
     'git push --force origin main',
@@ -150,8 +123,8 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
   assert.deepEqual(safeCmd, { decision: 'allow' });
 
   for (const cmd of [
-    'git add skills/agy-consult/scripts/agy-ask.ts',
-    'git diff skills/agy-consult/scripts/agy-ask.ts',
+    'git add skills/dev-orchestration/scripts/run-worker.ts',
+    'git diff skills/dev-orchestration/scripts/run-worker.ts',
     'rg -n effort skills/dev-orchestration/scripts/run-worker.ts',
   ]) {
     assert.deepEqual(
@@ -173,7 +146,10 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
   const cli = spawnSync(process.execPath, [preToolScript], {
     input: JSON.stringify({
       modelName: 'claude-opus-5-5-high',
-      toolCall: { name: 'run_command', args: { CommandLine: 'node agy-ask.ts -m claude-sonnet-5-5-high "check"' } },
+      toolCall: {
+        name: 'run_command',
+        args: { CommandLine: 'node run-worker.ts --host agy -C /repo --model claude-sonnet-5-5-high "check"' },
+      },
     }),
     encoding: 'utf8',
   });

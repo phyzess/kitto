@@ -709,67 +709,6 @@ test('promote copies an active project entry to global and archives the project 
   assert.match(secondPromote.stderr, /active project entry not found/u);
 });
 
-test('migrate imports legacy .pi/hindsight.jsonl idempotently, preserves it, and recall emits stderr warning', (t) => {
-  const box = sandbox(t);
-  initGitRepo(box.repo, box.env, 'https://github.com/org/legacy-repo.git');
-
-  const legacyDir = join(box.repo, '.pi');
-  const legacyFile = join(legacyDir, 'hindsight.jsonl');
-  mkdirSync(legacyDir, { recursive: true });
-  const v1A = { timestamp: '2026-01-01T00:00:00.000Z', context: 'legacy-1', insight: 'one', tags: ['v1'], file_paths: [] };
-  const v1B = { timestamp: '2026-01-02T00:00:00.000Z', context: 'legacy-2', insight: 'two', tags: [], file_paths: ['a.ts'] };
-  const rawLegacy = `${JSON.stringify(v1A)}\nbad json line\n${JSON.stringify(v1B)}\n`;
-  writeFileSync(legacyFile, rawLegacy);
-
-  const recallBefore = run(box, ['recall', '--dir', box.repo, '--json']);
-  assert.equal(recallBefore.status, 0, recallBefore.stderr);
-  assert.match(recallBefore.stderr, /hindsight\.ts migrate/u);
-  assert.deepEqual(JSON.parse(recallBefore.stdout), []);
-
-  const globalOnly = run(box, ['recall', '--scope', 'global', '--dir', box.repo, '--json']);
-  assert.equal(globalOnly.status, 0, globalOnly.stderr);
-  assert.equal(globalOnly.stderr, '');
-
-  const firstMigrate = run(box, ['migrate', '--dir', box.repo, '--json']);
-  assert.equal(firstMigrate.status, 0, firstMigrate.stderr);
-  assert.match(firstMigrate.stderr, /skipped 1 malformed line/u);
-  const firstReport = JSON.parse(firstMigrate.stdout) as {
-    migrated: number;
-    skipped: number;
-    malformed: number;
-    legacyPreserved: boolean;
-  };
-  assert.equal(firstReport.migrated, 2);
-  assert.equal(firstReport.skipped, 0);
-  assert.equal(firstReport.malformed, 1);
-  assert.equal(firstReport.legacyPreserved, true);
-  assert.equal(readFileSync(legacyFile, 'utf8'), rawLegacy);
-
-  const recalledAfter = run(box, ['recall', '--dir', box.repo, '--json']);
-  assert.equal(recalledAfter.status, 0, recalledAfter.stderr);
-  assert.match(recalledAfter.stderr, /hindsight\.ts migrate/u);
-  const migratedEntries = JSON.parse(recalledAfter.stdout) as Entry[];
-  assert.equal(migratedEntries.length, 2);
-  assert.match(migratedEntries[0].id, /^v1-[0-9a-f]{16}$/u);
-  assert.equal(migratedEntries[0].scope, 'project');
-
-  const secondMigrate = run(box, ['migrate', '--dir', box.repo, '--json']);
-  assert.equal(secondMigrate.status, 0, secondMigrate.stderr);
-  const secondReport = JSON.parse(secondMigrate.stdout) as { migrated: number; skipped: number };
-  assert.equal(secondReport.migrated, 0);
-  assert.equal(secondReport.skipped, 2);
-
-  rmSync(legacyFile);
-  const recallClean = run(box, ['recall', '--dir', box.repo, '--json']);
-  assert.equal(recallClean.status, 0, recallClean.stderr);
-  assert.equal(recallClean.stderr, '');
-  assert.equal((JSON.parse(recallClean.stdout) as Entry[]).length, 2);
-
-  const missingMigrate = run(box, ['migrate', '--dir', box.repo, '--json']);
-  assert.equal(missingMigrate.status, 0, missingMigrate.stderr);
-  assert.equal((JSON.parse(missingMigrate.stdout) as { missing: boolean; migrated: number }).missing, true);
-});
-
 test('help succeeds and invalid usage exits with status 2', (t) => {
   const box = sandbox(t);
   const help = run(box, ['--help']);
@@ -997,7 +936,6 @@ test('search rejects --include-docs on all non-search subcommands with exit code
     ['recall', '--include-docs', '--dir', box.repo],
     ['promote', 'id-1', '--include-docs', '--dir', box.repo],
     ['archive', 'id-1', '--include-docs', '--dir', box.repo],
-    ['migrate', '--include-docs', '--dir', box.repo],
     ['project-key', '--include-docs', '--dir', box.repo],
   ];
   for (const args of invalidCases) {

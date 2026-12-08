@@ -1,9 +1,10 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import type { Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
-export type HostKind = 'pi' | 'claude' | 'codex' | 'agy';
+export type HostKind = 'pi' | 'claude' | 'codex' | 'agy' | 'dsh';
 export type CostProvenance = 'actual' | 'allocated' | 'estimated' | 'unpriced';
 
 export interface TokenUsage {
@@ -22,6 +23,7 @@ export interface ModelRate {
 
 interface ParsedOptions {
   home: string;
+  explicitHome: boolean;
   hosts: HostKind[];
   project: string | null;
   days: number | null;
@@ -68,7 +70,7 @@ interface AggregatedRow {
   totalUsd: number;
 }
 
-const ALL_HOSTS: readonly HostKind[] = ['pi', 'claude', 'codex', 'agy'];
+const ALL_HOSTS: readonly HostKind[] = ['pi', 'claude', 'codex', 'agy', 'dsh'];
 
 const DEFAULT_RATES_PER_MILLION: Record<string, ModelRate> = {
   'claude-opus-4-8': { input: 5, cacheRead: 0.5, output: 25, cacheWrite: 6.25 },
@@ -89,10 +91,10 @@ const DEFAULT_RATES_PER_MILLION: Record<string, ModelRate> = {
   'grok-4.7': { input: 2, cacheRead: 0.5, output: 6, cacheWrite: null },
 };
 
-const USAGE = `Usage: host-usage.ts [--home DIR] [--hosts pi,claude,codex,agy] [--project PREFIX] [--days N] [--limit N] [--json] [--price MODEL=in,cache,out[,write]]
+const USAGE = `Usage: host-usage.ts [--home DIR] [--hosts pi,claude,codex,agy,dsh] [--project PREFIX] [--days N] [--limit N] [--json] [--price MODEL=in,cache,out[,write]]
 
-  --home DIR      Home directory containing .pi/, .claude/, .codex/, .gemini/ (default ~/)
-  --hosts LIST    Comma-separated hosts to scan: pi,claude,codex,agy (default all)
+  --home DIR      Home directory containing .pi/, .claude/, .codex/, .gemini/, .dsh/ (default ~/)
+  --hosts LIST    Comma-separated hosts to scan: pi,claude,codex,agy,dsh (default all)
   --project PATH  Keep sessions whose cwd starts with PATH
   --days N        Keep usage from the last N local days (default 7; 0 for all)
   --limit N       Max rows in the top-sessions table (default 10)
@@ -131,6 +133,7 @@ function parsePriceSpec(spec: string): [string, ModelRate] {
 
 function parseArgs(argv: readonly string[]): ParsedOptions {
   let home = homedir();
+  let explicitHome = false;
   let hosts: HostKind[] = [...ALL_HOSTS];
   let project: string | null = null;
   let days: number | null = 7;
@@ -151,13 +154,14 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       process.exit(0);
     } else if (arg === '--home') {
       home = resolve(next());
+      explicitHome = true;
     } else if (arg === '--hosts') {
       const items = next()
         .split(',')
         .map((item) => item.trim())
         .filter(Boolean);
-      if (!items.length || items.some((item) => item !== 'pi' && item !== 'claude' && item !== 'codex' && item !== 'agy')) {
-        fail('--hosts must be a comma-separated subset of pi,claude,codex,agy');
+      if (!items.length || items.some((item) => !ALL_HOSTS.includes(item as HostKind))) {
+        fail('--hosts must be a comma-separated subset of pi,claude,codex,agy,dsh');
       }
       hosts = [...new Set(items as HostKind[])];
     } else if (arg === '--project') {
@@ -179,7 +183,7 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       fail(`unknown argument ${arg}`);
     }
   }
-  return { home, hosts, project, days, limit, json, prices };
+  return { home, explicitHome, hosts, project, days, limit, json, prices };
 }
 
 function num(value: unknown): number {
@@ -508,6 +512,111 @@ function* walkAgyTranscripts(brainRoot: string): Generator<string> {
   }
 }
 
+function* walkDshSessions(sessionsRoot: string): Generator<string> {
+  if (!existsSync(sessionsRoot)) return;
+  let projects: Dirent[];
+  try {
+    projects = readdirSync(sessionsRoot, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const project of projects) {
+    if (!project.isDirectory()) continue;
+    const projectDir = join(sessionsRoot, project.name);
+    let sessions: Dirent[];
+    try {
+      sessions = readdirSync(projectDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const session of sessions) {
+      if (!session.isDirectory()) continue;
+      const file = join(projectDir, session.name, 'session.v4.jsonl.zstd');
+      if (existsSync(file)) yield file;
+    }
+  }
+}
+
+function parseDshSession(file: string, sinceMs: number | null, diagnostics: string[]): SessionSummary {
+  const summary: SessionSummary = {
+    host: 'dsh',
+    sessionId: basename(dirname(file)),
+    file,
+    cwd: null,
+    startedAt: null,
+    lastActivity: null,
+    calls: 0,
+    byDayModel: {},
+    sessionActualUsd: null,
+  };
+  const res = spawnSync('zstd', ['-dc', file], { maxBuffer: 64 * 1024 * 1024 });
+  if (res.error && (res.error as NodeJS.ErrnoException).code === 'ENOENT') {
+    fail('could not decompress dsh sessions; install zstd (the `zstd` executable was not found on PATH)');
+  }
+  if (res.error || res.status !== 0 || res.signal) {
+    diagnostics.push(`dsh session ${summary.sessionId} had decompression error (recovered partial output)`);
+  }
+  const stdout = res.stdout instanceof Buffer ? res.stdout.toString('utf8') : String(res.stdout ?? '');
+  let malformed = 0;
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let row: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(line);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      row = parsed as Record<string, unknown>;
+    } catch {
+      malformed += 1;
+      continue;
+    }
+    if (row.type === 'session') {
+      if (typeof row.cwd === 'string' && row.cwd) summary.cwd = row.cwd;
+      const created = toIso(row.createdAt);
+      if (created && !summary.startedAt) summary.startedAt = created;
+      continue;
+    }
+    if (row.type === 'assistant/message') {
+      const data = (row.data ?? {}) as Record<string, unknown>;
+      const usage = data.usage as Record<string, unknown> | undefined;
+      if (!usage || typeof usage !== 'object' || Array.isArray(usage)) continue;
+      const iso = toIso(row.time);
+      if (!iso) {
+        malformed += 1;
+        continue;
+      }
+      if (!summary.startedAt) summary.startedAt = iso;
+      summary.lastActivity = iso;
+      const input = usage.inputTokens ?? 0;
+      const cacheRead = usage.cacheReadTokens ?? 0;
+      const output = usage.outputTokens ?? 0;
+      if (
+        typeof input !== 'number' ||
+        !Number.isFinite(input) ||
+        input < 0 ||
+        typeof cacheRead !== 'number' ||
+        !Number.isFinite(cacheRead) ||
+        cacheRead < 0 ||
+        typeof output !== 'number' ||
+        !Number.isFinite(output) ||
+        output < 0
+      ) {
+        malformed += 1;
+        continue;
+      }
+      const message = (data.message ?? {}) as Record<string, unknown>;
+      const source = (message.source ?? {}) as Record<string, unknown>;
+      const provider = typeof source.provider === 'string' ? source.provider : '';
+      const model = typeof source.model === 'string' ? source.model : '';
+      const modelKey = provider && model ? `${provider}/${model}` : model || 'unknown';
+      const recorded = recordBucket(summary.byDayModel, sinceMs, iso, modelKey, { input, cacheRead, cacheWrite: 0, output });
+      if (recorded) summary.calls += 1;
+    }
+  }
+  if (malformed > 0) diagnostics.push(`dsh session ${summary.sessionId} skipped ${malformed} malformed line(s)`);
+  return summary;
+}
+
 function* walkJsonlFiles(root: string): Generator<string> {
   if (!existsSync(root)) return;
   let entries: Dirent[];
@@ -626,11 +735,16 @@ function main(): void {
   if (options.hosts.includes('agy')) {
     roots.push({ host: 'agy', dir: join(options.home, '.gemini', 'antigravity-cli', 'brain') });
   }
+  if (options.hosts.includes('dsh')) {
+    const dshHome = !options.explicitHome && process.env.DSH_HOME ? resolve(process.env.DSH_HOME) : join(options.home, '.dsh');
+    roots.push({ host: 'dsh', dir: join(dshHome, 'sessions') });
+  }
 
   const parsedMap = new Map<string, SessionSummary>();
+  const diagnostics: string[] = [];
   let agyOmittedWithoutCwd = 0;
   for (const { host, dir } of roots) {
-    const files = host === 'agy' ? walkAgyTranscripts(dir) : walkJsonlFiles(dir);
+    const files = host === 'agy' ? walkAgyTranscripts(dir) : host === 'dsh' ? walkDshSessions(dir) : walkJsonlFiles(dir);
     for (const file of files) {
       if (sinceMs !== null && mtimeMsOf(file) < sinceMs) continue;
       const parsed =
@@ -640,7 +754,9 @@ function main(): void {
             ? parseClaudeSession(file, sinceMs)
             : host === 'codex'
               ? parseCodexSession(file, sinceMs)
-              : parseAgySession(file, sinceMs);
+              : host === 'dsh'
+                ? parseDshSession(file, sinceMs, diagnostics)
+                : parseAgySession(file, sinceMs);
       if (parsed.calls === 0) continue;
       if (options.project !== null && (!parsed.cwd || !resolve(parsed.cwd).startsWith(options.project))) {
         if (host === 'agy' && !parsed.cwd) agyOmittedWithoutCwd += 1;
@@ -651,7 +767,6 @@ function main(): void {
       if (!existing || mtimeMsOf(parsed.file) >= mtimeMsOf(existing.file)) parsedMap.set(key, parsed);
     }
   }
-  const diagnostics: string[] = [];
   if (agyOmittedWithoutCwd > 0) {
     diagnostics.push(`${agyOmittedWithoutCwd} agy session(s) omitted by --project because transcript lacks cwd`);
   }
