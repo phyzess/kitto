@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
-import { checkDocsDrift } from '../scripts/check-docs-drift.ts';
+import { checkDocsDrift } from '../scripts/check-repo.ts';
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
 

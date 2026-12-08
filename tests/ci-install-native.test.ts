@@ -31,10 +31,7 @@ function fixture(t: TestContext) {
     writeFileSync(join(dir, 'package.json'), JSON.stringify({
       name: '@pnpm/exe.linux-x64', version: mode === 'wrong-version' ? '0.0.0' : '${pnpmVersion}',
     }));
-    const header = Buffer.alloc(20);
-    Buffer.from('7f454c4602010100', 'hex').copy(header);
-    header.writeUInt16LE(62, 18);
-    writeFileSync(join(dir, 'pnpm'), mode === 'text' ? 'not a native binary' : header, { mode: 0o700 });
+    writeFileSync(join(dir, 'pnpm'), '#!/bin/sh\\necho wrong\\n', { mode: mode === 'non-exec' ? 0o600 : 0o700 });
     if (mode === 'occupied') writeFileSync(join(bin, 'pnpm'), 'existing');
   `,
   );
@@ -116,7 +113,7 @@ test('invalid RUNNER_TEMP and an occupied prefix fail before npm is invoked', (t
 });
 
 const invalidInstallations: Array<[string, RegExp]> = [
-  ['text', /Expected a native pnpm executable/],
+  ['non-exec', /Expected a regular executable pnpm file/],
   ['wrong-version', /Unexpected native package/],
   ['occupied', /EEXIST/],
 ];

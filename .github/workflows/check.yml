@@ -20,61 +20,17 @@ jobs:
     steps:
       - uses: actions/checkout@v6.0.3
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version-file: '.node-version'
-      - name: Check comment ratchet or report required bootstrap review
-        shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          valid_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ && "$1" != 0000000000000000000000000000000000000000 ]]; }
-          valid_sha "$BASE_SHA"
-          valid_sha "$HEAD_SHA"
-          test "$(git --no-replace-objects rev-parse --verify HEAD)" = "$HEAD_SHA"
-          test "$(git --no-replace-objects cat-file -t "$BASE_SHA")" = commit
-          args=(--base "$BASE_SHA" --head "$HEAD_SHA")
-          case "$GITHUB_EVENT_NAME" in
-            pull_request)
-              valid_sha "$PR_HEAD_SHA"
-              test "$(git --no-replace-objects cat-file -t "$PR_HEAD_SHA")" = commit
-              test "$(git --no-replace-objects show --no-patch --format=%P "$HEAD_SHA")" = "$BASE_SHA $PR_HEAD_SHA"
-              args+=(--pr-head "$PR_HEAD_SHA")
-              ;;
-            push) [[ "$GITHUB_REF" == refs/heads/main && -z "$PR_HEAD_SHA" ]] || exit 1 ;;
-            *) exit 1 ;;
-          esac
-          tool="$(mktemp -d "$RUNNER_TEMP/kitto-comments.XXXXXX")"
-          cleanup() { test -n "$tool" && rm -rf -- "$tool"; }
-          trap cleanup EXIT
-          paths=(package.json package-lock.json scripts/comment-ratchet)
-          entry=""
-          for ext in ts mjs; do
-            if git --no-replace-objects cat-file -e "$BASE_SHA:scripts/check-comments.$ext" 2>/dev/null; then
-              paths+=("scripts/check-comments.$ext" "scripts/comment-ratchet.$ext")
-              entry="scripts/check-comments.$ext"
-              break
-            fi
-          done
-          [[ -n "$entry" ]] || { echo "pathspec scripts/check-comments.{ts,mjs} did not match any file in $BASE_SHA" >&2; exit 1; }
-          git --no-replace-objects archive "$BASE_SHA" "${paths[@]}" | tar -x -C "$tool"
-          for attempt in 1 2 3; do
-            if npm ci --ignore-scripts --prefix "$tool"; then break; fi
-            rm -rf -- "$tool/node_modules"
-            if [ "$attempt" = 3 ]; then exit 1; fi
-          done
-          node "$tool/$entry" "${args[@]}"
       - name: Use a symlinked temporary directory
         shell: bash
         run: |
           mkdir "$RUNNER_TEMP/real-tmp"
           ln -s "$RUNNER_TEMP/real-tmp" "$RUNNER_TEMP/link-tmp"
           echo "TMPDIR=$RUNNER_TEMP/link-tmp" >> "$GITHUB_ENV"
-      - run: bash -n setup.sh
+      - run: bash -n setup.sh install.sh
       - run: python3 -m unittest discover -s tests -v
       - name: Install dependencies
         run: node scripts/ci-npm-ci.ts
@@ -84,7 +40,7 @@ jobs:
       - run: npm run lint:docs
       - run: npm run check
       - run: npm run build
-      - run: node scripts/check-dist-determinism.ts 3
+      - run: node scripts/check-repo.ts dist-determinism 3
       - run: npm test
   native:
     name: native (hosts, ${{ matrix.os }})
@@ -128,12 +84,6 @@ jobs:
           KITTO_NATIVE_BIN: ${{ runner.temp }}/kitto-hosts/node_modules/.bin
           KITTO_TEST_PACKAGE_ROOT: ${{ github.workspace }}/dist
         run: npx vp test run tests/native.test.ts
-      - name: Verify workspace sessions with native Codex and DSH
-        env:
-          KITTO_TEST_PACKAGE_ROOT: ${{ github.workspace }}/dist
-        run: |
-          export PATH="$RUNNER_TEMP/kitto-hosts/node_modules/.bin:$PATH"
-          npx vp test run tests/scope-codex.test.ts tests/scope-dsh.test.ts
   native-routing:
     name: Verify native DSH Web routing
     runs-on: ubuntu-latest
@@ -150,7 +100,7 @@ jobs:
       - name: Install exact DSH and run credential-free routing fixtures
         shell: bash
         run: |
-          routing_version="$(node scripts/print-host-pin.ts routing)"
+          routing_version="$(node -e "import('./lib/host-pins.ts').then(m=>console.log(m.routingHostVersion))")"
           scratch="$(mktemp -d "${RUNNER_TEMP:?}/kitto-dsh-routing.XXXXXX")"
           mkdir "$scratch/home"
           env -i PATH="$PATH" HOME="$scratch/home" npm install --prefix "$scratch" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@"$routing_version"

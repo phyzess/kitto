@@ -1,15 +1,9 @@
 id: no-path-string-equality
 language: TypeScript
 severity: error
-message: Do not compare filesystem paths as strings. Use sameLocation from lib/paths.ts so symlinked roots such as macOS /var compare by identity.
-note: realpathSync(x) !== x on the same variable is the allowed symlink-rejection idiom. Only direct resolve() or realpathSync() operands are detected; paths held in variables are not.
-files:
-  - lib/**/*.ts
-  - bin/**
-  - scripts/**/*.ts
-  - integration/**/*.ts
-ignores:
-  - lib/worktree-audit.ts
+message: Compare filesystem paths with sameLocation from lib/paths.ts, not string equality.
+files: [lib/**/*.ts, bin/**, scripts/**/*.ts, integration/**/*.ts]
+ignores: [lib/worktree-audit.ts]
 rule:
   all:
     - any:
