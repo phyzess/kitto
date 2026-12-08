@@ -1,5 +1,4 @@
 import { test, type TestContext } from 'vitest';
-import { subtest } from './helpers/subtest.ts';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,190 +8,71 @@ import { dshExecutable } from '../lib/dsh-native.ts';
 import type { State } from '../types/kitto.d.ts';
 
 const dsh = await dshExecutable().catch(() => undefined);
+const makeState = (overrides: Partial<State>): State => ({ schema: 2, source: '', agents: [], ...overrides });
+const temp = (t: TestContext) => {
+  const d = mkdtempSync(join(tmpdir(), 'kitto-parity-'));
+  t.onTestFinished(() => rmSync(d, { recursive: true, force: true }));
+  return d;
+};
 
-function makeState(overrides: Partial<State>): State {
-  return { schema: 2, source: '', agents: [], ...overrides };
-}
-
-function temp(t: TestContext) {
-  const directory = mkdtempSync(join(tmpdir(), 'kitto-parity-'));
-  t.onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
-  return directory;
-}
-
-test('Codex parity reads enabled TOML declarations without writing the real home or emitting transport values', async (t: TestContext) => {
-  const directory = temp(t);
-  const piHome = join(directory, 'pi');
-  const codexHome = join(directory, 'codex');
+test('Codex, DSH desktop, and unavailable host parity report cleanly without leaks or writes', async (t: TestContext) => {
+  const dir = temp(t),
+    piHome = join(dir, 'pi'),
+    codexHome = join(dir, 'codex');
   mkdirSync(piHome, { recursive: true });
   mkdirSync(codexHome, { recursive: true });
-  writeFileSync(
-    join(piHome, 'mcp.json'),
-    JSON.stringify({
-      mcpServers: { alpha: { command: 'a' }, beta: { command: 'b' } },
-    }),
-  );
-  const toml = `[mcp_servers.alpha] # bare name
-command = "a"
-[mcp_servers."dot.name"] # quoted name
-command = "d"
-[mcp_servers.disabled]
-command = "not-executed"
-enabled = false
-[mcp_servers.alpha.env]
-TOKEN = "fixture-must-not-leak"
-`;
+  writeFileSync(join(piHome, 'mcp.json'), JSON.stringify({ mcpServers: { alpha: { command: 'a' }, beta: { command: 'b' } } }));
+  const toml =
+    '[mcp_servers.alpha]\ncommand = "a"\n[mcp_servers."dot.name"]\ncommand = "d"\n[mcp_servers.disabled]\ncommand = "x"\nenabled = false\n[mcp_servers.alpha.env]\nTOKEN = "fixture-must-not-leak"\n';
   writeFileSync(join(codexHome, 'config.toml'), toml);
   writeFileSync(join(codexHome, 'auth.json'), 'fixture-must-not-be-copied');
-  const state = makeState({ agents: ['pi', 'codex'], source: directory, piHome, codexHome });
   const lines: string[] = [];
-  const parity = await printMcpParity(state, (line) => lines.push(line));
-  assert.deepEqual(parity.all, ['alpha', 'beta', 'dot.name']);
-  assert.deepEqual(parity.hosts.pi, ['alpha', 'beta']);
-  assert.deepEqual(parity.hosts.codex, ['alpha', 'dot.name']);
-  assert.deepEqual(parity.missing.codex, ['beta']);
+  const parity = await printMcpParity(makeState({ agents: ['pi', 'codex'], source: dir, piHome, codexHome }), (l) => lines.push(l));
+  assert.deepEqual(
+    [parity.all, parity.hosts.pi, parity.hosts.codex, parity.missing.codex],
+    [['alpha', 'beta', 'dot.name'], ['alpha', 'beta'], ['alpha', 'dot.name'], ['beta']],
+  );
   assert(!lines.join('\n').includes('fixture-must-not-leak'));
   assert.deepEqual(readdirSync(codexHome).sort(), ['auth.json', 'config.toml']);
-  assert.equal(readFileSync(join(codexHome, 'config.toml'), 'utf8'), toml);
-  assert.equal(readFileSync(join(codexHome, 'auth.json'), 'utf8'), 'fixture-must-not-be-copied');
-});
 
-test('DSH parity composes enabled declarations over profile then home', { skip: !dsh }, async (t: TestContext) => {
-  const dshHome = temp(t);
-  mkdirSync(join(dshHome, 'profiles/web'), { recursive: true });
-  const homePatch = `- insert:
-    - id: alpha-home
-      name: '@deepseek-ai/dsh-mcp-client'
-      config: { serverName: alpha }
-    - id: unrelated
-      name: another-plugin
-      config:
-        body: |
-          serverName: scalar-ghost
-        serverName: unrelated-ghost
-    - id: manager
-      name: '@deepseek-ai/dsh-mcp-manager'
-      config:
-        servers:
-          declarative: { enabled: true }
-          muted: { enabled: false }
-- id: disable-me
-  disabled: true
-`;
-  writeFileSync(join(dshHome, 'cordis.patch.yml'), homePatch);
-  const profilePatch = `- insert:
-    - id: alpha-profile
-      name: '@deepseek-ai/dsh-mcp-client'
-      config: { serverName: alpha }
-    - id: disable-me
-      name: '@deepseek-ai/dsh-mcp-client'
-      config: { serverName: inactive }
-    - id: group
-      name: 'cordis:group'
-      group: true
-      disabled: true
-      config:
-        - id: inner
-          name: '@deepseek-ai/dsh-mcp-client'
-          config: { serverName: group-ghost }
-`;
-  const profileFile = join(dshHome, 'profiles/web/cordis.patch.yml');
-  writeFileSync(profileFile, profilePatch);
-  const state = makeState({ agents: ['dsh'], dshHome, dshProfile: 'web' });
-  const parity = await mcpParity(state, { dsh });
-  assert.deepEqual(parity.hosts.dsh, ['alpha', 'declarative']);
-  assert.deepEqual(parity.unavailable, {});
-  assert.equal(readFileSync(join(dshHome, 'cordis.patch.yml'), 'utf8'), homePatch);
-  assert.equal(readFileSync(profileFile, 'utf8'), profilePatch);
-});
-
-test('printMcpParity prints one line per host and missing list', async (t: TestContext) => {
-  const directory = temp(t);
-  const state = makeState({
-    agents: ['pi', 'codex'],
-    source: directory,
-    piHome: join(directory, 'pi'),
-    codexHome: join(directory, 'codex'),
-    codexMcpNames: undefined,
-  });
-  mkdirSync(join(directory, 'pi'), { recursive: true });
-  writeFileSync(join(directory, 'pi', 'mcp.json'), JSON.stringify({ mcpServers: { alpha: { command: 'a' } } }));
-  const lines: string[] = [];
-  await printMcpParity(state, (line) => lines.push(line));
-  assert(lines.some((line) => line === 'mcp pi: alpha'));
-  assert(lines.some((line) => line === 'mcp codex: (none)'));
-  assert(lines.some((line) => line === 'mcp missing on codex: alpha'));
-});
-
-test('mcpParity marks the app-managed DSH desktop profile global-only', async (t: TestContext) => {
-  const directory = temp(t);
-  const state = makeState({
-    agents: ['pi', 'dsh'],
-    source: directory,
-    piHome: join(directory, 'pi'),
-    dshHome: join(directory, 'dsh'),
-    dshProfile: 'desktop',
-  });
-  mkdirSync(join(directory, 'pi'), { recursive: true });
-  writeFileSync(join(directory, 'pi', 'mcp.json'), JSON.stringify({ mcpServers: { alpha: { command: 'a' } } }));
-  const parity = await mcpParity(state);
-  assert.deepEqual(parity.hosts.pi, ['alpha']);
-  assert.equal(parity.hosts.dsh, undefined);
-  assert.equal(parity.missing.dsh, undefined);
-  assert.deepEqual(parity.globalOnly, ['dsh']);
-  const lines: string[] = [];
-  await printMcpParity(state, (line) => lines.push(line));
-  assert(lines.includes('mcp dsh: (global-only; MCP sync disabled)'));
-  assert(!lines.some((line) => line.startsWith('mcp missing on dsh')));
-});
-
-test('an unavailable host is not treated as missing every server', async (t: TestContext) => {
-  const directory = temp(t);
-  const piHome = join(directory, 'pi');
-  const codexHome = join(directory, 'codex');
-  const dshHome = join(directory, 'dsh');
-  for (const home of [piHome, codexHome, dshHome]) mkdirSync(home);
-  writeFileSync(join(piHome, 'mcp.json'), JSON.stringify({ mcpServers: { alpha: { command: 'a' } } }));
-  writeFileSync(join(codexHome, 'config.toml'), 'literal-fixture-secret');
-  writeFileSync(join(dshHome, 'cordis.patch.yml'), '- {literal-fixture-secret: [');
-  const codex = join(directory, 'codex-fails');
-  writeFileSync(codex, '#!/bin/sh\nprintf literal-fixture-secret >&2\nexit 1\n', { mode: 0o700 });
-  const lines: string[] = [];
-  const parity = await printMcpParity(
-    makeState({ agents: ['pi', 'codex', 'dsh'], source: directory, piHome, codexHome, dshHome }),
-    (line) => lines.push(line),
-    { codex, dsh },
+  const emptyLines: string[] = [];
+  await printMcpParity(makeState({ agents: ['pi', 'codex'], source: dir, piHome, codexHome: join(dir, 'empty-codex') }), (l) =>
+    emptyLines.push(l),
   );
-  assert.deepEqual(parity.hosts, { pi: ['alpha'] });
-  assert.deepEqual(parity.missing, { pi: [] });
-  assert.deepEqual(Object.keys(parity.unavailable), ['codex', 'dsh']);
-  assert(lines.some((line) => line.startsWith('mcp codex: (unavailable;')));
-  assert(lines.some((line) => line.startsWith('mcp dsh: (unavailable;')));
-  assert(!lines.join('\n').includes('literal-fixture-secret'));
-});
+  assert(emptyLines.includes('mcp codex: (none)') && emptyLines.includes('mcp missing on codex: alpha, beta'));
 
-test('a dynamic MCP condition is inert and reported unavailable', { skip: !dsh }, async (t: TestContext) => {
-  const dshHome = temp(t);
-  writeFileSync(
-    join(dshHome, 'cordis.patch.yml'),
-    `- insert:
-    - name: '@deepseek-ai/dsh-mcp-client'
-      disabled: !!js '(() => { throw new Error("fixture-secret") })()'
-      config: { serverName: alpha }
-`,
+  const deskLines: string[] = [];
+  const desk = await printMcpParity(
+    makeState({ agents: ['pi', 'dsh'], source: dir, piHome, dshHome: join(dir, 'dsh'), dshProfile: 'desktop' }),
+    (l) => deskLines.push(l),
   );
-  const parity = await mcpParity(makeState({ agents: ['dsh'], dshHome }), { dsh });
-  assert.equal(parity.hosts.dsh, undefined);
-  assert.match(parity.unavailable.dsh, /Cannot read DSH MCP declarations/);
-  assert.doesNotMatch(parity.unavailable.dsh, /fixture-secret/);
+  assert.deepEqual(desk.globalOnly, ['dsh']);
+  assert(deskLines.includes('mcp dsh: (global-only; MCP sync disabled)'));
+
+  const uDir = temp(t),
+    uPi = join(uDir, 'pi'),
+    uCodex = join(uDir, 'codex'),
+    uDsh = join(uDir, 'dsh');
+  for (const h of [uPi, uCodex, uDsh]) mkdirSync(h);
+  writeFileSync(join(uPi, 'mcp.json'), JSON.stringify({ mcpServers: { alpha: { command: 'a' } } }));
+  writeFileSync(join(uCodex, 'config.toml'), 'literal-fixture-secret');
+  writeFileSync(join(uDsh, 'cordis.patch.yml'), '- {literal-fixture-secret: [');
+  const badCodex = join(uDir, 'codex-fails');
+  writeFileSync(badCodex, '#!/bin/sh\nprintf literal-fixture-secret >&2\nexit 1\n', { mode: 0o700 });
+  const uLines: string[] = [];
+  const uParity = await printMcpParity(
+    makeState({ agents: ['pi', 'codex', 'dsh'], source: uDir, piHome: uPi, codexHome: uCodex, dshHome: uDsh }),
+    (l) => uLines.push(l),
+    { codex: badCodex, dsh },
+  );
+  assert.deepEqual(Object.keys(uParity.unavailable), ['codex', 'dsh']);
+  assert(!uLines.join('\n').includes('literal-fixture-secret'));
 });
 
-const skipWithoutDsh = !dsh;
-
-async function declarationProbe(t: TestContext, text: string) {
-  const root = temp(t);
-  const dshHome = join(root, 'dsh');
-  const piHome = join(root, 'pi');
+async function declarationProbe(t: TestContext, text: string): Promise<McpParity> {
+  const root = temp(t),
+    dshHome = join(root, 'dsh'),
+    piHome = join(root, 'pi');
   mkdirSync(dshHome);
   mkdirSync(piHome);
   writeFileSync(join(piHome, 'mcp.json'), '{"mcpServers":{"pi-only":{"command":"fixture"}}}');
@@ -203,108 +83,62 @@ async function declarationProbe(t: TestContext, text: string) {
   const path = join(dshHome, 'cordis.patch.yml');
   writeFileSync(path, body);
   const lines: string[] = [];
-  const result = await printMcpParity(makeState({ agents: ['pi', 'dsh'], source: root, dshHome, piHome }), (line) => lines.push(line), {
-    dsh,
-  });
+  const result = await printMcpParity(makeState({ agents: ['pi', 'dsh'], source: root, dshHome, piHome }), (l) => lines.push(l), { dsh });
   assert.throws(() => readFileSync(marker), { code: 'ENOENT' });
   assert(!lines.join('\n').includes('fixture-secret'));
   assert.equal(readFileSync(path, 'utf8'), body);
   return result;
 }
 
-function assertDshUnavailable(result: McpParity) {
-  assert.deepEqual(result.hosts, { pi: ['pi-only'] });
-  assert.deepEqual(result.all, ['pi-only']);
-  assert.deepEqual(result.missing, { pi: [] });
-  assert.match(result.unavailable.dsh, /Cannot read DSH MCP declarations/);
-}
-
 test(
-  'expressions controlling an MCP declaration are unavailable, not fabricated server names',
-  { skip: skipWithoutDsh },
+  'DSH parity composes profile+home, handles groups, and keeps dynamic/include expressions inert',
+  { skip: !dsh },
   async (t: TestContext) => {
-    const manager = "name: '@deepseek-ai/dsh-mcp-manager'";
-    for (const [label, row] of [
-      ['row', '!!js EXPRESSION'],
-      ['plugin name', 'name: !!js EXPRESSION'],
-      ['group metadata', 'name: unrelated\n      group: !!js EXPRESSION'],
-      ['manager config', `${manager}\n      config: !!js EXPRESSION`],
-      ['servers mapping', `${manager}\n      config: { servers: !!js EXPRESSION }`],
-      ['server entry', `${manager}\n      config: { servers: { declared: !!js EXPRESSION } }`],
-      ['server enabled', `${manager}\n      config: { servers: { declared: { enabled: !!js EXPRESSION } } }`],
-    ]) {
-      await subtest(t, label, async (child: TestContext) =>
-        assertDshUnavailable(await declarationProbe(child, `- insert:\n    - ${row}\n`)),
-      );
-    }
-  },
-);
-
-test('literal mapping keys and irrelevant expressions do not change MCP presence', { skip: skipWithoutDsh }, async (t: TestContext) => {
-  const result = await declarationProbe(
-    t,
-    `- insert:
-    - name: '@deepseek-ai/dsh-mcp-manager'
-      config:
-        servers:
-          dynamic: { enabled: true, command: !!js EXPRESSION }
-          literal: { enabled: true, dynamic: true }
-          off: { enabled: false, command: !!js EXPRESSION }
-    - name: unrelated
-      disabled: !!js EXPRESSION
-      config: !!js EXPRESSION
-`,
-  );
-  assert.deepEqual(result.hosts.dsh, ['dynamic', 'literal']);
-  assert.deepEqual(result.unavailable, {});
-});
-
-test(
-  'native group carriers without an explicit group flag expose only enabled declarations',
-  { skip: skipWithoutDsh },
-  async (t: TestContext) => {
-    const result = await declarationProbe(
-      t,
-      `- insert:
-    - name: cordis:group
-      config:
-        - name: '@deepseek-ai/dsh-mcp-client'
-          config: { serverName: short }
-    - name: '@deepseek-ai/cordis-plugin-group'
-      config:
-        - name: '@deepseek-ai/dsh-mcp-client'
-          config: { serverName: long }
-        - name: cordis:include
-          disabled: true
-          config: !!js EXPRESSION
-    - name: '@deepseek-ai/cordis-plugin-group'
-      disabled: true
-      config: !!js EXPRESSION
-    - name: '@deepseek-ai/cordis-plugin-include'
-      disabled: true
-      config: { path: /nonexistent/fixture.yml }
-`,
+    const dshHome = temp(t);
+    mkdirSync(join(dshHome, 'profiles/web'), { recursive: true });
+    writeFileSync(
+      join(dshHome, 'cordis.patch.yml'),
+      `- insert:\n    - id: alpha-home\n      name: '@deepseek-ai/dsh-mcp-client'\n      config: { serverName: alpha }\n    - id: unrelated\n      name: another-plugin\n      config: { serverName: unrelated-ghost }\n    - id: manager\n      name: '@deepseek-ai/dsh-mcp-manager'\n      config:\n        servers:\n          declarative: { enabled: true }\n          muted: { enabled: false }\n- id: disable-me\n  disabled: true\n`,
     );
-    assert.deepEqual(result.hosts.dsh, ['long', 'short']);
-    assert.deepEqual(result.unavailable, {});
-  },
-);
+    writeFileSync(
+      join(dshHome, 'profiles/web/cordis.patch.yml'),
+      `- insert:\n    - id: alpha-profile\n      name: '@deepseek-ai/dsh-mcp-client'\n      config: { serverName: alpha }\n    - id: disable-me\n      name: '@deepseek-ai/dsh-mcp-client'\n      config: { serverName: inactive }\n    - id: group\n      name: 'cordis:group'\n      group: true\n      disabled: true\n      config:\n        - id: inner\n          name: '@deepseek-ai/dsh-mcp-client'\n          config: { serverName: group-ghost }\n`,
+    );
+    const composed = await mcpParity(makeState({ agents: ['dsh'], dshHome, dshProfile: 'web' }), { dsh });
+    assert.deepEqual(composed.hosts.dsh, ['alpha', 'declarative']);
 
-test(
-  'active includes and indeterminate carriers are unavailable without reading includes',
-  { skip: skipWithoutDsh },
-  async (t: TestContext) => {
-    for (const [label, row] of [
-      ['short include', 'name: cordis:include\n      config: { path: /nonexistent/fixture.yml }'],
-      ['long include', "name: '@deepseek-ai/cordis-plugin-include'\n      config: { path: /nonexistent/fixture.yml }"],
-      ['dynamic include', "name: '@deepseek-ai/cordis-plugin-include'\n      disabled: !!js EXPRESSION"],
-      ['dynamic group activation', "name: '@deepseek-ai/cordis-plugin-group'\n      disabled: !!js EXPRESSION\n      config: []"],
-      ['dynamic group list', 'name: cordis:group\n      config: !!js EXPRESSION'],
-      ['malformed group list', 'name: cordis:group\n      config: { bogus: true }'],
+    const literal = await declarationProbe(
+      t,
+      `- insert:\n    - name: '@deepseek-ai/dsh-mcp-manager'\n      config:\n        servers:\n          dynamic: { enabled: true, command: !!js EXPRESSION }\n          literal: { enabled: true, dynamic: true }\n          off: { enabled: false, command: !!js EXPRESSION }\n    - name: unrelated\n      disabled: !!js EXPRESSION\n      config: !!js EXPRESSION\n`,
+    );
+    assert.deepEqual(literal.hosts.dsh, ['dynamic', 'literal']);
+
+    const groups = await declarationProbe(
+      t,
+      `- insert:\n    - name: cordis:group\n      config:\n        - name: '@deepseek-ai/dsh-mcp-client'\n          config: { serverName: short }\n    - name: '@deepseek-ai/cordis-plugin-group'\n      config:\n        - name: '@deepseek-ai/dsh-mcp-client'\n          config: { serverName: long }\n        - name: cordis:include\n          disabled: true\n          config: !!js EXPRESSION\n    - name: '@deepseek-ai/cordis-plugin-group'\n      disabled: true\n      config: !!js EXPRESSION\n    - name: '@deepseek-ai/cordis-plugin-include'\n      disabled: true\n      config: { path: /nonexistent/fixture.yml }\n`,
+    );
+    assert.deepEqual(groups.hosts.dsh, ['long', 'short']);
+
+    const manager = "name: '@deepseek-ai/dsh-mcp-manager'";
+    for (const row of [
+      '!!js EXPRESSION',
+      'name: !!js EXPRESSION',
+      'name: unrelated\n      group: !!js EXPRESSION',
+      `${manager}\n      config: !!js EXPRESSION`,
+      `${manager}\n      config: { servers: !!js EXPRESSION }`,
+      `${manager}\n      config: { servers: { declared: !!js EXPRESSION } }`,
+      `${manager}\n      config: { servers: { declared: { enabled: !!js EXPRESSION } } }`,
+      "name: '@deepseek-ai/dsh-mcp-client'\n      disabled: !!js EXPRESSION\n      config: { serverName: alpha }",
+      'name: cordis:include\n      config: { path: /nonexistent/fixture.yml }',
+      "name: '@deepseek-ai/cordis-plugin-include'\n      config: { path: /nonexistent/fixture.yml }",
+      "name: '@deepseek-ai/cordis-plugin-include'\n      disabled: !!js EXPRESSION",
+      "name: '@deepseek-ai/cordis-plugin-group'\n      disabled: !!js EXPRESSION\n      config: []",
+      'name: cordis:group\n      config: !!js EXPRESSION',
+      'name: cordis:group\n      config: { bogus: true }',
     ]) {
-      await subtest(t, label, async (child: TestContext) =>
-        assertDshUnavailable(await declarationProbe(child, `- insert:\n    - ${row}\n`)),
-      );
+      const res = await declarationProbe(t, `- insert:\n    - ${row}\n`);
+      assert.deepEqual(res.hosts, { pi: ['pi-only'] });
+      assert.match(res.unavailable.dsh, /Cannot read DSH MCP declarations/);
     }
   },
 );

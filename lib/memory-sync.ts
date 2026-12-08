@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
-import { dirname, extname, join, resolve } from 'node:path';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { kittoHome } from './kitto-home.ts';
 import { locked } from './locks.ts';
 import { canonicalJson } from './mcp-common.ts';
@@ -153,10 +153,19 @@ const MEMORY_USAGE = `Kitto private memory vault
 const redactUrl = (url: string) => url.replace(/\/\/[^/@\s]+@/g, '//***@');
 
 function safeRealpath(path: string): string {
+  const abs = resolve(path);
+  const parts: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    parts.unshift(basename(cur));
+    cur = parent;
+  }
   try {
-    return realpathSync(path);
+    return join(realpathSync(cur), ...parts);
   } catch {
-    return resolve(path);
+    return abs;
   }
 }
 
@@ -363,7 +372,14 @@ export async function applyMemoryInit(plan: MemoryInitPlan, options: MemoryOptio
       if (action.kind === 'create-dir') await mkdir(plan.vaultDir, { recursive: true });
       else if (action.kind === 'clone-repo') {
         await mkdir(dirname(plan.vaultDir), { recursive: true });
-        gitOrThrow(dirname(plan.vaultDir), ['clone', '--branch', plan.branch ?? DEFAULT_BRANCH, plan.repo!, plan.vaultDir], env);
+        const hasHeads = runGit(dirname(plan.vaultDir), ['ls-remote', '--heads', '--', plan.repo!], env).stdout.length > 0;
+        if (hasHeads) {
+          gitOrThrow(dirname(plan.vaultDir), ['clone', '--branch', plan.branch ?? DEFAULT_BRANCH, '--', plan.repo!, plan.vaultDir], env);
+        } else {
+          await mkdir(plan.vaultDir, { recursive: true });
+          gitOrThrow(plan.vaultDir, ['init', '-b', plan.branch ?? DEFAULT_BRANCH], env);
+          gitOrThrow(plan.vaultDir, ['remote', 'add', 'origin', plan.repo!], env);
+        }
       } else if (action.kind === 'init-repo') {
         await mkdir(plan.vaultDir, { recursive: true });
         gitOrThrow(plan.vaultDir, ['init', '-b', plan.branch ?? DEFAULT_BRANCH], env);

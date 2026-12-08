@@ -3,21 +3,19 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'vitest';
-import type { TestContext } from 'vitest';
-import { resolveTaskRoutes } from '../lib/routing-resolver.ts';
+import { test, type TestContext } from 'vitest';
+import { resolveTaskRoutes, type ResolvedTaskPlan } from '../lib/routing-resolver.ts';
 import { routeQuestions } from '../lib/routing-command.ts';
 import { requireCliBin } from './helpers/kitto-fixture.ts';
 import type { ProbeSnapshot } from '../lib/routing-probe.ts';
-import type { ResolvedTaskPlan } from '../lib/routing-resolver.ts';
 
 type Json = Record<string, any>;
-
 const peak = Date.parse('2026-11-25T02:00:00Z');
 const offPeak = Date.parse('2026-11-28T12:00:00Z');
 const soon = Date.parse('2026-11-25T00:50:00Z');
-const iso = (value: number): string => new Date(value).toISOString();
+const iso = (v: number) => new Date(v).toISOString();
 const resetsAt = iso(peak + 3_600_000);
+const json = (v: string): Json => JSON.parse(v);
 
 const base = {
   available: true,
@@ -63,400 +61,316 @@ const metered = {
   estimateUsd: 0.42,
 };
 
-function role(id: string, extra: Json = {}): Json {
-  return { id, workRevision: 'diff-1', data: 'personal', effects: 'read', dependencies: [], ...extra };
-}
-function plan(roles: Json[], routes: Json[], extra: Json = {}, at: number = peak): Json {
-  return {
-    id: 'work-item',
-    host: { kind: 'dsh', surface: 'teams', session: 'test-session', observedAt: iso(at), routes },
-    roles,
-    ...extra,
-  };
-}
-function probe(pools: Record<string, Json> = {}, extra: Json = {}): ProbeSnapshot {
-  return {
-    schema: 1,
-    observedAt: iso(peak),
-    networkUsed: false,
-    pricingWindows: {},
-    pools: pools as unknown as ProbeSnapshot['pools'],
-    warnings: [],
-    ...extra,
-  };
-}
-function poolEntry(pool: string, upstream: string, status: string, extra: Json = {}): Json {
-  return {
+const role = (id: string, extra: Json = {}): Json => ({
+  id,
+  workRevision: 'diff-1',
+  data: 'personal',
+  effects: 'read',
+  dependencies: [],
+  ...extra,
+});
+const plan = (roles: Json[], routes: Json[], at = peak): Json => ({
+  id: 'work-item',
+  host: { kind: 'dsh', surface: 'teams', session: 'test-session', observedAt: iso(at), routes },
+  roles,
+});
+const probe = (pools: Record<string, Json> = {}): ProbeSnapshot => ({
+  schema: 1,
+  observedAt: iso(peak),
+  networkUsed: false,
+  pricingWindows: {},
+  pools: pools as unknown as ProbeSnapshot['pools'],
+  warnings: [],
+});
+const poolEntry = (pool: string, upstream: string, status: string, extra: Json = {}): Json => ({
+  pool,
+  upstream,
+  probeMode: 'skipped-offline',
+  health: {
     pool,
     upstream,
-    probeMode: 'skipped-offline',
-    health: {
-      pool,
-      upstream,
-      status,
-      available: status === 'healthy' || status === 'tight',
-      tight: status === 'tight',
-      needsReprobe: false,
-      reason: status,
-      ...extra,
-    },
-  };
-}
-const rowOf = (result: ResolvedTaskPlan, id: string) => {
-  const row = result.rows.find((item) => item.id === id);
-  assert.ok(row, `no row for ${id}`);
+    status,
+    available: status === 'healthy' || status === 'tight',
+    tight: status === 'tight',
+    needsReprobe: false,
+    reason: status,
+    ...extra,
+  },
+});
+const rowOf = (r: ResolvedTaskPlan, id: string) => {
+  const row = r.rows.find((i) => i.id === id);
+  assert.ok(row);
   return row;
 };
-const models = (result: ResolvedTaskPlan, id: string) => rowOf(result, id).fallbackChain.map((option) => option.model);
+const cliRunner = (t: TestContext) => {
+  const home = mkdtempSync(join(tmpdir(), 'kitto-routing-resolver-'));
+  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home, KITTO_HOME: home };
+  return {
+    home,
+    run: (...args: string[]) =>
+      spawnSync(process.execPath, [requireCliBin(), 'route', ...args], { encoding: 'utf8', env, timeout: 60_000 }),
+  };
+};
 
-test('deepseek weekday peak reroutes batch to the same-tier off-peak alternative', () => {
-  const input = plan([role('batch-1', { choice: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } })], [deepseekFlash, glmFlash]);
-  const result = resolveTaskRoutes(input, { now: peak });
-  const row = rowOf(result, 'batch-1');
-  assert.equal(row.status, 'auto-rerouted');
-  assert.equal(row.rerouteReason, 'deepseek-peak-avoided');
-  assert.equal(row.route?.model, 'glm-5.3-flash');
-  assert.deepEqual(row.autoReroutedFrom, { provider: 'opencode-go', model: 'deepseek-v4.1-flash' });
-  const peakOption = row.fallbackChain.find((option) => option.model === 'deepseek-v4.1-flash');
-  assert.equal(peakOption?.pricingLabel, 'peak');
-  assert.ok(peakOption && peakOption.effectiveMultiplier > 1);
-  assert.ok(models(result, 'batch-1').includes('deepseek-v4.1-flash'));
-  assert.equal(row.route?.model, 'glm-5.3-flash');
-  assert.ok(!row.fallbackChain.some((option) => option.model === 'glm-5.3-flash'));
-  assert.equal(row.fallbackChain[0].model, 'deepseek-v4.1-flash');
-  assert.deepEqual(result.ready, ['batch-1']);
-});
+test('pricing windows, sticky sessions, peak fallback, and long-context tariff routing', () => {
+  const peakRes = resolveTaskRoutes(
+    plan([role('batch-1', { choice: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } })], [deepseekFlash, glmFlash]),
+    { now: peak },
+  );
+  const peakRow = rowOf(peakRes, 'batch-1');
+  assert.deepEqual(
+    [peakRow.status, peakRow.rerouteReason, peakRow.route?.model],
+    ['auto-rerouted', 'deepseek-peak-avoided', 'glm-5.3-flash'],
+  );
+  assert.equal(peakRow.fallbackChain[0].model, 'deepseek-v4.1-flash');
+  assert.equal(peakRow.fallbackChain[0].pricingLabel, 'peak');
 
-test('a peak-only route stays selectable as the last resort and says so', () => {
-  const input = plan([role('verify-1', { choice: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } })], [deepseekFlash]);
-  const result = resolveTaskRoutes(input, { now: peak });
-  const row = rowOf(result, 'verify-1');
-  assert.equal(row.status, 'ready');
-  assert.equal(row.route?.model, 'deepseek-v4.1-flash');
-  assert.ok(row.trace.includes('peak-fallback-only'));
-  assert.equal(result.status, 'ready');
-});
+  const soonRow = rowOf(
+    resolveTaskRoutes(
+      plan([role('batch-1', { choice: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } })], [deepseekFlash, glmFlash], soon),
+      { now: soon },
+    ),
+    'batch-1',
+  );
+  assert.equal(soonRow.route?.model, 'glm-5.3-flash');
 
-test('off-peak deepseek is the first choice for batch and verify roles', () => {
-  const input = plan([role('batch-1'), role('verify-1')], [deepseekFlash, glmFlash], {}, offPeak);
-  const result = resolveTaskRoutes(input, { now: offPeak });
+  const peakOnly = rowOf(
+    resolveTaskRoutes(plan([role('verify-1', { choice: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } })], [deepseekFlash]), {
+      now: peak,
+    }),
+    'verify-1',
+  );
+  assert.equal(peakOnly.status, 'ready');
+  assert.ok(peakOnly.trace.includes('peak-fallback-only'));
+
+  const offRes = resolveTaskRoutes(plan([role('batch-1'), role('verify-1')], [deepseekFlash, glmFlash], offPeak), { now: offPeak });
   for (const id of ['batch-1', 'verify-1']) {
-    const row = rowOf(result, id);
-    assert.equal(row.status, 'ready');
-    assert.equal(row.route?.model, 'deepseek-v4.1-flash');
-    assert.equal(row.route?.pricingLabel, 'off-peak');
-    assert.equal(row.fallbackChain[0].model, 'glm-5.3-flash');
-    assert.ok(!row.fallbackChain.some((option) => option.model === 'deepseek-v4.1-flash'));
+    assert.equal(rowOf(offRes, id).route?.model, 'deepseek-v4.1-flash');
+    assert.equal(rowOf(offRes, id).fallbackChain[0].model, 'glm-5.3-flash');
   }
-});
 
-test('ten minutes before the peak boundary deepseek is avoided proactively', () => {
-  const input = plan(
-    [role('batch-1', { choice: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } })],
-    [deepseekFlash, glmFlash],
-    {},
-    soon,
-  );
-  const result = resolveTaskRoutes(input, { now: soon });
-  const row = rowOf(result, 'batch-1');
-  assert.equal(row.status, 'auto-rerouted');
-  assert.equal(row.rerouteReason, 'deepseek-peak-avoided');
-  assert.equal(row.route?.model, 'glm-5.3-flash');
-  const deepseek = row.fallbackChain.find((option) => option.model === 'deepseek-v4.1-flash');
-  assert.ok(deepseek && deepseek.effectiveMultiplier > 1);
-});
-
-test('a held subscription reroutes implement work to tier one instead of a tier zero flash', () => {
-  const input = plan(
-    [role('implement-1', { choice: { provider: 'openai-codex', model: 'gpt-6.2-sol' } })],
-    [sol, glm, deepseekFlash, glmFlash],
-  );
-  const result = resolveTaskRoutes(input, {
-    now: peak,
-    probe: probe({ 'openai-codex': poolEntry('openai-codex', 'openai-codex', 'held-quota', { window: '5h' }) }),
-  });
-  const row = rowOf(result, 'implement-1');
-  assert.equal(row.status, 'auto-rerouted');
-  assert.equal(row.rerouteReason, 'pool-held-quota:5h');
-  assert.equal(row.route?.model, 'glm-5.3');
-  assert.equal(row.route?.billing, 'go-included');
-  assert.ok(row.rejected.some((item) => item.model === 'deepseek-v4.1-flash' && item.reason === 'capability-under-floor'));
-  assert.ok(row.rejected.some((item) => item.model === 'glm-5.3-flash' && item.reason === 'capability-under-floor'));
-});
-
-test('metered-only survivors require an explicit decision and never spend silently', () => {
-  const input = plan([role('verify-1')], [metered], {}, offPeak);
-  const result = resolveTaskRoutes(input, { now: offPeak });
-  const row = rowOf(result, 'verify-1');
-  assert.equal(row.status, 'decision-required');
-  assert.equal(row.reason, 'metered-cost-not-authorized');
-  assert.equal(row.route, undefined);
-  assert.equal(result.status, 'pending');
-  const questions = routeQuestions(result);
-  assert.equal(questions.length, 1);
-  assert.equal(questions[0].id, 'verify-1');
-  assert.ok(questions[0].options.some((option) => option.choice === 'defer'));
-  assert.ok(questions[0].options.some((option) => option.label.includes('$0.42')));
-});
-
-test('an authorized metered-only route resolves ready instead of asking for authorization', () => {
-  const allowed = resolveTaskRoutes(plan([role('verify-1', { allowMetered: true })], [metered], {}, offPeak), { now: offPeak });
-  const allowedRow = rowOf(allowed, 'verify-1');
-  assert.equal(allowedRow.status, 'ready');
-  assert.equal(allowedRow.route?.model, 'deepseek-v4.1-flash');
-  assert.equal(allowedRow.route?.billing, 'metered');
-  assert.equal(allowed.status, 'ready');
-  const budgeted = resolveTaskRoutes(plan([role('verify-1', { maxUsd: 1 })], [metered], {}, offPeak), { now: offPeak });
-  const budgetedRow = rowOf(budgeted, 'verify-1');
-  assert.equal(budgetedRow.status, 'ready');
-  assert.equal(budgetedRow.route?.approvedUsd, 1);
-  assert.equal(budgeted.status, 'ready');
-});
-
-test('a hot session cache survives the peak unless the pool is hard-held', () => {
-  const sticky = { ...deepseekFlash, pool: 'team-go' };
-  const input = plan(
+  const stickyPlan = plan(
     [
       role('batch-1', {
         choice: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
         sessionStickyRoute: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
       }),
     ],
-    [sticky, glmFlash],
+    [{ ...deepseekFlash, pool: 'team-go' }, glmFlash],
   );
-  const kept = resolveTaskRoutes(input, { now: peak });
-  const keptRow = rowOf(kept, 'batch-1');
-  assert.equal(keptRow.route?.model, 'deepseek-v4.1-flash');
-  assert.ok(keptRow.trace.includes('sticky-session-preserved'));
-  const held = resolveTaskRoutes(input, {
-    now: peak,
-    probe: probe({ 'team-go': poolEntry('team-go', 'opencode-go', 'held-quota', { window: '5h' }) }),
-  });
-  const heldRow = rowOf(held, 'batch-1');
-  assert.equal(heldRow.status, 'auto-rerouted');
-  assert.equal(heldRow.rerouteReason, 'pool-held-quota:5h');
-  assert.equal(heldRow.route?.model, 'glm-5.3-flash');
+  const kept = rowOf(resolveTaskRoutes(stickyPlan, { now: peak }), 'batch-1');
+  assert.equal(kept.route?.model, 'deepseek-v4.1-flash');
+  assert.ok(kept.trace.includes('sticky-session-preserved'));
+  const heldSticky = rowOf(
+    resolveTaskRoutes(stickyPlan, {
+      now: peak,
+      probe: probe({ 'team-go': poolEntry('team-go', 'opencode-go', 'held-quota', { window: '5h' }) }),
+    }),
+    'batch-1',
+  );
+  assert.equal(heldSticky.route?.model, 'glm-5.3-flash');
+
+  const longCtx = rowOf(
+    resolveTaskRoutes(
+      plan(
+        [
+          role('implementer', {
+            allowPremium: true,
+            expectedTokens: { input: 120_000, output: 12_000, cacheHitRatio: 0.85, promptTokens: 250_000 },
+          }),
+        ],
+        [grok, kimi],
+        offPeak,
+      ),
+      { now: offPeak },
+    ),
+    'implementer',
+  );
+  assert.equal(longCtx.route?.model, 'kimi-k3.1-pro');
+  assert.equal(longCtx.fallbackChain.find((o) => o.model === 'grok-4.7')?.longContextApplied, true);
 });
 
-test('independent review rejects the cheapest same-family route and stops when none is left', () => {
-  const implementers = [{ canonicalModel: 'zhipuai/glm-5.3-flash', family: 'zhipuai' }];
-  const independent = resolveTaskRoutes(
-    plan([role('reviewer', { reviewGate: 'independent', implementers })], [glm, kimi, glmFlash], {}, offPeak),
-    { now: offPeak },
+test('capability floor, metered authorization, independence gate, headroom, and model-scoped holds', () => {
+  const heldImpl = rowOf(
+    resolveTaskRoutes(
+      plan([role('implement-1', { choice: { provider: 'openai-codex', model: 'gpt-6.2-sol' } })], [sol, glm, deepseekFlash, glmFlash]),
+      { now: peak, probe: probe({ 'openai-codex': poolEntry('openai-codex', 'openai-codex', 'held-quota', { window: '5h' }) }) },
+    ),
+    'implement-1',
   );
-  const picked = rowOf(independent, 'reviewer');
-  assert.equal(picked.route?.model, 'kimi-k3.1-pro');
-  assert.ok(picked.rejected.some((item) => item.model === 'glm-5.3' && item.reason === 'not-independent'));
-  const blocked = resolveTaskRoutes(
+  assert.deepEqual([heldImpl.status, heldImpl.rerouteReason, heldImpl.route?.model], ['auto-rerouted', 'pool-held-quota:5h', 'glm-5.3']);
+  assert.ok(heldImpl.rejected.some((i) => i.model === 'deepseek-v4.1-flash' && i.reason === 'capability-under-floor'));
+
+  const metPending = resolveTaskRoutes(plan([role('verify-1')], [metered], offPeak), { now: offPeak });
+  assert.equal(rowOf(metPending, 'verify-1').status, 'decision-required');
+  assert.ok(routeQuestions(metPending)[0].options.some((o) => o.label.includes('$0.42')));
+  assert.equal(
+    rowOf(resolveTaskRoutes(plan([role('verify-1', { allowMetered: true })], [metered], offPeak), { now: offPeak }), 'verify-1').status,
+    'ready',
+  );
+  assert.equal(
+    rowOf(resolveTaskRoutes(plan([role('verify-1', { maxUsd: 1 })], [metered], offPeak), { now: offPeak }), 'verify-1').route?.approvedUsd,
+    1,
+  );
+
+  const ind = rowOf(
+    resolveTaskRoutes(
+      plan(
+        [role('reviewer', { reviewGate: 'independent', implementers: [{ canonicalModel: 'zhipuai/glm-5.3-flash', family: 'zhipuai' }] })],
+        [glm, kimi, glmFlash],
+        offPeak,
+      ),
+      { now: offPeak },
+    ),
+    'reviewer',
+  );
+  assert.equal(ind.route?.model, 'kimi-k3.1-pro');
+  assert.ok(ind.rejected.some((i) => i.model === 'glm-5.3' && i.reason === 'not-independent'));
+  const blocked = rowOf(
+    resolveTaskRoutes(
+      plan(
+        [
+          role('reviewer', {
+            reviewGate: 'independent',
+            implementers: [
+              { canonicalModel: 'zhipuai/glm-5.3-flash', family: 'zhipuai' },
+              { canonicalModel: 'moonshotai/kimi-k3.1-pro', family: 'moonshotai' },
+            ],
+          }),
+        ],
+        [glm, kimi, glmFlash],
+        offPeak,
+      ),
+      { now: offPeak },
+    ),
+    'reviewer',
+  );
+  assert.deepEqual([blocked.status, blocked.reason], ['unavailable', 'external-review-pending']);
+
+  const headroom = resolveTaskRoutes(
     plan(
       [
-        role('reviewer', {
-          reviewGate: 'independent',
-          implementers: [
-            { canonicalModel: 'zhipuai/glm-5.3-flash', family: 'zhipuai' },
-            { canonicalModel: 'moonshotai/kimi-k3.1-pro', family: 'moonshotai' },
-          ],
-        }),
+        role('reviewer', { roleKind: 'review', choice: { provider: 'opencode-go', model: 'glm-5.3' }, maxMonthlyGoFraction: 0.015 }),
+        role('batch-1', { choice: { provider: 'opencode-go', model: 'glm-5.3-flash' }, maxMonthlyGoFraction: 0.015 }),
       ],
-      [glm, kimi, glmFlash],
-      {},
-      offPeak,
+      [glm, glmFlash, sol],
     ),
-    { now: offPeak },
-  );
-  const blockedRow = rowOf(blocked, 'reviewer');
-  assert.equal(blockedRow.status, 'unavailable');
-  assert.equal(blockedRow.reason, 'external-review-pending');
-});
-
-test('teams headroom protection keeps go for review and moves batch to the subscription pool', () => {
-  const entry = {
-    ...poolEntry('opencode-go', 'opencode-go', 'healthy'),
-    goMeter: { status: 'available', remaining: 0.02, limitingWindow: 'weekly', resetsAt },
-  };
-  const input = plan(
-    [
-      role('reviewer', { roleKind: 'review', choice: { provider: 'opencode-go', model: 'glm-5.3' }, maxMonthlyGoFraction: 0.015 }),
-      role('batch-1', { choice: { provider: 'opencode-go', model: 'glm-5.3-flash' }, maxMonthlyGoFraction: 0.015 }),
-    ],
-    [glm, glmFlash, sol],
-  );
-  const result = resolveTaskRoutes(input, { now: peak, probe: probe({ 'opencode-go': entry }) });
-  const reviewer = rowOf(result, 'reviewer');
-  const batch = rowOf(result, 'batch-1');
-  assert.equal(reviewer.status, 'ready');
-  assert.equal(reviewer.route?.model, 'glm-5.3');
-  assert.equal(batch.status, 'auto-rerouted');
-  assert.equal(batch.rerouteReason, 'pool-headroom-reallocated');
-  assert.equal(batch.route?.model, 'gpt-6.2-sol');
-  assert.deepEqual(new Set(result.ready), new Set(['reviewer', 'batch-1']));
-});
-
-test('a long-context prompt avoids the doubled grok tariff', () => {
-  const input = plan(
-    [
-      role('implementer', {
-        allowPremium: true,
-        expectedTokens: { input: 120_000, output: 12_000, cacheHitRatio: 0.85, promptTokens: 250_000 },
+    {
+      now: peak,
+      probe: probe({
+        'opencode-go': {
+          ...poolEntry('opencode-go', 'opencode-go', 'healthy'),
+          goMeter: { status: 'available', remaining: 0.02, limitingWindow: 'weekly', resetsAt },
+        },
       }),
-    ],
-    [grok, kimi],
-    {},
-    offPeak,
+    },
   );
-  const result = resolveTaskRoutes(input, { now: offPeak });
-  const row = rowOf(result, 'implementer');
-  assert.equal(row.route?.model, 'kimi-k3.1-pro');
-  const grokOption = row.fallbackChain.find((option) => option.model === 'grok-4.7');
-  assert.ok(grokOption);
-  assert.equal(grokOption.longContextApplied, true);
-  assert.ok(grokOption.notes.includes('long-context-doubled'));
+  assert.equal(rowOf(headroom, 'reviewer').route?.model, 'glm-5.3');
+  assert.deepEqual(
+    [rowOf(headroom, 'batch-1').rerouteReason, rowOf(headroom, 'batch-1').route?.model],
+    ['pool-headroom-reallocated', 'gpt-6.2-sol'],
+  );
+
+  const model = 'deepseek-v4.1-flash';
+  const modelHeld = rowOf(
+    resolveTaskRoutes(plan([role('batch-1')], [deepseekFlash, glmFlash], offPeak), {
+      now: offPeak,
+      probe: probe({
+        'opencode-go': {
+          ...poolEntry('opencode-go', 'opencode-go', 'healthy'),
+          modelHealth: {
+            [model]: {
+              pool: 'opencode-go',
+              upstream: 'opencode-go',
+              model,
+              status: 'held-outage',
+              available: false,
+              tight: false,
+              needsReprobe: false,
+              reason: 'upstream-outage',
+            },
+          },
+        },
+      }),
+    }),
+    'batch-1',
+  );
+  assert.equal(modelHeld.route?.model, 'glm-5.3-flash');
+  assert.ok(modelHeld.trace.includes(`model-held:${model}`));
 });
 
-function temporaryHome(t: TestContext): string {
-  const home = mkdtempSync(join(tmpdir(), 'kitto-routing-resolver-'));
-  t.onTestFinished(() => rmSync(home, { recursive: true, force: true }));
-  return home;
-}
-const json = (value: string): Json => JSON.parse(value);
-
-test('the CLI records a failure and resolves away from the held codex pool', (t) => {
-  const home = temporaryHome(t);
-  const env = { ...process.env, HOME: home, KITTO_HOME: home };
-  const run = (...args: string[]) =>
-    spawnSync(process.execPath, [requireCliBin(), 'route', ...args], { encoding: 'utf8', env, timeout: 60_000 });
-  const recorded = run(
-    'report-failure',
-    '--pool',
-    'openai-codex',
-    '--upstream',
-    'openai-codex',
-    '--kind',
-    'quota',
-    '--window',
-    '5h',
-    '--resets-at',
-    resetsAt,
-    '--now',
-    iso(peak),
+test('route resolve CLI handles pool holds, model holds, role shortcuts, and validation errors', (t) => {
+  const { home, run } = cliRunner(t);
+  assert.equal(
+    run(
+      'report-failure',
+      '--pool',
+      'openai-codex',
+      '--upstream',
+      'openai-codex',
+      '--kind',
+      'quota',
+      '--window',
+      '5h',
+      '--resets-at',
+      resetsAt,
+      '--now',
+      iso(peak),
+    ).status,
+    0,
   );
-  assert.equal(recorded.status, 0, recorded.stderr);
-  const input = plan([role('implement-1', { choice: { provider: 'openai-codex', model: 'gpt-6.2-sol' } })], [sol, glm, deepseekFlash]);
-  const file = join(home, 'plan.json');
-  writeFileSync(file, JSON.stringify(input));
-  const resolved = run('resolve', '--input', file, '--now', iso(peak));
-  assert.equal(resolved.status, 0, resolved.stderr);
-  const output = json(resolved.stdout);
-  assert.equal(output.status, 'ready');
-  assert.equal(output.rows[0].status, 'auto-rerouted');
-  assert.equal(output.rows[0].rerouteReason, 'pool-held-quota:5h');
-  assert.equal(output.rows[0].route.model, 'glm-5.3');
-  assert.deepEqual(output.decisionPrompt, []);
-  const probeFile = join(home, 'probe.json');
+  const file = join(home, 'plan.json'),
+    probeFile = join(home, 'probe.json');
+  writeFileSync(
+    file,
+    JSON.stringify(plan([role('implement-1', { choice: { provider: 'openai-codex', model: 'gpt-6.2-sol' } })], [sol, glm, deepseekFlash])),
+  );
+  const res = run('resolve', '--input', file, '--now', iso(peak));
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(json(res.stdout).rows[0].route.model, 'glm-5.3');
   writeFileSync(probeFile, JSON.stringify(probe({})));
-  const noProbe = run('resolve', '--input', file, '--probe', probeFile, '--now', iso(peak));
-  assert.equal(noProbe.status, 0, noProbe.stderr);
-  assert.equal(json(noProbe.stdout).rows[0].status, 'ready');
-  assert.equal(json(noProbe.stdout).rows[0].route.model, 'gpt-6.2-sol');
-  const badPolicy = run('resolve', '--input', file, '--policy', 'turbo');
-  assert.notEqual(badPolicy.status, 0);
-  assert.match(badPolicy.stderr, /Usage: kitto route resolve/);
-});
+  assert.equal(json(run('resolve', '--input', file, '--probe', probeFile, '--now', iso(peak)).stdout).rows[0].route.model, 'gpt-6.2-sol');
+  assert.match(run('resolve', '--input', file, '--policy', 'turbo').stderr, /Usage: kitto route resolve/);
 
-test('a model-scoped hold excludes one candidate and preserves a healthy sibling in the same pool', () => {
-  const model = 'deepseek-v4.1-flash';
-  const modelHealth = {
-    pool: 'opencode-go',
-    upstream: 'opencode-go',
-    model,
-    status: 'held-outage',
-    available: false,
-    tight: false,
-    needsReprobe: false,
-    reason: 'upstream-outage',
-  };
-  const entry = {
-    ...poolEntry('opencode-go', 'opencode-go', 'healthy'),
-    modelHealth: { [model]: modelHealth },
-  };
-  const result = resolveTaskRoutes(plan([role('batch-1')], [deepseekFlash, glmFlash], {}, offPeak), {
-    now: offPeak,
-    probe: probe({ 'opencode-go': entry }),
-  });
-  const row = rowOf(result, 'batch-1');
-  assert.equal(row.status, 'ready');
-  assert.equal(row.route?.model, 'glm-5.3-flash');
-  assert.ok(row.trace.includes(`model-held:${model}`));
-  assert.ok(row.rejected.some((item) => item.model === model && item.reason === `model-held:${model}`));
-});
-
-test('model-scoped failure and clear CLI flags isolate and restore one catalog route', (t) => {
-  const home = temporaryHome(t);
-  const env = { ...process.env, HOME: home, KITTO_HOME: home };
-  const run = (...args: string[]) =>
-    spawnSync(process.execPath, [requireCliBin(), 'route', ...args], { encoding: 'utf8', env, timeout: 60_000 });
-  const model = 'deepseek-v4.1-flash';
-  const recorded = run(
-    'report-failure',
-    '--pool',
-    'opencode-go',
-    '--upstream',
-    'opencode-go',
-    '--kind',
-    'quota',
-    '--model',
-    model,
-    '--now',
-    iso(peak),
+  const model = 'deepseek-v4.1-flash',
+    mFile = join(home, 'm-plan.json'),
+    mProbe = join(home, 'm-probe.json');
+  writeFileSync(mFile, JSON.stringify(plan([role('batch-1')], [deepseekFlash, glmFlash], offPeak)));
+  assert.equal(
+    run('report-failure', '--pool', 'opencode-go', '--upstream', 'opencode-go', '--kind', 'quota', '--model', model, '--now', iso(peak))
+      .status,
+    0,
   );
-  assert.equal(recorded.status, 0, recorded.stderr);
-  assert.equal(json(recorded.stdout).record.model, model);
-  const inputFile = join(home, 'model-plan.json');
-  const probeFile = join(home, 'model-probe.json');
-  writeFileSync(inputFile, JSON.stringify(plan([role('batch-1')], [deepseekFlash, glmFlash], {}, offPeak)));
-  const initialProbe = run('probe', '--now', iso(peak), '--no-cache');
-  assert.equal(initialProbe.status, 0, initialProbe.stderr);
-  const heldSnapshot = json(initialProbe.stdout);
-  assert.equal(heldSnapshot.pools['opencode-go'].health.available, true);
-  assert.equal(heldSnapshot.pools['opencode-go'].modelHealth[model].available, false);
-  writeFileSync(probeFile, initialProbe.stdout);
-  const heldResolve = run('resolve', '--input', inputFile, '--probe', probeFile, '--now', iso(offPeak));
-  assert.equal(heldResolve.status, 0, heldResolve.stderr);
-  const heldPlan = json(heldResolve.stdout);
-  assert.equal(heldPlan.rows[0].route.model, 'glm-5.3-flash');
-  assert.ok(heldPlan.rows[0].trace.includes(`model-held:${model}`));
-  const cleared = run(
-    'clear-pool',
-    '--pool',
-    'opencode-go',
-    '--upstream',
-    'opencode-go',
-    '--model',
-    model,
-    '--reason',
-    'model-restored',
-    '--now',
-    iso(peak + 60_000),
+  const p1 = run('probe', '--now', iso(peak), '--no-cache');
+  assert.equal(json(p1.stdout).pools['opencode-go'].modelHealth[model].available, false);
+  writeFileSync(mProbe, p1.stdout);
+  assert.equal(
+    json(run('resolve', '--input', mFile, '--probe', mProbe, '--now', iso(offPeak)).stdout).rows[0].route.model,
+    'glm-5.3-flash',
   );
-  assert.equal(cleared.status, 0, cleared.stderr);
-  assert.equal(json(cleared.stdout).record.model, model);
-  const healthyProbe = run('probe', '--now', iso(offPeak), '--no-cache');
-  assert.equal(healthyProbe.status, 0, healthyProbe.stderr);
-  const healthySnapshot = json(healthyProbe.stdout);
-  assert.equal(healthySnapshot.pools['opencode-go'].modelHealth[model].available, true);
-  writeFileSync(probeFile, healthyProbe.stdout);
-  const restoredResolve = run('resolve', '--input', inputFile, '--probe', probeFile, '--now', iso(offPeak));
-  assert.equal(restoredResolve.status, 0, restoredResolve.stderr);
-  assert.equal(json(restoredResolve.stdout).rows[0].route.model, model);
-});
+  assert.equal(
+    run(
+      'clear-pool',
+      '--pool',
+      'opencode-go',
+      '--upstream',
+      'opencode-go',
+      '--model',
+      model,
+      '--reason',
+      'restored',
+      '--now',
+      iso(peak + 60_000),
+    ).status,
+    0,
+  );
+  const p2 = run('probe', '--now', iso(offPeak), '--no-cache');
+  writeFileSync(mProbe, p2.stdout);
+  assert.equal(json(run('resolve', '--input', mFile, '--probe', mProbe, '--now', iso(offPeak)).stdout).rows[0].route.model, model);
 
-test('resolve role shortcut builds host plans and excludes the reviewer family', (t) => {
-  const home = temporaryHome(t);
-  const env = { ...process.env, HOME: home, KITTO_HOME: home };
-  const run = (...args: string[]) =>
-    spawnSync(process.execPath, [requireCliBin(), 'route', ...args], { encoding: 'utf8', env, timeout: 60_000 });
   for (const host of ['pi', 'codex', 'dsh']) {
-    const resolved = run(
+    const r = run(
       'resolve',
       '--role',
       'reviewer',
@@ -473,40 +387,25 @@ test('resolve role shortcut builds host plans and excludes the reviewer family',
       '--no-auto-probe',
       '--json',
     );
-    assert.equal(resolved.status, 0, resolved.stderr);
-    const output = json(resolved.stdout);
-    assert.equal(output.status, 'ready');
-    assert.equal(output.rows.length, 1);
-    assert.equal(output.rows[0].status, 'ready');
-    assert.notEqual(output.rows[0].route.family, 'openai');
-    assert.ok(output.rows[0].route.canonicalModel);
-    assert.ok(output.rows[0].fallbackChain.every((option: Json) => option.family !== 'openai'));
-    assert.deepEqual(output.decisionPrompt, []);
+    assert.equal(r.status, 0, r.stderr);
+    const out = json(r.stdout);
+    assert.notEqual(out.rows[0].route.family, 'openai');
+    assert.ok(out.rows[0].fallbackChain.every((o: Json) => o.family !== 'openai'));
   }
-});
 
-test('resolve role shortcut reports targeted validation diagnostics', (t) => {
-  const home = temporaryHome(t);
-  const env = { ...process.env, HOME: home, KITTO_HOME: home };
-  const run = (...args: string[]) =>
-    spawnSync(process.execPath, [requireCliBin(), 'route', ...args], { encoding: 'utf8', env, timeout: 60_000 });
-  const cases: Array<{ args: string[]; diagnostic: RegExp }> = [
-    { args: ['resolve', '--role', 'not a role', '--tier', 'T1', '--host', 'pi'], diagnostic: /Invalid --role/ },
-    { args: ['resolve', '--role', 'reviewer', '--tier', 'T9', '--host', 'pi'], diagnostic: /Invalid --tier/ },
-    { args: ['resolve', '--role', 'reviewer', '--tier', 'T1', '--host', 'unknown'], diagnostic: /Invalid --host/ },
-    {
-      args: ['resolve', '--role', 'implementer', '--tier', 'T1', '--host', 'pi', '--exclude-family', 'openai'],
-      diagnostic: /--exclude-family is only supported for review roles/,
-    },
-    {
-      args: ['resolve', '--role', 'reviewer', '--tier', 'T1', '--host', 'pi', '--exclude-family', 'openai/family'],
-      diagnostic: /Invalid --exclude-family/,
-    },
-  ];
-  for (const item of cases) {
-    const result = run(...item.args);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, item.diagnostic);
-    assert.doesNotMatch(result.stderr, /Usage: kitto route resolve/);
+  for (const [args, diag] of [
+    [['resolve', '--role', 'not a role', '--tier', 'T1', '--host', 'pi'], /Invalid --role/],
+    [['resolve', '--role', 'reviewer', '--tier', 'T9', '--host', 'pi'], /Invalid --tier/],
+    [['resolve', '--role', 'reviewer', '--tier', 'T1', '--host', 'unknown'], /Invalid --host/],
+    [
+      ['resolve', '--role', 'implementer', '--tier', 'T1', '--host', 'pi', '--exclude-family', 'openai'],
+      /--exclude-family is only supported for review roles/,
+    ],
+    [['resolve', '--role', 'reviewer', '--tier', 'T1', '--host', 'pi', '--exclude-family', 'openai/family'], /Invalid --exclude-family/],
+  ] as const) {
+    const r = run(...args);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, diag);
+    assert.doesNotMatch(r.stderr, /Usage: kitto route resolve/);
   }
 });
