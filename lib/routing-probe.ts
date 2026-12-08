@@ -4,17 +4,56 @@ import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { isMap, isScalar, parseDocument } from 'yaml';
-import { goMeter, timestamp } from './go-allowance.ts';
 import { kittoHome } from './kitto-home.ts';
 import { BUILTIN_PRICING_SCHEDULES, evaluatePricingWindow } from './routing-pricing.ts';
 import { createPoolHealthStore, writeProbeCache } from './routing-pool-health.ts';
 import { isSupportedUpstream, loadLocalRoutingOverrides } from './routing-catalog.ts';
-import { routeId } from './routing-policy.ts';
-import type { GoMeter } from './go-allowance.ts';
+import { routeId, timestamp } from './routing-policy.ts';
 import type { PoolSoftBudget, UpstreamId } from './routing-catalog.ts';
 import type { PricingWindowEvaluation } from './routing-pricing.ts';
 import type { EffectivePoolHealth, PoolProbeResultInput, PoolHealthStore, QuotaWindowKind } from './routing-pool-health.ts';
-import type { GoUsage } from '../types/kitto.d.ts';
+import type { GoEvidence, GoUsage } from '../types/kitto.d.ts';
+
+export type GoMeter =
+  | { status: 'missing' | 'stale' | 'invalid' }
+  | { status: 'exhausted'; windows: Array<{ name: string; resetsAt: string }> }
+  | { status: 'available'; remaining: number; limitingWindow: string; resetsAt: string };
+
+const GO_WINDOWS: Record<string, number> = { rolling: 0.2, weekly: 0.5, monthly: 1 };
+const GO_SNAPSHOT_TTL = 5 * 60_000;
+
+function goMeter(go: GoEvidence | null | undefined, now: number): GoMeter {
+  const usage = go?.usage;
+  if (!usage) return { status: 'missing' };
+  const observed = timestamp(go.observedAt);
+  if (!Number.isFinite(observed) || observed > now || now - observed > GO_SNAPSHOT_TTL) return { status: 'stale' };
+  const windows = Object.entries(GO_WINDOWS).map(([name, share]) => {
+    const item = usage[name];
+    if (
+      !item ||
+      !['ok', 'rate-limited'].includes(item.status) ||
+      !Number.isInteger(item.percent) ||
+      item.percent < 0 ||
+      item.percent > 100 ||
+      !Number.isFinite(timestamp(item.resetsAt))
+    )
+      return null;
+    return {
+      name,
+      resetsAt: item.resetsAt,
+      expired: timestamp(item.resetsAt) <= now,
+      exhausted: item.status === 'rate-limited' || item.percent === 100,
+      remaining: (Math.max(0, 99 - item.percent) * share) / 100,
+    };
+  });
+  const valid = windows.filter((window): window is NonNullable<typeof window> => window !== null);
+  const exhausted = valid.filter((window) => window.exhausted && !window.expired);
+  if (exhausted.length) return { status: 'exhausted', windows: exhausted.map(({ name, resetsAt }) => ({ name, resetsAt })) };
+  if (valid.length !== windows.length) return { status: 'invalid' };
+  if (valid.some((window) => window.expired)) return { status: 'stale' };
+  const tightest = valid.reduce((a, b) => (a.remaining <= b.remaining ? a : b));
+  return { status: 'available', remaining: tightest.remaining, limitingWindow: tightest.name, resetsAt: tightest.resetsAt };
+}
 
 export type PoolProbeMode = 'active-api' | 'passive-only' | 'skipped-offline' | 'missing-credential' | 'probe-error';
 

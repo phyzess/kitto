@@ -4,15 +4,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  CURRENT_SCHEMA,
-  downgradeState,
-  importedPiPackages,
-  loadState,
-  migrateState,
-  rollbackState,
-  saveState,
-} from '../lib/state-schema.ts';
+import { CURRENT_SCHEMA, importedPiPackages, loadState, migrateState, saveState } from '../lib/state-schema.ts';
 import type { StateV1 } from '../lib/state-schema.ts';
 import type { State } from '../types/kitto.d.ts';
 import { get, list } from '../lib/ownership.ts';
@@ -81,30 +73,10 @@ test('migration does not mutate its input and is idempotent', () => {
   assert.deepEqual(twice.state, once.state);
 });
 
-test('round trip v1 to v2 to v1 is exact for realistic and degenerate fixtures', () => {
-  const sparse = fake<StateV1>({ schema: 1, ready: false, agents: ['pi'] });
-  const empties = fake<StateV1>({ schema: 1, skills: {}, hostSkills: {}, keptSkills: {}, instructions: {}, mcp: { codex: {} } });
-  const noPendingKey = fake<StateV1>({
-    schema: 1,
-    skills: { a: 'h' },
-    hostSkills: { pi: {}, codex: { c: 'h' } },
-    mcp: { codex: { x: 'f' } },
-  });
-  const keptOnlyGroup = fake<StateV1>({ schema: 1, skills: {}, hostSkills: {}, keptSkills: { codex: ['mine'] } });
-  const otherMcp = fake<StateV1>({ schema: 1, mcp: { other: { a: 1 }, codex: { x: 'f' } } });
-  const pendingOnly = fake<StateV1>({ schema: 1, mcp: { codexPending: { y: 'f' } } });
-  for (const fixture of [v1(), sparse, empties, noPendingKey, keptOnlyGroup, otherMcp, pendingOnly]) {
-    const migrated = migrateState(fixture).state;
-    assert.deepEqual(downgradeState(migrated), fixture);
-    assert.deepEqual(downgradeState(structuredClone(migrated)), fixture);
-  }
-});
-
 test('a missing schema field is treated as v1', () => {
   const { schema, ...legacy } = v1();
   const { state } = migrateState(legacy);
   assert.equal(state.schema, CURRENT_SCHEMA);
-  assert.deepEqual(downgradeState(state), { ...legacy, schema: 1 });
 });
 
 test('an entry that is both owned and kept stays owned', () => {
@@ -119,21 +91,7 @@ test('unknown and malformed schemas are refused', async () => {
   assert.throws(() => migrateState(fake<StateV1>({ schema: 3 })), /Unsupported Kitto state schema 3.*Upgrade Kitto/);
   assert.throws(() => migrateState(fake<StateV1>({ schema: 'two' })), /Unsupported/);
   assert.throws(() => migrateState(fake<StateV1>([])), /JSON object/);
-  assert.throws(() => downgradeState(fake<StateV1>({ schema: 99 })), /Unsupported/);
   await assert.rejects(saveState('/unused', fake<State>({ schema: 1 })), /migrate it first/);
-});
-
-test('downgrade refuses ownership that schema 1 cannot express', () => {
-  const base = migrateState(fake<StateV1>({ schema: 1 })).state;
-  const dsh = structuredClone(base);
-  dsh.owned = { mcp: { dsh: { row: { hash: 'h', status: 'owned' } } } };
-  assert.deepEqual(downgradeState(dsh), downgradeState(base), 'schema 1 never recorded DSH rows, so nothing is lost');
-  const foreign = structuredClone(base);
-  foreign.owned = { mcp: { pi: { row: { hash: 'h', status: 'owned' } } } };
-  assert.throws(() => downgradeState(foreign), /mcp scope pi/);
-  const pending = structuredClone(base);
-  pending.owned = { skill: { shared: { a: { hash: 'h', status: 'pending' } } } };
-  assert.throws(() => downgradeState(pending), /pending skill/);
 });
 
 test('pi managed packages are imported and reported as removable', (t: TestContext) => {
@@ -148,8 +106,6 @@ test('pi managed packages are imported and reported as removable', (t: TestConte
     ['npm:pi-foo', 'github.com/acme/tool'],
   );
   assert.deepEqual(importedPiPackages(result.state), specs);
-  assert.equal(downgradeState(result.state).owned, undefined);
-  assert.deepEqual(downgradeState(result.state), v1());
   const again = migrateState(result.state, { piLocalDir: dir });
   assert.deepEqual(again.removable, [file]);
   rmSync(file);
@@ -203,33 +159,25 @@ test('dry run reads and migrates in memory without touching disk', async (t: Tes
   assert.equal(existsSync(join(dir, 'state.v1.json')), false);
   assert.equal(await saveState(path, result.state, { dryRun: true }), false);
   assert.equal(readFileSync(path, 'utf8'), original);
-  const dry = await rollbackState(path, { dryRun: true });
-  assert.ok(dry);
-  assert.equal(dry.wrote, false);
 });
 
 test('loadState returns undefined for a missing file and refuses a future schema on disk', async (t: TestContext) => {
   const dir = temp(t);
   const path = join(dir, 'state.json');
   assert.equal(await loadState(path), undefined);
-  assert.equal(await rollbackState(path), undefined);
   writeFileSync(path, JSON.stringify({ schema: 7 }));
   await assert.rejects(loadState(path), /Unsupported Kitto state schema 7/);
   assert.equal(readFileSync(path, 'utf8'), '{"schema":7}');
   assert.equal(existsSync(join(dir, 'state.v1.json')), false);
 });
 
-test('saveState persists v2 atomically and rollbackState restores v1', async (t: TestContext) => {
+test('saveState persists v2 atomically', async (t: TestContext) => {
   const dir = temp(t);
   const path = join(dir, 'state.json');
   const { state } = migrateState(v1());
   assert.equal(await saveState(path, state), true);
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), state);
   assert.deepEqual(readdirSync(dir), ['state.json']);
-  const rolled = await rollbackState(path);
-  assert.ok(rolled);
-  assert.equal(rolled.wrote, true);
-  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), v1());
 });
 
 test('routing accepts schema 1 and schema 2 states but nothing else', () => {

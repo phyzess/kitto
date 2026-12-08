@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mcpParity, printMcpParity, type McpParity } from '../lib/parity.ts';
-import { dshExecutable } from '../integration/scoped-dsh/native.ts';
+import { dshExecutable } from '../lib/dsh-native.ts';
 import type { State } from '../types/kitto.d.ts';
 
 const dsh = await dshExecutable().catch(() => undefined);
@@ -20,7 +20,7 @@ function temp(t: TestContext) {
   return directory;
 }
 
-test('Codex parity delegates TOML parsing without writing the real home or emitting transport values', async (t: TestContext) => {
+test('Codex parity reads enabled TOML declarations without writing the real home or emitting transport values', async (t: TestContext) => {
   const directory = temp(t);
   const piHome = join(directory, 'pi');
   const codexHome = join(directory, 'codex');
@@ -44,30 +44,9 @@ TOKEN = "fixture-must-not-leak"
 `;
   writeFileSync(join(codexHome, 'config.toml'), toml);
   writeFileSync(join(codexHome, 'auth.json'), 'fixture-must-not-be-copied');
-  const codex = join(directory, 'codex-fixture');
-  writeFileSync(
-    codex,
-    `#!${process.execPath}
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-assert.deepEqual(process.argv.slice(2), ['mcp', 'list', '--json']);
-assert.equal(fs.realpathSync(process.cwd()), fs.realpathSync(process.env.HOME));
-assert.equal(process.env.HOME, process.env.CODEX_HOME);
-assert.equal(fs.statSync(process.cwd()).mode & 0o777, 0o700);
-assert.deepEqual(fs.readdirSync(process.env.CODEX_HOME), ['config.toml']);
-assert.equal(fs.readFileSync('config.toml', 'utf8'), ${JSON.stringify(toml)});
-fs.writeFileSync('helper', 'created by fixture');
-process.stderr.write('fixture-must-not-leak');
-console.log(JSON.stringify([
-  {name:'alpha', enabled:true, transport:{env:{TOKEN:'fixture-must-not-leak'}}},
-  {name:'dot.name', enabled:true}, {name:'disabled', enabled:false},
-]));
-`,
-    { mode: 0o700 },
-  );
   const state = makeState({ agents: ['pi', 'codex'], source: directory, piHome, codexHome });
   const lines: string[] = [];
-  const parity = await printMcpParity(state, (line) => lines.push(line), { codex });
+  const parity = await printMcpParity(state, (line) => lines.push(line));
   assert.deepEqual(parity.all, ['alpha', 'beta', 'dot.name']);
   assert.deepEqual(parity.hosts.pi, ['alpha', 'beta']);
   assert.deepEqual(parity.hosts.codex, ['alpha', 'dot.name']);

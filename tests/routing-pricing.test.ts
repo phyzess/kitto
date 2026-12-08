@@ -22,7 +22,6 @@ import {
   estimateRouteCostUsd,
   utcDateKey,
 } from '../lib/routing-pricing.ts';
-import { effectiveGoMultiplier, estimateGoFraction } from '../lib/go-allowance.ts';
 
 const at = (iso: string): number => Date.parse(iso);
 const MONDAY_PEAK = at('2026-11-23T02:00:00Z');
@@ -390,48 +389,4 @@ test('route cost estimates reject invalid inputs', () => {
   assert.equal(estimateRouteCostUsd(sol.pricing, { input: 1_000, output: 0, cacheHitRatio: 1.5 }), null);
   assert.equal(estimateRouteCostUsd(sol.pricing, { input: 1_000, output: 0 }, 0), null);
   assert.equal(estimateRouteCostUsd(sol.pricing, { input: 1_000, output: 0 }, Number.NaN), null);
-});
-
-const goCatalogItem = {
-  id: 'deepseek-v4.1-flash',
-  canonical_id: 'deepseek/deepseek-v4.1-flash-1017',
-  cost: { text: { input: { price: 0.15 }, output: { price: 0.6 } }, multipliers: [{ factor: 2 }] },
-};
-
-test('go multipliers default to worst case and honor effective mode', () => {
-  assert.equal(effectiveGoMultiplier(goCatalogItem), 2);
-  assert.equal(effectiveGoMultiplier(goCatalogItem, MONDAY_PEAK), 2);
-  assert.equal(effectiveGoMultiplier(goCatalogItem, MONDAY_PEAK, { mode: 'effective' }), 2);
-  assert.equal(effectiveGoMultiplier(goCatalogItem, MONDAY_OFF_PEAK, { mode: 'effective' }), 1);
-  assert.equal(effectiveGoMultiplier(goCatalogItem, MONDAY_PEAK, { mode: 'effective', holidayOverrides: ['2026-11-23'] }), 1);
-  assert.equal(effectiveGoMultiplier({ canonical_id: 'deepseek/deepseek-v4-pro' }), 1);
-  assert.equal(effectiveGoMultiplier({ canonical_id: 'deepseek/deepseek-v4-pro' }, MONDAY_PEAK, { mode: 'effective' }), 2);
-  assert.equal(effectiveGoMultiplier({ cost: { multipliers: [{ factor: 0 }] } }), null);
-});
-
-test('go fraction estimates follow worst-case or effective multipliers', () => {
-  const tokens = { input: 1_000_000, output: 1_000_000 };
-  const worstCase = estimateGoFraction({ item: goCatalogItem, cap: 100 }, tokens);
-  assert.ok(worstCase);
-  approx(worstCase, 0.015);
-
-  const effectiveOffPeak = estimateGoFraction({ item: goCatalogItem, cap: 100 }, tokens, {
-    now: MONDAY_OFF_PEAK,
-    mode: 'effective',
-  });
-  assert.ok(effectiveOffPeak);
-  approx(effectiveOffPeak, 0.0075);
-
-  const effectivePeak = estimateGoFraction({ item: goCatalogItem, cap: 100 }, tokens, {
-    now: MONDAY_PEAK,
-    mode: 'effective',
-  });
-  assert.ok(effectivePeak);
-  approx(effectivePeak, 0.015);
-
-  assert.equal(estimateGoFraction({ item: goCatalogItem, cap: 100 }, { input: 0, output: 1_000 }), null);
-  assert.equal(
-    estimateGoFraction({ item: { ...goCatalogItem, cost: { ...goCatalogItem.cost, multipliers: [{ factor: 0 }] } }, cap: 100 }, tokens),
-    null,
-  );
 });

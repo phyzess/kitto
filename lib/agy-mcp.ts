@@ -1,13 +1,11 @@
-import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { sourceServers } from './codex-mcp.ts';
+import { canonicalHash, hasOwn, isObject, type ConfigObject } from './mcp-common.ts';
 import { list, record, release } from './ownership.ts';
 import { stateHome } from './state-homes.ts';
 import type { ReadSource, SourceServer, Transport } from './codex-mcp.ts';
 import type { State } from '../types/kitto.d.ts';
-
-type ConfigObject = Record<string, unknown>;
 
 export type AgyMcpAction = 'add' | 'update' | 'same' | 'skip' | 'conflict' | 'remove' | 'forget';
 
@@ -37,23 +35,7 @@ export interface AgyMcpOptions {
   warn?: (...data: unknown[]) => void;
 }
 
-const isObject = (value: unknown): value is ConfigObject => value !== null && typeof value === 'object' && !Array.isArray(value);
-const hasOwn = (value: object, key: string): boolean => Object.prototype.hasOwnProperty.call(value, key);
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (isObject(value)) {
-    return `{${Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
-      .join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
-
-export function agyEntryFingerprint(entry: unknown): string {
-  return createHash('sha256').update(canonicalJson(entry)).digest('hex');
-}
+export const agyEntryFingerprint = (entry: unknown): string => canonicalHash(entry);
 
 function toAgyEntry(transport: Transport): { skip: string } | { entry: ConfigObject } {
   if (transport.type === 'stdio') {

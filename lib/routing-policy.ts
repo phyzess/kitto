@@ -7,6 +7,8 @@ import type { RouteRef, RoutingBoundary, State } from '../types/kitto.d.ts';
 const POLICY_MODES = ['personal', 'company', 'custom', 'skip'];
 export const routeId = (value: unknown): value is string => typeof value === 'string' && /^[a-z0-9][a-z0-9_.:/-]{0,159}$/i.test(value);
 export const routeKey = ({ provider, model }: RouteRef) => `${provider}/${model}`;
+export const timestamp = (value: unknown): number =>
+  typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value) ? Date.parse(value) : NaN;
 
 function localIdentity() {
   let machine = hostname();

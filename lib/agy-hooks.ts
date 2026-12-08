@@ -1,12 +1,10 @@
-import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { kittoHome } from './kitto-home.ts';
+import { canonicalHash, hasOwn, isObject, type ConfigObject } from './mcp-common.ts';
 import { get, record, release } from './ownership.ts';
 import { stateHome } from './state-homes.ts';
 import type { State } from '../types/kitto.d.ts';
-
-type ConfigObject = Record<string, unknown>;
 
 export type AgyHookAction = 'add' | 'update' | 'same' | 'conflict' | 'remove' | 'forget';
 
@@ -34,24 +32,9 @@ export interface AgyHooksOptions {
 export const AGY_GUARD_HOOK_NAME = 'kitto-guards';
 
 const defaultRuntime = () => join(kittoHome(), 'runtime');
-const isObject = (value: unknown): value is ConfigObject => value !== null && typeof value === 'object' && !Array.isArray(value);
-const hasOwn = (value: object, key: string): boolean => Object.prototype.hasOwnProperty.call(value, key);
 const shellQuote = (value: string): string => "'" + value.replaceAll("'", "'\\''") + "'";
 
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (isObject(value)) {
-    return `{${Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
-      .join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
-
-export function agyHookFingerprint(entry: unknown): string {
-  return createHash('sha256').update(canonicalJson(entry)).digest('hex');
-}
+export const agyHookFingerprint = (entry: unknown): string => canonicalHash(entry);
 
 function desiredGuardHook(runtime: string, nodePath: string): ConfigObject {
   const preToolCommand = [nodePath, join(runtime, 'integration/agy-hooks/pre-tool-use.mjs')].map(shellQuote).join(' ');

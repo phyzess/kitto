@@ -56,44 +56,6 @@ export interface RouteSelection extends RouteRef {
   kind?: string;
 }
 
-export interface EvidenceRoute extends RouteRef {
-  observedAt?: string;
-  reasoningEfforts?: string[];
-  result?: string;
-}
-
-export interface CapabilityEvidence {
-  source?: string;
-  session?: string;
-  profile?: string;
-  routes?: EvidenceRoute[];
-}
-
-export interface HostEvidence {
-  kind?: string;
-  installation?: string;
-  surface?: string;
-  session?: string;
-  profile?: string;
-  observedAt?: string;
-  current?: RouteRef;
-  routes?: HostRoute[];
-  effectiveFallbacks?: unknown[];
-  evidence?: CapabilityEvidence;
-}
-
-export interface GoMetadataEvidence {
-  status?: string;
-  source?: string;
-  account?: string;
-  plan?: string;
-  profile?: string;
-  catalogObservedAt?: string;
-  observedAt?: string;
-  catalog?: unknown;
-  usage?: GoUsage;
-}
-
 export interface GoUsageWindow {
   status: string;
   percent: number;
@@ -108,7 +70,6 @@ export interface GoEvidence {
   extraUsage?: string;
   pool?: string;
   observedAt?: string;
-  metadata?: GoMetadataEvidence;
   lastRequest?: { model?: string; usage?: Record<string, unknown> };
   catalogObservedAt?: string;
   catalog?: unknown;
@@ -219,49 +180,6 @@ export interface HostAdapterDeps {
   codex?: CodexAdapterDeps;
   dsh?: DshWebAdapterDeps;
   agy?: AgyAdapterDeps;
-}
-
-export interface DshToolArguments extends Record<string, unknown> {
-  name?: string;
-  cwd?: string;
-  prompt?: string;
-}
-
-export interface DshToolExecution {
-  name?: string;
-  token?: symbol;
-  parent?: unknown;
-  signal?: { aborted?: boolean };
-  arguments?: DshToolArguments;
-  agent?: { id?: string; session?: { id?: string; header?: { cwd?: string } } };
-}
-
-export interface DshToolResult {
-  isError?: boolean;
-  value?: unknown;
-}
-
-export interface DshToolDecision {
-  kind: 'deny' | 'allow' | 'ask';
-  reason?: string;
-  info?: { code: string };
-}
-
-export interface DshTools {
-  register(tool: unknown): void;
-  guard(handler: unknown): void;
-}
-
-export interface DshPluginHost {
-  profileContext: { name: string; home?: string; installAnchor?: string };
-  tools: DshTools;
-  workingDirectory: { get(session: unknown): unknown };
-  on(event: string, handler: (...args: never[]) => unknown, options?: { prepend?: boolean }): void;
-  get(name: string): unknown;
-  skills: { registerProvider(factory: (control: unknown) => unknown): void };
-  logger: { warn(message: string): void };
-  workspaceRegistry: { archivedSessionIds?: string[] };
-  sessionPersistence: { list(): Promise<Array<{ header?: { id?: string } }>> };
 }
 
 export interface DshPluginContext {

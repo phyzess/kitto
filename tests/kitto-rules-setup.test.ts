@@ -79,10 +79,9 @@ test('skill directory replacement is atomic and leaves no backup', async (t) => 
 });
 
 test('Codex and DSH i-have-adhd skills are model-invocable and shared rules guard optional startup/routing overhead', () => {
-  for (const host of ['codex', 'dsh']) {
-    const skill = readFileSync(join(root, `config/${host}/skills/i-have-adhd/SKILL.md`), 'utf8');
-    assert.doesNotMatch(skill, /disable-model-invocation/);
-  }
+  const skill = readFileSync(join(root, 'config/codex/skills/i-have-adhd/SKILL.md'), 'utf8');
+  assert.doesNotMatch(skill, /disable-model-invocation/);
+  assert.equal(existsSync(join(root, 'config/dsh/skills/i-have-adhd')), false);
   const common = readFileSync(join(root, 'config/instructions/common.md'), 'utf8');
   assert.match(common, /若当前会话已挂载 `i-have-adhd` skill.*未部署时跳过，勿在文件系统搜索/);
   assert.match(common, /加载 `hindsight` skill.*hindsight\.ts recall --limit 20.*简单独立问答或工具不可用时跳过/);
@@ -377,30 +376,6 @@ test('DSH desktop probe copies the profile, tolerates a read-only home and repor
   assert.deepEqual(readdirSync(profile), ['package.json']);
 });
 
-test('shared-rules-only setup is rejected for the DSH desktop profile', (t) => {
-  const f = fixture(t);
-  const result = command(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `import { runEnvironmentSetup } from './lib/environment-setup.ts';
-     await runEnvironmentSetup(${JSON.stringify({
-       agents: ['dsh'],
-       source: false,
-       installAgents: false,
-       deps: false,
-       dshProfile: 'desktop',
-       dryRun: true,
-     })});`,
-    ],
-    f.env,
-  );
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /requires a configuration source/);
-  assert.equal(existsSync(requireEnv(f.env, 'KITTO_HOME')), false);
-});
-
 test('setup persists code, keeps private assets out, and registers all native integrations', (t) => {
   const f = fixture(t);
   writeFileSync(join(f.source, 'config/pi/mcp.private.json'), '{"YOUR_SECRET":"fixture"}');
@@ -437,7 +412,7 @@ test('deployed routing help uses the bound CLI without relying on PATH', (t) => 
   const probe = () => command('/bin/sh', ['-c', help], { ...f.env, PATH: bin });
   const offline = probe();
   good(offline);
-  assert.match(offline.stdout, /kitto route plan/);
+  assert.match(offline.stdout, /kitto route resolve/);
 
   writeFileSync(join(bin, 'kitto'), '#!/bin/sh\nexit 77\n', { mode: 0o755 });
   good(probe());

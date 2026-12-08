@@ -1,10 +1,6 @@
-import { execFile } from 'node:child_process';
-import { constants } from 'node:fs';
-import { access, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
-import { promisify } from 'node:util';
-import { loadDshModule } from '../integration/scoped-dsh/native.ts';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { loadDshModule } from './dsh-native.ts';
 import { piServers } from './dependencies.ts';
 import { isDesktopProfile, validateDshProfile } from './dsh-profile.ts';
 import type { State } from '../types/kitto.d.ts';
@@ -24,7 +20,6 @@ export interface McpParityOptions {
 
 type Row = Record<string, any>;
 
-const run = promisify(execFile);
 const client = '@deepseek-ai/dsh-mcp-client';
 const manager = '@deepseek-ai/dsh-mcp-manager';
 const isRecord = (value: unknown): value is Row => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -38,60 +33,90 @@ async function optionalText(path: string): Promise<string> {
   }
 }
 
-async function codexExecutable(): Promise<string> {
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    const path = resolve(dir, 'codex');
-    try {
-      await access(path, constants.X_OK);
-      if ((await stat(path)).isFile()) return path;
-    } catch (error) {
-      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes((error as NodeJS.ErrnoException).code as string)) throw error;
-    }
+function stripLineComment(line: string): string {
+  let quote = '';
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') i++;
+      else if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '#') return line.slice(0, i);
   }
-  throw new Error('Codex is not available on PATH.');
+  if (quote) throw new Error('Unterminated string.');
+  return line;
 }
 
-export async function codexMcpNames(home: string | undefined, { codex }: McpParityOptions = {}): Promise<string[]> {
-  if (!home) return [];
-  let sandbox: string | undefined;
-  try {
-    const text = await optionalText(join(home, 'config.toml'));
-    if (!text.trim()) return [];
-    const command = codex ?? (await codexExecutable());
-    if (!isAbsolute(command)) throw new Error('Expected an absolute Codex executable.');
-    sandbox = await mkdtemp(join(tmpdir(), 'kitto-parity-codex-'));
-    await writeFile(join(sandbox, 'config.toml'), text, { mode: 0o600 });
-    const { stdout } = await run(command, ['mcp', 'list', '--json'], {
-      cwd: sandbox,
-      timeout: 10000,
-      maxBuffer: 1024 * 1024,
-      env: {
-        PATH: (process.env.PATH ?? '')
-          .split(delimiter)
-          .map((dir) => resolve(dir))
-          .join(delimiter),
-        HOME: sandbox,
-        CODEX_HOME: sandbox,
-        USERPROFILE: sandbox,
-        XDG_CONFIG_HOME: join(sandbox, 'config'),
-        XDG_DATA_HOME: join(sandbox, 'data'),
-        XDG_CACHE_HOME: join(sandbox, 'cache'),
-        XDG_STATE_HOME: join(sandbox, 'state'),
-        TMPDIR: sandbox,
-        TMP: sandbox,
-        TEMP: sandbox,
-        RUST_LOG: 'off',
-      },
-    });
-    const rows = JSON.parse(stdout);
-    if (!Array.isArray(rows) || rows.some((row: Row) => typeof row?.name !== 'string' || typeof row.enabled !== 'boolean')) {
-      throw new Error('Unexpected Codex response.');
+function parseTableKey(header: string): string[] {
+  const keys: string[] = [];
+  let i = 0;
+  while (i < header.length) {
+    while (i < header.length && (header[i] === ' ' || header[i] === '\t')) i++;
+    if (i >= header.length) break;
+    if (header[i] === '"' || header[i] === "'") {
+      const q = header[i++];
+      let out = '';
+      while (i < header.length && header[i] !== q) {
+        if (q === '"' && header[i] === '\\' && i + 1 < header.length) out += header[++i];
+        else out += header[i];
+        i++;
+      }
+      if (header[i] !== q) throw new Error('Unterminated quoted key.');
+      i++;
+      keys.push(out);
+    } else {
+      const start = i;
+      while (i < header.length && header[i] !== '.' && header[i] !== ' ' && header[i] !== '\t') i++;
+      const part = header.slice(start, i);
+      if (!part) throw new Error('Empty key segment.');
+      keys.push(part);
     }
-    return [...new Set(rows.filter((row: Row) => row.enabled).map((row: Row) => row.name))].sort();
+    while (i < header.length && (header[i] === ' ' || header[i] === '\t')) i++;
+    if (i < header.length) {
+      if (header[i] !== '.') throw new Error('Expected key separator.');
+      i++;
+    }
+  }
+  return keys;
+}
+
+export async function codexMcpNames(home: string | undefined, options?: McpParityOptions): Promise<string[]> {
+  void options;
+  if (!home) return [];
+  try {
+    const content = await optionalText(join(home, 'config.toml'));
+    if (!content.trim()) return [];
+    const enabled = new Map<string, boolean>();
+    let currentServer: string | null = null;
+    for (const raw of content.split('\n')) {
+      const line = stripLineComment(raw).trim();
+      if (!line) continue;
+      if (line.startsWith('[') && line.endsWith(']')) {
+        const inner = line.startsWith('[[') && line.endsWith(']]') ? line.slice(2, -2).trim() : line.slice(1, -1).trim();
+        const keys = parseTableKey(inner);
+        if (keys[0] === 'mcp_servers' && keys.length >= 2) {
+          currentServer = keys[1];
+          if (!enabled.has(currentServer)) enabled.set(currentServer, true);
+          if (keys.length > 2) currentServer = null;
+        } else {
+          currentServer = null;
+        }
+        continue;
+      }
+      const eq = line.indexOf('=');
+      if (eq <= 0) throw new Error('Invalid config line.');
+      if (currentServer !== null && line.slice(0, eq).trim() === 'enabled') {
+        const val = line.slice(eq + 1).trim();
+        if (val === 'false') enabled.set(currentServer, false);
+        else if (val === 'true') enabled.set(currentServer, true);
+      }
+    }
+    return [...enabled.entries()]
+      .filter(([, isOn]) => isOn)
+      .map(([name]) => name)
+      .sort();
   } catch {
-    throw new Error('Cannot read Codex MCP declarations using codex mcp list --json.');
-  } finally {
-    if (sandbox) await rm(sandbox, { recursive: true, force: true });
+    throw new Error('Cannot read Codex MCP declarations from config.toml.');
   }
 }
 
