@@ -5,7 +5,7 @@ import { access, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dshExecutable, loadDshYaml } from '../integration/scoped-dsh/native.ts';
+import { dshExecutable, loadDshYaml } from '../lib/dsh-native.ts';
 import { dshMcpNames } from '../lib/parity.ts';
 import * as localYaml from 'yaml';
 import { get, list } from '../lib/ownership.ts';

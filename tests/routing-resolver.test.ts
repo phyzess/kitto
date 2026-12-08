@@ -6,13 +6,9 @@ import { join } from 'node:path';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
 import { resolveTaskRoutes } from '../lib/routing-resolver.ts';
-import { routeQuestions } from '../lib/task-route-questions.ts';
-import { evaluateDshTaskRoutes } from '../integration/dsh-task-routing.ts';
-import { evaluatePiTaskRoutes } from '../integration/pi-task-routing.ts';
-import { evaluateCodexTaskRoutes } from '../integration/codex-task-routing.ts';
+import { routeQuestions } from '../lib/routing-command.ts';
 import { requireCliBin } from './helpers/kitto-fixture.ts';
 import type { ProbeSnapshot } from '../lib/routing-probe.ts';
-import type { PlanInput } from '../lib/task-route-plan.ts';
 import type { ResolvedTaskPlan } from '../lib/routing-resolver.ts';
 
 type Json = Record<string, any>;
@@ -89,7 +85,6 @@ function probe(pools: Record<string, Json> = {}, extra: Json = {}): ProbeSnapsho
     ...extra,
   };
 }
-const adapterInput = (value: Json): PlanInput => value as unknown as PlanInput;
 function poolEntry(pool: string, upstream: string, status: string, extra: Json = {}): Json {
   return {
     pool,
@@ -366,56 +361,6 @@ test('the CLI records a failure and resolves away from the held codex pool', (t)
   const badPolicy = run('resolve', '--input', file, '--policy', 'turbo');
   assert.notEqual(badPolicy.status, 0);
   assert.match(badPolicy.stderr, /Usage: kitto route resolve/);
-});
-
-test('host adapters pass resolve mode through with a supplied probe', () => {
-  const probeValue = probe({});
-  const routes = [glm, deepseekFlash];
-  const dshInput = {
-    ...plan([role('implementer', { choice: { provider: 'opencode-go', model: 'glm-5.3' } })], routes, {
-      host: { kind: 'dsh', surface: 'teams', session: 'native-session', observedAt: iso(peak), routes },
-    }),
-    mode: 'resolve',
-    probe: probeValue,
-  };
-  const dsh = evaluateDshTaskRoutes(adapterInput(dshInput), 'native-session', peak);
-  assert.equal(dsh.status, 'ready');
-  assert.equal(dsh.rows?.[0]?.route?.model, 'glm-5.3');
-  assert.deepEqual(dsh.decisionPrompt, []);
-  const piInput = {
-    ...plan([role('implementer', { choice: { provider: 'opencode-go', model: 'glm-5.3' } })], routes, {
-      host: { kind: 'pi', surface: 'subagent', session: 'pi-session', observedAt: iso(peak), routes },
-    }),
-    mode: 'resolve',
-    probe: probeValue,
-  };
-  const pi = evaluatePiTaskRoutes(adapterInput(piInput), { session: 'pi-session' }, peak);
-  assert.equal(pi.status, 'ready');
-  assert.equal(pi.rows?.[0]?.route?.model, 'glm-5.3');
-  const codexInput = {
-    ...plan([role('implementer', { choice: { provider: 'opencode-go', model: 'glm-5.3' } })], routes, {
-      host: {
-        kind: 'codex',
-        surface: 'subagent',
-        session: 'codex-thread',
-        observedAt: iso(peak),
-        routes,
-        native: { thread: { id: 'codex-thread' }, modelProvider: 'opencode-go', model: 'glm-5.3' },
-      },
-    }),
-    mode: 'resolve',
-    probe: probeValue,
-  };
-  const codex = evaluateCodexTaskRoutes(adapterInput(codexInput), peak);
-  assert.equal(codex.status, 'ready');
-  assert.equal(codex.rows?.[0]?.route?.model, 'glm-5.3');
-  const planModeInput = { ...dshInput } as Json;
-  delete planModeInput.mode;
-  delete planModeInput.probe;
-  const planMode = evaluateDshTaskRoutes(adapterInput(planModeInput), 'native-session', peak);
-  assert.equal(planMode.rows?.[0]?.options !== undefined, true);
-  const firstRow = dsh.rows?.[0] as unknown as Json;
-  assert.ok(Array.isArray(firstRow.fallbackChain));
 });
 
 test('a model-scoped hold excludes one candidate and preserves a healthy sibling in the same pool', () => {

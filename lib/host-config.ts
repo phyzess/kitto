@@ -43,9 +43,12 @@ export function composeInstructions(...sections: unknown[]): string {
 export function hostSkillRoots(state: State): Array<{ name: HostName; source: string; target: string }> {
   return state.agents.map((name) => {
     const spec = HOST_SPECS[name];
+    const ownSource = join(state.source, spec.configDir, 'skills');
+    const source =
+      name === HOST_SPECS.dsh.name && !existsSync(ownSource) ? join(state.source, HOST_SPECS.codex.configDir, 'skills') : ownSource;
     return {
       name,
-      source: join(state.source, spec.configDir, 'skills'),
+      source,
       target: join(stateHome(state, spec.homeKey), spec.skillFallbackDir),
     };
   });

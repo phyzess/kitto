@@ -3,7 +3,6 @@ import { accessSync, constants, existsSync, readdirSync, statSync } from 'node:f
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { sameLocation } from './paths.ts';
-import { readScopeRegistry, scopeHome } from './scopes.ts';
 import type { State } from '../types/kitto.d.ts';
 
 export interface CodegraphTargetOptions {
@@ -84,8 +83,7 @@ function childRepos(parent: string): string[] {
 }
 
 export async function codegraphTargets(options: CodegraphTargetOptions = {}): Promise<string[]> {
-  const { source, dshHome, agentsHome, home = scopeHome(), cwd = process.cwd(), registeredOnly = false } = options;
-  const registry = await readScopeRegistry(home);
+  const { source, dshHome, agentsHome, cwd = process.cwd(), registeredOnly = false } = options;
   const targets = new Set<string>();
   const excluded = [source, dshHome, agentsHome].filter(Boolean).map((path) => resolve(path as string));
   const add = (path: string) => {
@@ -93,16 +91,8 @@ export async function codegraphTargets(options: CodegraphTargetOptions = {}): Pr
     if (!repo || excluded.some((root) => isInside(repo, root))) return;
     targets.add(repo);
   };
-  const addWorkspace = (root: string) => {
-    if (!existsSync(root)) return;
-    const repo = gitRoot(root);
-    if (repo) add(repo);
-    else for (const child of childRepos(root)) add(child);
-  };
-  for (const root of registry.workspaces ?? []) addWorkspace(root);
-  for (const parent of registry.workspaceParents ?? []) addWorkspace(parent);
   if (!registeredOnly) {
-    if (targets.size === 0) add(cwd);
+    add(cwd);
     if (targets.size === 0 && !sameLocation(cwd, homedir())) for (const child of childRepos(cwd)) add(child);
   }
   return [...targets].sort();

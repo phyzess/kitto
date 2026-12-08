@@ -484,15 +484,13 @@ test('a new ~/.pi-agent-env has private permissions', (t: TestContext) => {
   assert.equal(statSync(join(f.home, '.pi-agent-env')).mode & 0o777, 0o600);
 });
 
-test('push ignores unmanaged skills and extensions', (t: TestContext) => {
+test('push ignores unmanaged skills', (t: TestContext) => {
   const f = fixture(t);
   f.ok('pull');
   mkdirSync(join(f.agents, 'skills/third-party'), { recursive: true });
   writeFileSync(join(f.agents, 'skills/third-party/SKILL.md'), 'third-party');
-  writeFileSync(join(f.pi, 'extensions/third-party.ts'), 'third-party');
   f.ok('push');
   assert.equal(existsSync(join(f.repo, 'skills/third-party')), false);
-  assert.equal(existsSync(join(f.repo, 'config/pi/extensions/third-party.ts')), false);
 });
 
 function lockWith(f: PiFixture, pid?: number) {

@@ -1,9 +1,8 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { root, dist, cliTimeout, command, fixture, good, readJson } from './helpers/kitto-fixture.ts';
+import { command, fixture, good, readJson } from './helpers/kitto-fixture.ts';
 import { type ComponentRow, requireEnv } from './helpers/kitto-suite.ts';
 
 test('native removal is previewable and repeatable, preserves personal assets and allows reinstall', (t) => {
@@ -296,120 +295,4 @@ test('dependency declarations follow the selected host and reject conflicting ve
   assert.doesNotMatch(preview.stdout, /pi-only/);
   writeFileSync(manifest, JSON.stringify([rule, { ...rule, install: { mise: 'npm:test-tool@2.0.0' } }]));
   assert.match(f.maintain('deps', '--apply').stderr, /Conflicting dependency declarations/);
-});
-
-test('interactive CLI previews and applies bundled Pi and Codex setup for future workspaces', async (t) => {
-  const { realpath } = await import('node:fs/promises');
-  const f = fixture(t);
-  const workspaceParent = join(await realpath(f.temp), 'workspaces');
-  const result = spawnSync(process.execPath, [join(dist, 'bin/kitto.mjs'), 'setup', '--interactive'], {
-    env: f.env,
-    cwd: root,
-    encoding: 'utf8',
-    timeout: cliTimeout,
-    input: ['pi,codex', '2', f.source, 'n', workspaceParent, '1', '2', ''].join('\n'),
-  });
-  good(result);
-  assert.match(result.stdout, /安装计划[\s\S]*Preview only[\s\S]*预览完成[\s\S]*Scope ready/);
-  const state = readJson(join(requireEnv(f.env, 'KITTO_HOME'), 'state.json'));
-  assert.equal(state.ready, true);
-  assert.deepEqual(state.agents, ['pi', 'codex']);
-  assert.equal(state.source, await realpath(f.source));
-  assert.equal(
-    readFileSync(join(requireEnv(f.env, 'PI_AGENTS_DIR'), 'skills/example/SKILL.md'), 'utf8'),
-    readFileSync(join(f.source, 'skills/example/SKILL.md'), 'utf8'),
-  );
-  assert.equal(existsSync(join(requireEnv(f.env, 'PI_CODING_AGENT_DIR'), 'mcp.json')), true);
-  const calls = readFileSync(f.log, 'utf8')
-    .trim()
-    .split('\n')
-    .map((line) => JSON.parse(line));
-  assert(calls.some((c) => c.command === 'pi' && c.args[0] === 'install'));
-  assert(calls.some((c) => c.command === 'codex' && c.args.join(' ') === 'plugin add kitto@phyzess-kitto'));
-
-  const registry = readJson(join(requireEnv(f.env, 'KITTO_HOME'), 'scopes.json'));
-  assert.equal(registry.global, true);
-  assert.deepEqual(registry.workspaceParents, [workspaceParent]);
-  const workspace = join(workspaceParent, 'future-team');
-  const project = join(workspace, 'repo');
-  const skills = join(workspace, '.agents', 'skills');
-  const skillName = 'future-workspace-skill';
-  mkdirSync(join(skills, skillName), { recursive: true });
-  writeFileSync(join(skills, skillName, 'SKILL.md'), `---\nname: ${skillName}\ndescription: Fixture skill\n---\nSkill body\n`);
-  writeFileSync(join(workspace, 'AGENTS.md'), 'Future workspace instructions');
-  good(command('git', ['clone', '-q', f.source, project], f.env));
-
-  const nativeEnv = { ...f.env };
-  delete nativeEnv.KITTO_HOME;
-  const extension = join(requireEnv(f.env, 'PI_CODING_AGENT_DIR'), 'extensions/kitto-scopes.js');
-  const pi = command(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `
-    const handlers = new Map();
-    const extension = await import(process.argv[1]);
-    extension.default({ on: (event, handler) => handlers.set(event, handler) });
-    const cwd = process.cwd();
-    const contextFiles = [];
-    await handlers.get('before_agent_start')({ systemPromptOptions: { contextFiles } }, { cwd });
-    const { skillPaths } = await handlers.get('resources_discover')({ cwd });
-    console.log(JSON.stringify({ contextFiles, skillPaths }));
-  `,
-      extension,
-    ],
-    nativeEnv,
-    project,
-  );
-  good(pi);
-  const { contextFiles, skillPaths } = JSON.parse(pi.stdout);
-  assert(contextFiles.some((file: { content: string }) => file.content === 'Future workspace instructions'));
-  assert(skillPaths.includes(skills));
-
-  const hooks = readJson(join(requireEnv(f.env, 'CODEX_HOME'), 'hooks.json'));
-  const hook = hooks.hooks.SessionStart[0].hooks[0].command;
-  const codex = spawnSync('sh', ['-c', hook], {
-    cwd: project,
-    env: nativeEnv,
-    encoding: 'utf8',
-    timeout: 8_000,
-    input: JSON.stringify({ cwd: project }),
-  });
-  good(codex);
-  const { additionalContext } = JSON.parse(codex.stdout).hookSpecificOutput;
-  assert.match(additionalContext, /Future workspace instructions/);
-  assert.match(additionalContext, /future-workspace-skill/);
-  assert.equal(command('git', ['status', '--porcelain'], f.env, project).stdout, '');
-});
-
-test('interactive DSH Desktop setup stays global-only and skips scoped adapters', (t) => {
-  const f = fixture(t);
-  mkdirSync(join(f.source, 'config/dsh/skills/desktop-example'), { recursive: true });
-  writeFileSync(join(f.source, 'config/dsh/skills/desktop-example/SKILL.md'), 'Desktop host skill');
-  writeFileSync(join(f.source, 'config/dsh/AGENTS.md'), 'Desktop portable rules');
-  writeFileSync(join(f.temp, 'bin/pnpm'), `#!${process.execPath}\nprocess.exit(1);\n`, { mode: 0o755 });
-  writeFileSync(join(f.temp, 'bin/systemctl'), `#!${process.execPath}\nprocess.exit(1);\n`, { mode: 0o755 });
-  const result = spawnSync(process.execPath, [join(dist, 'bin/kitto.mjs'), 'setup', '--interactive'], {
-    env: f.env,
-    cwd: root,
-    encoding: 'utf8',
-    timeout: cliTimeout,
-    input: ['dsh', 'desktop', '2', f.source, 'n', '', '2'].join('\n'),
-  });
-  good(result);
-  assert.match(result.stdout, /DSH Desktop 由 App 管理/);
-  assert.match(result.stdout, /环境配置已完成/);
-  assert.doesNotMatch(result.stdout, /Connect native Kitto integrations/);
-  assert.doesNotMatch(result.stdout, /DSH scope registration will run/);
-  assert.equal(readJson(join(requireEnv(f.env, 'KITTO_HOME'), 'state.json')).dshProfile, 'desktop');
-  assert.match(readFileSync(join(requireEnv(f.env, 'DSH_HOME'), 'AGENTS.md'), 'utf8'), /Desktop portable rules/);
-  assert.equal(existsSync(join(requireEnv(f.env, 'KITTO_HOME'), 'scopes.json')), false);
-  assert.equal(existsSync(join(requireEnv(f.env, 'DSH_HOME'), 'profiles/desktop')), false);
-  const calls = readFileSync(f.log, 'utf8')
-    .trim()
-    .split('\n')
-    .map((line) => JSON.parse(line));
-  assert(!calls.some((c) => c.command === 'dsh' && c.args.includes('add')));
-  assert(!calls.some((c) => c.command === 'pnpm'));
 });

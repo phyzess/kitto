@@ -6,8 +6,55 @@ import type { LocalRoutingOverrides, ModelPricing, ModelTier } from './routing-c
 import type { PricingLabel, PricingWindowEvaluation } from './routing-pricing.ts';
 import type { EffectivePoolHealth } from './routing-pool-health.ts';
 import type { ProbeSnapshot, PoolProbeEntry } from './routing-probe.ts';
-import type { PlanChoice, PlanInput, PlanQuestion, PlanRole } from './task-route-plan.ts';
 import type { HostRoute, RouteRef, RouteSelection } from '../types/kitto.d.ts';
+
+export interface PlanRole {
+  id: string;
+  workRevision: string;
+  data: string;
+  effects: string;
+  dependencies: string[];
+  choice?: RouteSelection | 'defer';
+  effort?: string;
+  failed?: RouteSelection[];
+  implementers?: Array<{ canonicalModel?: string; family?: string }>;
+  reviewGate?: string;
+  authorization?: RouteSelection;
+  requireDifferentFamily?: unknown;
+}
+
+export interface PlanHost {
+  kind?: string;
+  surface?: string;
+  session?: string;
+  observedAt?: string;
+  current?: { provider?: string; model?: string };
+  routes?: HostRoute[];
+}
+
+export interface PlanInput {
+  id?: string;
+  host?: PlanHost;
+  roles?: PlanRole[];
+  presets?: Record<string, RouteSelection>;
+  approval?: unknown;
+}
+
+export interface PlanChoice {
+  provider: string;
+  model: string;
+  upstream?: string;
+  billing?: string;
+  estimateUsd?: number;
+  status: 'ready' | 'decision-required' | 'needs-authorization' | 'approval-required' | 'unavailable';
+  reason?: string;
+}
+
+export interface PlanQuestion {
+  id: string;
+  reason?: string;
+  options: PlanChoice[];
+}
 
 export type RoutingPolicyMode = 'balanced' | 'cost-first' | 'quality-first';
 export type RoleKind = 'batch' | 'verify' | 'implement' | 'architect' | 'review';

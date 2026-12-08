@@ -5,7 +5,6 @@ import { packageHash, packageKey } from './package-key.ts';
 import type { OwnershipEntry, OwnershipKind, OwnershipLedger } from './ownership.ts';
 import type { State } from '../types/kitto.d.ts';
 
-import { HOST_SPECS, isHostName } from './hosts/registry.ts';
 export interface MigrationRecord {
   from: 1;
   present: string[];
@@ -145,71 +144,6 @@ export function migrateState(input: AnyState, { piLocalDir = undefined }: { piLo
   return { state: state as State, changed: true, removable: pi.imported ? [pi.path] : [] };
 }
 
-function unrepresentable(what: string) {
-  return new Error(`Cannot downgrade Kitto state to schema 1: ${what}.`);
-}
-
-export function downgradeState(input: AnyState): AnyState {
-  const schema = schemaOf(input);
-  const state: LegacyJson = structuredClone(input);
-  if (schema === 1) return state as StateV1;
-  const present = new Set<string>(state.migration?.present ?? []);
-  const skills: Record<string, string> = {},
-    hostSkills: Record<string, Record<string, string>> = {},
-    keptSkills: Record<string, string[]> = {},
-    instructions: Record<string, string> = {},
-    codex: Record<string, string> = {},
-    codexPending: Record<string, string> = {};
-  for (const [kind, scopes] of entriesOf<Record<string, Record<string, OwnershipEntry>>>(state.owned)) {
-    for (const [scope, entries] of Object.entries(scopes)) {
-      if (kind === 'skill') {
-        const target = scope === 'shared' ? skills : (hostSkills[scope] ||= {});
-        for (const [name, entry] of Object.entries(entries)) {
-          if (entry.status === 'owned') target[name] = entry.hash;
-          else if (entry.status === 'kept') (keptSkills[scope] ||= []).push(name);
-          else throw unrepresentable(`pending skill ${scope}/${name}`);
-        }
-      } else if (kind === 'instructions') {
-        for (const [name, entry] of Object.entries(entries)) {
-          if (name !== INSTRUCTIONS_NAME || entry.status !== 'owned') throw unrepresentable(`instructions ${scope}/${name}`);
-          instructions[scope] = entry.hash;
-        }
-      } else if (kind === 'mcp') {
-        if (scope === HOST_SPECS.dsh.name) continue;
-        if (!isHostName(scope) || scope !== HOST_SPECS.codex.name) throw unrepresentable(`mcp scope ${scope}`);
-        for (const [name, entry] of Object.entries(entries)) {
-          if (entry.status === 'owned') codex[name] = entry.hash;
-          else if (entry.status === 'pending') {
-            codexPending[name] = entry.hash;
-            if (entry.previous !== undefined) codex[name] = entry.previous;
-          } else throw unrepresentable(`kept mcp ${scope}/${name}`);
-        }
-      } else if (kind !== 'pi-package' && kind !== 'launcher') throw unrepresentable(`unknown kind ${kind}`);
-    }
-  }
-  for (const key of present) {
-    if (key.startsWith('hostSkills.')) hostSkills[key.slice('hostSkills.'.length)] ||= {};
-  }
-  for (const group of Object.keys(hostSkills)) {
-    const entries: Record<string, OwnershipEntry> = state.owned?.skill?.[group] ?? {};
-    const owns = Object.values(entries).some((entry) => entry.status === 'owned');
-    if (!owns && !present.has(`hostSkills.${group}`)) delete hostSkills[group];
-  }
-  delete state.owned;
-  delete state.migration;
-  state.schema = 1;
-  if (present.has('skills') || Object.keys(skills).length) state.skills = skills;
-  if (present.has('hostSkills') || Object.keys(hostSkills).length) state.hostSkills = hostSkills;
-  if (present.has('keptSkills') || Object.keys(keptSkills).length) state.keptSkills = keptSkills;
-  if (present.has('instructions') || Object.keys(instructions).length) state.instructions = instructions;
-  if (present.has('mcp') || Object.keys(codex).length || Object.keys(codexPending).length) {
-    state.mcp ||= {};
-    if (present.has('mcp.codex') || Object.keys(codex).length) state.mcp.codex = codex;
-    if (present.has('mcp.codexPending') || Object.keys(codexPending).length) state.mcp.codexPending = codexPending;
-  }
-  return state as StateV1;
-}
-
 export function importedPiPackages(state: State): unknown[] {
   return Object.values(state.owned?.['pi-package']?.pi ?? {}).map((entry) => entry.spec);
 }
@@ -264,15 +198,4 @@ export async function saveState(path: string, state: State, { dryRun = false }: 
   if (dryRun) return false;
   await atomicJson(path, state);
   return true;
-}
-
-export async function rollbackState(
-  path: string,
-  { dryRun = false }: { dryRun?: boolean } = {},
-): Promise<{ state: AnyState; wrote: boolean } | undefined> {
-  const text = await readText(path);
-  if (text === undefined) return undefined;
-  const state = downgradeState(JSON.parse(text));
-  if (!dryRun) await atomicJson(path, state);
-  return { state, wrote: !dryRun };
 }

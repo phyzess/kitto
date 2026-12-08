@@ -1,26 +1,22 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { Dirent } from 'node:fs';
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { loadDshYaml } from '../integration/scoped-dsh/native.ts';
+import { loadDshYaml } from './dsh-native.ts';
 import {
   bearerCredentialReference,
   bearerCredentialTemplate,
   credentialReference,
   credentialTemplate,
-  literalSecretsIn,
   literalValueReason,
   transportCredentialProblem,
-  unresolvedPlaceholdersIn,
 } from './mcp-credentials.ts';
+import { canonicalHash, isObject, loadMergedPiMcpServers, scanLiteralCredentials, type ConfigObject } from './mcp-common.ts';
 import { list, record, release } from './ownership.ts';
-import { platformOverlay } from './platform.ts';
 import type { State } from '../types/kitto.d.ts';
 import { stateHome } from './state-homes.ts';
 
 export { loadDshYaml };
-
-type ConfigObject = Record<string, unknown>;
 
 export interface DshRow {
   id: string;
@@ -71,18 +67,7 @@ const serverNamePattern = /^[A-Za-z0-9_-]{1,32}$/;
 const optOut = 'KITTO_NO_MCP_SYNC';
 const yamlOptions = { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: unknown) => value }] };
 
-const isObject = (value: unknown): value is ConfigObject => value !== null && typeof value === 'object' && !Array.isArray(value);
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${(value as unknown[]).map(canonical).join(',')}]`;
-  if (isObject(value))
-    return `{${Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
-      .join(',')}}`;
-  return JSON.stringify(value);
-}
-
-export const rowFingerprint = (row: unknown): string => createHash('sha256').update(canonical(row)).digest('hex');
+export const rowFingerprint = (row: unknown): string => canonicalHash(row);
 
 const recordedRows = (state: State): Record<string, string> =>
   Object.fromEntries(list(state, 'mcp', 'dsh', 'owned').map((entry): [string, string] => [entry.name, entry.hash]));
@@ -99,21 +84,6 @@ function warnPreserved(plan: DshPatchPlan, warn: (...data: unknown[]) => void) {
 
 const isKittoRow = (row: unknown): row is DshRow => isObject(row) && typeof row.id === 'string' && row.id.startsWith(rowPrefix);
 
-async function readJson(path: string): Promise<any> {
-  let text;
-  try {
-    text = await readFile(path, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  }
-  try {
-    return JSON.parse(text);
-  } catch (error) {
-    throw new Error(`Invalid JSON in ${path}: ${(error as Error).message}`);
-  }
-}
-
 async function readPatch(path: string): Promise<{ content: string | null; mode: number }> {
   try {
     const info = await lstat(path);
@@ -123,29 +93,6 @@ async function readPatch(path: string): Promise<{ content: string | null; mode: 
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return { content: null, mode: 0o600 };
   }
-}
-
-function merge(base: unknown, over: unknown): any {
-  if (!isObject(base) || !isObject(over)) return over;
-  const result: ConfigObject = { ...base };
-  for (const [key, value] of Object.entries(over)) result[key] = key in result ? merge(result[key], value) : value;
-  return result;
-}
-
-function mcpServers(value: unknown, path: string): ConfigObject {
-  if (value === null) return {};
-  if (!isObject(value) || (value.mcpServers !== undefined && !isObject(value.mcpServers))) {
-    throw new Error(`${path} must contain an mcpServers object.`);
-  }
-  return value.mcpServers ?? {};
-}
-
-function scanLiteralCredentials(entry: unknown): string | null {
-  const [secret] = literalSecretsIn(entry);
-  if (secret) return `contains a literal secret (${secret.label}) at ${secret.path}`;
-  const [placeholder] = unresolvedPlaceholdersIn(entry);
-  if (placeholder) return `still contains an unresolved YOUR_* placeholder at ${placeholder.path}`;
-  return null;
 }
 
 function dshEnv(env: unknown): { skip?: string; value?: Record<string, string> } {
@@ -181,23 +128,11 @@ export async function piMcpServers(
   platform: string = process.platform,
   { includePrivate = false }: { includePrivate?: boolean } = {},
 ): Promise<{ servers: DshServer[]; skipped: Array<{ name: string; reason: string }> }> {
-  const sources = [join(source, 'config/pi/mcp.json')];
-  const overlayName = platformOverlay(platform);
-  if (overlayName) sources.push(join(source, 'config/pi/platform', overlayName, 'mcp.json'));
-  if (includePrivate) {
-    sources.push(join(source, 'config/pi/local/mcp.json'));
-    sources.push(join(source, 'config/pi/mcp.private.json'));
-  }
-  const merged: ConfigObject = {};
-  for (const path of sources) {
-    const declared = mcpServers(await readJson(path), path);
-    for (const [name, entry] of Object.entries(declared)) merged[name] = merge(merged[name], entry);
-  }
-
+  const merged = await loadMergedPiMcpServers(source, platform, { includePrivate });
   const servers: DshServer[] = [],
     skipped: Array<{ name: string; reason: string }> = [];
-  for (const [name, entry] of Object.entries(merged)) {
-    if (name.startsWith('_') || !isObject(entry) || entry.enabled === false) continue;
+  for (const [name, entry] of merged) {
+    if (entry.enabled === false) continue;
     const skip = (reason: string) => skipped.push({ name, reason });
     if (!serverNamePattern.test(name)) {
       skip('not a valid DSH server name');
