@@ -5,9 +5,9 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 
 # dev-orchestration
 
-- Headless worker delegation uses `~/.agents/bin/kitto-node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host <pi|codex> -C <dir> ...`.
+- Headless worker delegation uses `~/.agents/bin/kitto-node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host <pi|codex|agy> -C <dir> ...`.
 - Add `--json` for machine-readable output. Exit codes are `0` (success), `1` (worker failure, timeout, or signal), `2` (bad usage), and `64` (unknown flag).
-- In Antigravity (`agy`), use native `invoke_subagent` (with `Model: flash_lite|flash|pro|inherit` and `Workspace: share|branch` for parallel writers) or `run_workflow` for delegated work, and reserve `run-worker.ts --host <pi|codex>` for cross-family independent review.
+- In Antigravity (`agy`), choose the execution surface by shape: `invoke_subagent` / `define_subagent` (`EnableWriteTools: false` for read-only verifier/explorer, `Workspace: share|branch` for parallel writers) for focused delegation; `run_workflow` with `~/.agents/bin/kitto-node ~/.agents/skills/dev-orchestration/scripts/workflow-template.ts render <batch-slice|multi-angle-review|repro-fix-verify>` for scripted fan-out or staged pipelines (`multi-angle-review` runs on `inherit` and does not satisfy the cross-family independent review gate); `agy-swarm` only when `/swarm` is active or approved in a T2 plan; and recommend user-only slash commands (`/boost`, `/goal`, `/teamwork`, `/grill-me`, `/browser`) when they fit. For cross-family independent review, verify actual model family (e.g. `run-worker.ts --host agy --model claude-opus-5-5-high` when implementing on Gemini, or `--host <pi|codex>`).
 开发任务的执行形态由**结构、风险面、歧义**决定，不由行数决定。先把任务归到 T0/T1/T2，再分配角色和模型。
 
 ## 0. 开工声明（硬门禁）

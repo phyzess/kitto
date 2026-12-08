@@ -18,6 +18,8 @@ test('host-usage aggregates Pi actual, Claude allocated, Codex deduplicated/fork
   mkdirSync(join(realHome, '.claude/projects/proj'), { recursive: true });
   mkdirSync(join(realHome, '.codex/sessions'), { recursive: true });
   mkdirSync(join(realHome, '.codex/archived_sessions'), { recursive: true });
+  mkdirSync(join(realHome, '.gemini/antigravity-cli/brain/agy-sess-1/.system_generated/logs'), { recursive: true });
+  mkdirSync(join(realHome, '.gemini/antigravity-cli/brain/agy-no-cwd/.system_generated/logs'), { recursive: true });
   symlinkSync(realHome, home, 'dir');
 
   const nowIso = new Date().toISOString();
@@ -106,22 +108,64 @@ test('host-usage aggregates Pi actual, Claude allocated, Codex deduplicated/fork
     ].join('\n') + '\n',
   );
 
+  const agyTranscript = join(realHome, '.gemini/antigravity-cli/brain/agy-sess-1/.system_generated/logs/transcript.jsonl');
+  writeFileSync(
+    agyTranscript,
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', cwd: '/work/app', created_at: nowIso }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        model: 'claude-opus-5-5-high',
+        input_tokens: 100_000,
+        cache_read_tokens: 500_000,
+        output_tokens: 10_000,
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        model: 'gemini-4-neon-high',
+        input_tokens: 50_000,
+        cache_read_tokens: 200_000,
+        output_tokens: 5_000,
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const agyNoCwd = join(realHome, '.gemini/antigravity-cli/brain/agy-no-cwd/.system_generated/logs/transcript.jsonl');
+  writeFileSync(
+    agyNoCwd,
+    `${JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: nowIso, model: 'gemini-4-neon-high', input_tokens: 1_000, cache_read_tokens: 0, output_tokens: 100 })}\n`,
+  );
+
   const res = spawnSync(process.execPath, [script, '--home', home, '--days', '7', '--json'], { encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
   const parsed = JSON.parse(res.stdout);
   assert.equal(parsed.status, 'COMPLETE');
-  assert.equal(parsed.totals.sessions, 4);
-  assert.deepEqual(parsed.unpricedModels, ['mystery-model-x']);
+  assert.equal(parsed.totals.sessions, 6);
+  assert.deepEqual(parsed.unpricedModels, ['gemini-4-neon-high', 'mystery-model-x']);
   assert.equal(Math.abs(parsed.byHost.pi.actualUsd - 0.125) < 1e-9, true);
   assert.equal(Math.abs(parsed.byHost.claude.allocatedUsd - 0.25) < 1e-9, true);
   assert.equal(parsed.byHost.codex.input, 101_000);
   assert.equal(parsed.byHost.codex.cacheRead, 400_000);
   assert.equal(parsed.byHost.codex.output, 50_100);
   assert.equal(Math.abs(parsed.byHost.codex.estimatedUsd - 0.74) < 1e-6, true);
+  assert.equal(parsed.byHost.agy.calls, 3);
+  assert.equal(parsed.byHost.agy.input, 151_000);
+  assert.equal(parsed.byHost.agy.cacheRead, 700_000);
+  assert.equal(parsed.byHost.agy.output, 15_100);
+  assert.equal(Math.abs(parsed.byHost.agy.estimatedUsd - 0.7) < 1e-6, true);
+
+  const agyOnly = spawnSync(process.execPath, [script, '--home', home, '--hosts', 'agy', '--days', '7', '--json'], { encoding: 'utf8' });
+  assert.equal(agyOnly.status, 0, agyOnly.stderr);
+  assert.equal(JSON.parse(agyOnly.stdout).totals.sessions, 2);
 
   const filtered = spawnSync(process.execPath, [script, '--home', home, '--project', '/work/app', '--price', 'gpt-6.2-sol=4,0.2,20'], {
     encoding: 'utf8',
   });
   assert.equal(filtered.status, 0, filtered.stderr);
-  assert.match(filtered.stdout, /3 sessions/);
+  assert.match(filtered.stdout, /4 sessions/);
+  assert.match(filtered.stdout, /1 agy session\(s\) omitted by --project/);
 });

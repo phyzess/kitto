@@ -1,6 +1,6 @@
 ---
 name: context-budget
-description: 上下文与成本预算：用户问模型消耗、费用、token 用量、预算超支，或说会话太长、要写 handoff、要审计用量时使用。给出 prompt 红线、会话生命周期、子 agent 上下文与只读核查聚合的阈值，并附 DSH 与 Pi/Claude/Codex 用量审计脚本。
+description: 上下文与成本预算：用户问模型消耗、费用、token 用量、预算超支，或说会话太长、要写 handoff、要审计用量时使用。给出 prompt 红线、会话生命周期、子 agent 上下文与只读核查聚合的阈值，并附 DSH 与 Pi/Claude/Codex/Agy 用量审计脚本。
 ---
 
 # context-budget
@@ -47,11 +47,11 @@ DSH 的会话日志是唯一事实来源，`assistant/message` 记录里带 `usa
 
 先看审计状态再引用数字：`COMPLETE`（退出码 `0`）包含无日志或筛选无命中的情况；`PARTIAL`（退出码 `1`）只统计已恢复的用量，即使恢复了零个请求也不是完整报告。诊断统计坏完整行、无法解析的无换行尾行、解压失败和受影响文件数；诊断不输出原始日志或解压器的错误文本。`--json` 在上述两种状态下均输出 JSON，用 `status` 和 `diagnostics` 判断完整性。有候选日志但找不到 `zstd` 时，脚本在 stderr 给出安装提示并以 `2` 退出，不输出摘要。
 
-其他宿主（Pi、Claude Code、Codex）使用跨宿主本地 JSONL 用量审计脚本 `host-usage.ts`（只读汇总 `actual` / `allocated` / `estimated` 三种口径美元成本，未定价模型单独列出，绝不静默归零）：
+其他宿主（Pi、Claude Code、Codex、Antigravity `agy`）使用跨宿主本地 JSONL 用量审计脚本 `host-usage.ts`（只读汇总 `actual` / `allocated` / `estimated` 三种口径美元成本，未定价模型单独列出，绝不静默归零）：
 
 ```sh
 ~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/host-usage.ts --days 7
-~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/host-usage.ts --hosts pi,codex --project ~/workspace --json
+~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/host-usage.ts --hosts pi,codex,agy --project ~/workspace --json
 ```
 
 ## handoff 模板

@@ -10,18 +10,21 @@ import type { TestContext } from 'vitest';
 
 const script = fileURLToPath(new URL('../skills/dev-orchestration/scripts/run-worker.ts', import.meta.url));
 
-type Invocation = { args: string[]; cwd: string; input: string };
+type Invocation = { args: string[]; cwd: string; input: string; env?: Record<string, string | undefined> };
 type StubOptions = { output?: string; input?: boolean; source?: string };
+type WorkerHost = 'pi' | 'codex' | 'agy';
 
 type Fixture = {
   root: string;
   workdir: string;
   pi: string;
   codex: string;
+  agy: string;
   piRecord: string;
   codexRecord: string;
-  stub: (host: 'pi' | 'codex', options?: StubOptions) => string;
-  invocation: (host: 'pi' | 'codex') => Invocation;
+  agyRecord: string;
+  stub: (host: WorkerHost, options?: StubOptions) => string;
+  invocation: (host: WorkerHost) => Invocation;
   run: (args: string[], input?: string, env?: NodeJS.ProcessEnv) => SpawnSyncReturns<string>;
 };
 
@@ -34,28 +37,40 @@ function fixture(t: TestContext): Fixture {
   mkdirSync(bin);
   const pi = join(bin, 'pi');
   const codex = join(bin, 'codex');
+  const agy = join(bin, 'agy');
   const piRecord = join(root, 'pi.json');
   const codexRecord = join(root, 'codex.json');
+  const agyRecord = join(root, 'agy.json');
 
-  const stub = (host: 'pi' | 'codex', options: StubOptions = {}) => {
-    const binary = host === 'pi' ? pi : codex;
-    const record = host === 'pi' ? piRecord : codexRecord;
+  const stub = (host: WorkerHost, options: StubOptions = {}) => {
+    const binary = host === 'pi' ? pi : host === 'codex' ? codex : agy;
+    const record = host === 'pi' ? piRecord : host === 'codex' ? codexRecord : agyRecord;
     const input = options.input
       ? "readFileSync(0, 'utf8')"
       : "(!process.stdin.isTTY && fstatSync(0).isFIFO() ? readFileSync(0, 'utf8') : '')";
+    const defaultOutput =
+      host === 'agy'
+        ? `${JSON.stringify({
+            conversation_id: 'conv-agy-1',
+            status: 'SUCCESS',
+            response: 'agy answer\n',
+            usage: { input_tokens: 10, output_tokens: 5, thinking_tokens: 2, cache_read_tokens: 3 },
+          })}\n`
+        : 'worker answer\n';
     const source = `#!${process.execPath}
 const { fstatSync, readFileSync, writeFileSync } = require('node:fs');
-const invocation = { args: process.argv.slice(2), cwd: process.cwd(), input: ${input} };
+const invocation = { args: process.argv.slice(2), cwd: process.cwd(), input: ${input}, env: { GEMINI_API_KEY: process.env.GEMINI_API_KEY } };
 writeFileSync(${JSON.stringify(record)}, JSON.stringify(invocation));
 ${options.source ?? ''}
-process.stdout.write(${JSON.stringify(options.output ?? 'worker answer\n')});
+process.stdout.write(${JSON.stringify(options.output ?? defaultOutput)});
 `;
     writeFileSync(binary, source, { mode: 0o755 });
     chmodSync(binary, 0o755);
     return binary;
   };
 
-  const invocation = (host: 'pi' | 'codex') => JSON.parse(readFileSync(host === 'pi' ? piRecord : codexRecord, 'utf8')) as Invocation;
+  const invocation = (host: WorkerHost) =>
+    JSON.parse(readFileSync(host === 'pi' ? piRecord : host === 'codex' ? codexRecord : agyRecord, 'utf8')) as Invocation;
   const run = (args: string[], input?: string, env: NodeJS.ProcessEnv = {}): SpawnSyncReturns<string> => {
     const options: SpawnSyncOptionsWithStringEncoding = {
       cwd: root,
@@ -66,6 +81,7 @@ process.stdout.write(${JSON.stringify(options.output ?? 'worker answer\n')});
         HOME: root,
         PI_BIN: pi,
         CODEX_BIN: codex,
+        AGY_BIN: agy,
         ...env,
       },
       ...(input === undefined ? {} : { input }),
@@ -74,7 +90,7 @@ process.stdout.write(${JSON.stringify(options.output ?? 'worker answer\n')});
     return spawnSync(process.execPath, [script, ...args], options);
   };
 
-  return { root, workdir, pi, codex, piRecord, codexRecord, stub, invocation, run };
+  return { root, workdir, pi, codex, agy, piRecord, codexRecord, agyRecord, stub, invocation, run };
 }
 
 test('Pi read-only dispatch uses the clean headless flags, model, tools, and workdir', (t) => {
@@ -85,24 +101,22 @@ test('Pi read-only dispatch uses the clean headless flags, model, tools, and wor
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'worker answer\n');
   assert.match(result.stderr, /^worker pi success \| pi-model \| \d+\.\d{3}s\n$/);
-  assert.deepEqual(f.invocation('pi'), {
-    args: [
-      '-p',
-      '--no-session',
-      '--no-mcp',
-      '--no-skills',
-      '--no-context-files',
-      '--approve',
-      '--model',
-      'pi-model',
-      '--tools',
-      'read,grep',
-      '--',
-      'review the diff',
-    ],
-    cwd: f.workdir,
-    input: '',
-  });
+  assert.deepEqual(f.invocation('pi').args, [
+    '-p',
+    '--no-session',
+    '--no-mcp',
+    '--no-skills',
+    '--no-context-files',
+    '--approve',
+    '--model',
+    'pi-model',
+    '--tools',
+    'read,grep',
+    '--',
+    'review the diff',
+  ]);
+  assert.equal(f.invocation('pi').cwd, f.workdir);
+  assert.equal(f.invocation('pi').input, '');
 });
 
 test('Pi write mode omits read-only tools', (t) => {
@@ -133,11 +147,9 @@ test.for([
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'worker answer\n');
-  assert.deepEqual(f.invocation('codex'), {
-    args: ['exec', '-C', f.workdir, '-s', sandbox, '--ephemeral', '-'],
-    cwd: f.workdir,
-    input: 'prompt from stdin',
-  });
+  assert.deepEqual(f.invocation('codex').args, ['exec', '-C', f.workdir, '-s', sandbox, '--ephemeral', '-']);
+  assert.equal(f.invocation('codex').cwd, f.workdir);
+  assert.equal(f.invocation('codex').input, 'prompt from stdin');
 });
 
 test('Codex forwards --model as -m', (t) => {
@@ -218,11 +230,69 @@ test('timeout, nonzero exit, and signal termination return exit code 1 with clea
   assert.match(emptyJson.error ?? '', /worker exited 0 with empty output/);
 });
 
+test('Agy dispatch parses JSON output, enforces read-only settings, scrubs API keys, and supports effort, schema, and slash opt-in', (t) => {
+  const f = fixture(t);
+  f.stub('agy');
+  const ro = f.run(
+    [
+      '--host',
+      'agy',
+      '-C',
+      f.workdir,
+      '--model',
+      'claude-opus-5-5',
+      '--effort',
+      'high',
+      '--json-schema',
+      '{"type":"string"}',
+      '--json',
+      'review',
+      'changes',
+    ],
+    undefined,
+    { GEMINI_API_KEY: 'should-be-scrubbed' },
+  );
+  assert.equal(ro.status, 0, ro.stderr);
+  const report = JSON.parse(ro.stdout) as {
+    host: string;
+    status: string;
+    answer: string;
+    conversationId?: string;
+    usage?: { input_tokens?: number };
+  };
+  assert.equal(report.host, 'agy');
+  assert.equal(report.status, 'success');
+  assert.equal(report.answer, 'agy answer\n');
+  assert.equal(report.conversationId, 'conv-agy-1');
+  assert.equal(report.usage?.input_tokens, 10);
+  const inv = f.invocation('agy');
+  assert.equal(inv.env?.GEMINI_API_KEY, undefined);
+  assert.ok(inv.args.includes('--disable-slash-commands'));
+  assert.ok(inv.args.includes('--settings'));
+  assert.equal(inv.args[inv.args.indexOf('--mode') + 1], 'plan');
+  assert.ok(inv.args.includes('--effort'));
+  assert.ok(inv.args.includes('--json-schema'));
+
+  const rw = f.run(['--host', 'agy', '-C', f.workdir, '--mode', 'write', '--allow-slash-commands', '/goal fix tests']);
+  assert.equal(rw.status, 0, rw.stderr);
+  const rwInv = f.invocation('agy');
+  assert.equal(rwInv.args.includes('--settings'), false);
+  assert.equal(rwInv.args[rwInv.args.indexOf('--mode') + 1], 'accept-edits');
+  assert.equal(rwInv.args.includes('--disable-slash-commands'), false);
+
+  f.stub('agy', { output: `${JSON.stringify({ status: 'ERROR', response: '' })}\n` });
+  const failed = f.run(['--host', 'agy', '-C', f.workdir, '--json', 'prompt']);
+  assert.equal(failed.status, 1);
+  assert.match((JSON.parse(failed.stdout) as { error?: string }).error ?? '', /agy status ERROR/);
+});
+
 test.for([
   { args: [], status: 2, message: /missing --host/ },
-  { args: ['--host', 'other', '-C', '.', 'prompt'], status: 2, message: /must be pi or codex/ },
+  { args: ['--host', 'other', '-C', '.', 'prompt'], status: 2, message: /must be pi, codex, or agy/ },
   { args: ['--host', 'pi', 'prompt'], status: 2, message: /missing -C/ },
   { args: ['--host', 'pi', '-C', '.', '--mode', 'unsafe', 'prompt'], status: 2, message: /mode must be/ },
+  { args: ['--host', 'pi', '-C', '.', '--effort', 'high', 'prompt'], status: 2, message: /only supported with --host agy/ },
+  { args: ['--host', 'agy', '-C', '.', '--effort', 'turbo', 'prompt'], status: 2, message: /--effort must be/ },
   { args: ['--host', 'pi', '-C', '.', '--timeout', '1.5m', 'prompt'], status: 2, message: /cannot parse duration/ },
   { args: ['--host', 'pi', '-C', '.', '--prompt-file', './missing-prompt'], status: 2, message: /cannot read prompt file/ },
   { args: ['--host', 'pi', '-C', '.'], status: 2, message: /empty prompt/ },

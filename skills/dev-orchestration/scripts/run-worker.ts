@@ -1,21 +1,40 @@
 import { spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
-import { accessSync, constants, fstatSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, fstatSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 
-type Host = 'pi' | 'codex';
+type Host = 'pi' | 'codex' | 'agy';
 type Mode = 'read-only' | 'write';
+type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 type ParsedOptions = {
   host: Host;
   workdir: string;
   model?: string;
+  effort?: Effort;
+  jsonSchema?: string;
+  allowSlashCommands: boolean;
   mode: Mode;
   timeoutMs: number;
   timeoutText: string;
   promptFile?: string;
   json: boolean;
   promptArgs: string[];
+};
+
+type AgyUsage = {
+  input_tokens?: number;
+  output_tokens?: number;
+  thinking_tokens?: number;
+  cache_read_tokens?: number;
+};
+
+type AgyDocument = {
+  status?: string;
+  response?: unknown;
+  duration_seconds?: number;
+  conversation_id?: string;
+  usage?: AgyUsage;
 };
 
 type WorkerReport = {
@@ -26,12 +45,106 @@ type WorkerReport = {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   answer: string;
+  conversationId?: string;
+  usage?: AgyUsage;
   error?: string;
 };
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const MAX_STDERR_EXCERPT = 4 * 1024;
+const MAX_AGY_PROMPT_BYTES = 100 * 1024;
+const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const AGY_SCRUBBED_ENV = [
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENAI_API_KEY',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'VERTEX_AI_API_KEY',
+];
+const AGY_READ_RULES = [
+  'read_file(*)',
+  'command(ls)',
+  'command(tree)',
+  'command(pwd)',
+  'command(cat)',
+  'command(head)',
+  'command(tail)',
+  'command(wc)',
+  'command(file)',
+  'command(grep)',
+  'command(rg)',
+  'command(git status)',
+  'command(git diff)',
+  'command(git log)',
+  'command(git show)',
+  'command(git ls-files)',
+  'command(git grep)',
+];
+const AGY_DENY_RULES = [
+  'write_file(*)',
+  'edit_file(*)',
+  'command(rm)',
+  'command(mv)',
+  'command(cp)',
+  'command(ln)',
+  'command(install)',
+  'command(mkdir)',
+  'command(touch)',
+  'command(chmod)',
+  'command(chown)',
+  'command(tee)',
+  'command(dd)',
+  'command(truncate)',
+  'command(xargs)',
+  'command(awk)',
+  'command(sed)',
+  'command(perl)',
+  'command(ruby)',
+  'command(python)',
+  'command(python3)',
+  'command(node)',
+  'command(deno)',
+  'command(go)',
+  'command(cargo)',
+  'command(find)',
+  'command(npm)',
+  'command(pnpm)',
+  'command(yarn)',
+  'command(bun)',
+  'command(npx)',
+  'command(make)',
+  'command(sh)',
+  'command(bash)',
+  'command(zsh)',
+  'command(sudo)',
+  'command(curl)',
+  'command(wget)',
+  'command(ssh)',
+  'command(scp)',
+  'command(docker)',
+  'command(podman)',
+  'command(git add)',
+  'command(git commit)',
+  'command(git push)',
+  'command(git checkout)',
+  'command(git switch)',
+  'command(git reset)',
+  'command(git rebase)',
+  'command(git merge)',
+  'command(git cherry-pick)',
+  'command(git stash)',
+  'command(git clean)',
+  'command(git rm)',
+  'command(git mv)',
+  'command(git apply)',
+  'command(git restore)',
+  'command(git config)',
+  'command(git diff --output)',
+  'command(git log --output)',
+  'command(git show --output)',
+];
+const AGY_READ_SETTINGS = JSON.stringify({ permissions: { allow: AGY_READ_RULES, deny: AGY_DENY_RULES } });
 
 function stderrExcerpt(value: string): string {
   const trimmed = value.trim();
@@ -43,16 +156,19 @@ function withChildStderr(message: string, stderr: string): string {
   const excerpt = stderrExcerpt(stderr);
   return excerpt ? `${message}; child stderr: ${excerpt}` : message;
 }
-const USAGE = `Usage: run-worker.ts --host <pi|codex> -C <dir> [--model <id>] [--mode <read-only|write>] [--timeout <dur>] [--prompt-file <path>] [--json] [--] [PROMPT]
+const USAGE = `Usage: run-worker.ts --host <pi|codex|agy> -C <dir> [--model <id>] [--effort <level>] [--json-schema <file|json>] [--allow-slash-commands] [--mode <read-only|write>] [--timeout <dur>] [--prompt-file <path>] [--json] [--] [PROMPT]
 
-  --host          worker host: pi or codex
-  -C              worker working directory
-  --model         model id and metadata label
-  --mode          read-only (default) or write
-  --timeout       integer duration: ms, s, m or h; bare numbers are seconds (default 5m)
-  --prompt-file   read the prompt from a file
-  --json          print a structured result instead of answer plus metadata
-  -h, --help      show this help
+  --host                  worker host: pi, codex, or agy
+  -C                      worker working directory
+  --model                 model id and metadata label
+  --effort                agy reasoning effort: low|medium|high|xhigh|max
+  --json-schema           agy structured output schema file or inline JSON
+  --allow-slash-commands  agy opt-in: allow slash command expansion in print mode
+  --mode                  read-only (default) or write
+  --timeout               integer duration: ms, s, m or h; bare numbers are seconds (default 5m)
+  --prompt-file           read the prompt from a file
+  --json                  print a structured result instead of answer plus metadata
+  -h, --help              show this help
 
 Prompt input may be positional, from --prompt-file, or piped stdin.
 Exit codes: 0 success, 1 worker failure/timeout/signal, 2 bad usage, 64 unknown flag.`;
@@ -95,6 +211,9 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
   let hostValue: string | undefined;
   let dirValue: string | undefined;
   let model: string | undefined;
+  let effortValue: string | undefined;
+  let jsonSchema: string | undefined;
+  let allowSlashCommands = false;
   let modeValue = 'read-only';
   let timeoutValue = '5m';
   let promptFile: string | undefined;
@@ -114,11 +233,24 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       json = true;
       continue;
     }
+    if (arg === '--allow-slash-commands') {
+      allowSlashCommands = true;
+      continue;
+    }
 
     const equals = arg.indexOf('=');
     const name = equals > 0 ? arg.slice(0, equals) : arg;
     let value = equals > 0 ? arg.slice(equals + 1) : undefined;
-    if (name === '--host' || name === '-C' || name === '--model' || name === '--mode' || name === '--timeout' || name === '--prompt-file') {
+    if (
+      name === '--host' ||
+      name === '-C' ||
+      name === '--model' ||
+      name === '--effort' ||
+      name === '--json-schema' ||
+      name === '--mode' ||
+      name === '--timeout' ||
+      name === '--prompt-file'
+    ) {
       if (value === undefined) {
         value = argv[index + 1];
         if (value === undefined) fail(`${name} needs a value`);
@@ -128,6 +260,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       if (name === '--host') hostValue = value;
       else if (name === '-C') dirValue = value;
       else if (name === '--model') model = value;
+      else if (name === '--effort') effortValue = value;
+      else if (name === '--json-schema') jsonSchema = value;
       else if (name === '--mode') modeValue = value;
       else if (name === '--timeout') timeoutValue = value;
       else promptFile = value;
@@ -137,8 +271,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     promptArgs.push(arg);
   }
 
-  if (hostValue === undefined) fail('missing --host <pi|codex>');
-  if (hostValue !== 'pi' && hostValue !== 'codex') fail(`--host must be pi or codex, got ${hostValue}`);
+  if (hostValue === undefined) fail('missing --host <pi|codex|agy>');
+  if (hostValue !== 'pi' && hostValue !== 'codex' && hostValue !== 'agy') fail(`--host must be pi, codex, or agy, got ${hostValue}`);
   if (dirValue === undefined) fail('missing -C <dir>');
   const workdir = resolve(dirValue);
   try {
@@ -147,12 +281,28 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     fail(`cannot access -C directory: ${dirValue}`);
   }
   if (modeValue !== 'read-only' && modeValue !== 'write') fail(`--mode must be read-only or write, got ${modeValue}`);
+  let effort: Effort | undefined;
+  if (effortValue !== undefined) {
+    if (!(EFFORTS as readonly string[]).includes(effortValue)) fail(`--effort must be low|medium|high|xhigh|max, got ${effortValue}`);
+    effort = effortValue as Effort;
+  }
+  if (hostValue !== 'agy' && (effort !== undefined || jsonSchema !== undefined || allowSlashCommands)) {
+    fail('--effort, --json-schema, and --allow-slash-commands are only supported with --host agy');
+  }
+  if (jsonSchema !== undefined && !jsonSchema.trimStart().startsWith('{')) {
+    const resolvedSchema = resolve(jsonSchema);
+    if (!existsSync(resolvedSchema)) fail(`schema file not found: ${jsonSchema}`);
+    jsonSchema = resolvedSchema;
+  }
   const timeout = parseDuration(timeoutValue);
 
   return {
     host: hostValue,
     workdir,
     model,
+    effort,
+    jsonSchema,
+    allowSlashCommands,
     mode: modeValue,
     timeoutMs: timeout.milliseconds,
     timeoutText: timeout.normalized,
@@ -200,15 +350,24 @@ function isExecutableFile(path: string): boolean {
 }
 
 function resolveBinary(host: Host): string {
-  const name = host === 'pi' ? 'pi' : 'codex';
-  const override = process.env[host === 'pi' ? 'PI_BIN' : 'CODEX_BIN'];
+  const name = host;
+  const envKey = host === 'pi' ? 'PI_BIN' : host === 'codex' ? 'CODEX_BIN' : 'AGY_BIN';
+  const override = process.env[envKey];
   if (override) return override.includes('/') || override.includes('\\') ? resolve(override) : override;
   for (const directory of process.env.PATH?.split(delimiter) ?? []) {
     if (!directory) continue;
     const candidate = resolve(directory, name);
     if (isExecutableFile(candidate)) return candidate;
   }
-  return join(homedir(), '.local', 'bin', name);
+  const fallbacks = [join(homedir(), '.local', 'bin', name), ...(host === 'agy' ? ['/usr/local/bin/agy'] : [])];
+  return fallbacks.find(isExecutableFile) ?? fallbacks[0];
+}
+
+function workerEnv(host: Host): NodeJS.ProcessEnv {
+  if (host !== 'agy') return process.env;
+  const env = { ...process.env };
+  for (const key of AGY_SCRUBBED_ENV) delete env[key];
+  return env;
 }
 
 function workerArgs(options: ParsedOptions, prompt: string): { args: string[]; input?: string } {
@@ -219,6 +378,22 @@ function workerArgs(options: ParsedOptions, prompt: string): { args: string[]; i
     args.push('--', prompt);
     return { args };
   }
+  if (options.host === 'agy') {
+    if (Buffer.byteLength(prompt, 'utf8') > MAX_AGY_PROMPT_BYTES) {
+      fail(`agy prompt exceeds ${MAX_AGY_PROMPT_BYTES} bytes; narrow piped context or let agy read files via -C`);
+    }
+    const args = ['-p', prompt, '--output-format', 'json', '--add-dir', options.workdir, '--print-timeout', options.timeoutText];
+    if (options.model) args.push('--model', options.model);
+    if (options.effort) args.push('--effort', options.effort);
+    if (!options.allowSlashCommands) args.push('--disable-slash-commands');
+    if (options.mode === 'read-only') {
+      args.push('--mode', 'plan', '--settings', AGY_READ_SETTINGS);
+    } else {
+      args.push('--mode', 'accept-edits');
+    }
+    if (options.jsonSchema) args.push('--json-schema', options.jsonSchema);
+    return { args };
+  }
   const args = ['exec', '-C', options.workdir];
   if (options.model) args.push('-m', options.model);
   args.push('-s', options.mode === 'read-only' ? 'read-only' : 'workspace-write', '--ephemeral', '-');
@@ -226,6 +401,22 @@ function workerArgs(options: ParsedOptions, prompt: string): { args: string[]; i
     args,
     input: prompt,
   };
+}
+
+function parseAgyJson(output: string): AgyDocument | undefined {
+  try {
+    return JSON.parse(output) as AgyDocument;
+  } catch {
+    const lines = output.split('\n').filter((line) => line.trim());
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      try {
+        return JSON.parse(lines[index]) as AgyDocument;
+      } catch {
+        continue;
+      }
+    }
+    return undefined;
+  }
 }
 
 function text(value: string | Buffer | null | undefined): string {
@@ -246,10 +437,10 @@ function runWorker(options: ParsedOptions, prompt: string): number {
     result = spawnSync(command, invocation.args, {
       cwd: options.workdir,
       encoding: 'utf8',
-      env: process.env,
+      env: workerEnv(options.host),
       input: invocation.input,
       maxBuffer: MAX_OUTPUT_BYTES,
-      timeout: options.timeoutMs,
+      timeout: options.timeoutMs === 0 ? undefined : options.timeoutMs,
     });
   } catch (error) {
     thrown = error;
@@ -260,6 +451,9 @@ function runWorker(options: ParsedOptions, prompt: string): number {
   const childStderr = text(result?.stderr);
   let status: WorkerReport['status'];
   let errorMessage: string | undefined;
+  let answer = '';
+  let conversationId: string | undefined;
+  let usage: AgyUsage | undefined;
   if (thrown !== undefined) {
     status = 'error';
     errorMessage = thrown instanceof Error ? thrown.message : String(thrown);
@@ -273,18 +467,45 @@ function runWorker(options: ParsedOptions, prompt: string): number {
     status = 'error';
     errorMessage = spawnError.message;
   } else if (result?.status === 0) {
-    if (text(result?.stdout).trim().length === 0) {
+    const rawStdout = text(result?.stdout);
+    if (options.host === 'agy') {
+      const doc = parseAgyJson(rawStdout);
+      if (!doc) {
+        status = 'failed';
+        errorMessage = withChildStderr('agy returned no JSON', childStderr);
+      } else {
+        conversationId = typeof doc.conversation_id === 'string' && doc.conversation_id ? doc.conversation_id : undefined;
+        usage = doc.usage;
+        const docStatus = doc.status ?? 'UNKNOWN';
+        const formatted =
+          typeof doc.response === 'string'
+            ? doc.response
+            : doc.response !== undefined && doc.response !== null
+              ? `${JSON.stringify(doc.response)}\n`
+              : '';
+        if (docStatus !== 'SUCCESS') {
+          status = 'failed';
+          errorMessage = withChildStderr(`agy status ${docStatus}`, childStderr);
+        } else if (!formatted.trim()) {
+          status = 'failed';
+          errorMessage = withChildStderr('worker exited 0 with empty output', childStderr);
+        } else {
+          status = 'success';
+          answer = formatted;
+        }
+      }
+    } else if (rawStdout.trim().length === 0) {
       status = 'failed';
       errorMessage = withChildStderr('worker exited 0 with empty output', childStderr);
     } else {
       status = 'success';
+      answer = rawStdout;
     }
   } else {
     status = 'failed';
     errorMessage = withChildStderr(`worker exited with status ${result?.status ?? 'unknown'}`, childStderr);
   }
 
-  const answer = status === 'success' ? text(result?.stdout) : '';
   const report: WorkerReport = {
     host: options.host,
     status,
@@ -293,6 +514,8 @@ function runWorker(options: ParsedOptions, prompt: string): number {
     exitCode: result?.status ?? null,
     signal: result?.signal ?? null,
     answer,
+    ...(conversationId ? { conversationId } : {}),
+    ...(usage ? { usage } : {}),
     ...(errorMessage ? { error: errorMessage } : {}),
   };
 
