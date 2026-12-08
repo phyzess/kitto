@@ -12,6 +12,7 @@ type ParsedOptions = {
   workdir: string;
   model?: string;
   effort?: Effort;
+  resume?: string;
   jsonSchema?: string;
   allowSlashCommands: boolean;
   mode: Mode;
@@ -156,12 +157,13 @@ function withChildStderr(message: string, stderr: string): string {
   const excerpt = stderrExcerpt(stderr);
   return excerpt ? `${message}; child stderr: ${excerpt}` : message;
 }
-const USAGE = `Usage: run-worker.ts --host <pi|codex|agy> -C <dir> [--model <id>] [--effort <level>] [--json-schema <file|json>] [--allow-slash-commands] [--mode <read-only|write>] [--timeout <dur>] [--prompt-file <path>] [--json] [--] [PROMPT]
+const USAGE = `Usage: run-worker.ts --host <pi|codex|agy> -C <dir> [--model <id>] [--effort <level>] [-r|--resume <id>] [--json-schema <file|json>] [--allow-slash-commands] [--mode <read-only|write>] [--timeout <dur>] [--prompt-file <path>] [--json] [--] [PROMPT]
 
   --host                  worker host: pi, codex, or agy
   -C                      worker working directory
   --model                 model id and metadata label
   --effort                agy reasoning effort: low|medium|high|xhigh|max
+  -r, --resume            agy conversation id to continue
   --json-schema           agy structured output schema file or inline JSON
   --allow-slash-commands  agy opt-in: allow slash command expansion in print mode
   --mode                  read-only (default) or write
@@ -212,6 +214,7 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
   let dirValue: string | undefined;
   let model: string | undefined;
   let effortValue: string | undefined;
+  let resume: string | undefined;
   let jsonSchema: string | undefined;
   let allowSlashCommands = false;
   let modeValue = 'read-only';
@@ -246,6 +249,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       name === '-C' ||
       name === '--model' ||
       name === '--effort' ||
+      name === '-r' ||
+      name === '--resume' ||
       name === '--json-schema' ||
       name === '--mode' ||
       name === '--timeout' ||
@@ -261,6 +266,7 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       else if (name === '-C') dirValue = value;
       else if (name === '--model') model = value;
       else if (name === '--effort') effortValue = value;
+      else if (name === '-r' || name === '--resume') resume = value;
       else if (name === '--json-schema') jsonSchema = value;
       else if (name === '--mode') modeValue = value;
       else if (name === '--timeout') timeoutValue = value;
@@ -286,8 +292,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     if (!(EFFORTS as readonly string[]).includes(effortValue)) fail(`--effort must be low|medium|high|xhigh|max, got ${effortValue}`);
     effort = effortValue as Effort;
   }
-  if (hostValue !== 'agy' && (effort !== undefined || jsonSchema !== undefined || allowSlashCommands)) {
-    fail('--effort, --json-schema, and --allow-slash-commands are only supported with --host agy');
+  if (hostValue !== 'agy' && (effort !== undefined || resume !== undefined || jsonSchema !== undefined || allowSlashCommands)) {
+    fail('--effort, --resume, --json-schema, and --allow-slash-commands are only supported with --host agy');
   }
   if (jsonSchema !== undefined && !jsonSchema.trimStart().startsWith('{')) {
     const resolvedSchema = resolve(jsonSchema);
@@ -301,6 +307,7 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     workdir,
     model,
     effort,
+    resume,
     jsonSchema,
     allowSlashCommands,
     mode: modeValue,
@@ -385,6 +392,7 @@ function workerArgs(options: ParsedOptions, prompt: string): { args: string[]; i
     const args = ['-p', prompt, '--output-format', 'json', '--add-dir', options.workdir, '--print-timeout', options.timeoutText];
     if (options.model) args.push('--model', options.model);
     if (options.effort) args.push('--effort', options.effort);
+    if (options.resume) args.push('--conversation', options.resume);
     if (!options.allowSlashCommands) args.push('--disable-slash-commands');
     if (options.mode === 'read-only') {
       args.push('--mode', 'plan', '--settings', AGY_READ_SETTINGS);

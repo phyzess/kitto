@@ -15,7 +15,7 @@ import type { Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
-type Command = 'add' | 'recall' | 'search' | 'promote' | 'archive' | 'redact' | 'migrate' | 'project-key';
+type Command = 'add' | 'recall' | 'search' | 'promote' | 'archive' | 'redact' | 'project-key';
 type EntryScope = 'project' | 'global';
 type QueryScope = EntryScope | 'all';
 type HostName = 'pi' | 'codex' | 'dsh' | 'agy' | 'unknown';
@@ -92,7 +92,6 @@ type ProjectIdentity = {
   key: string;
   kind: ProjectKind;
   root: string;
-  legacyRoot: string;
   commonDir: string | null;
   remote: string | null;
   normalizedRemote: string | null;
@@ -118,7 +117,6 @@ Commands:
   promote <id> [--dir <repo>] [--vault <dir>] [--json]
   archive <id> [--promoted-to <ref>] [--scope project|global] [--dir <repo>] [--vault <dir>] [--json]
   redact <id> [--reason <text>] [--scope project|global] [--dir <repo>] [--vault <dir>] [--json]
-  migrate [--dir <repo>] [--vault <dir>] [--json]
   project-key [--dir <repo>] [--vault <dir>] [--json]
 
 Options:
@@ -152,7 +150,6 @@ function isCommand(value: string): value is Command {
     value === 'promote' ||
     value === 'archive' ||
     value === 'redact' ||
-    value === 'migrate' ||
     value === 'project-key'
   );
 }
@@ -209,22 +206,6 @@ function canonicalLocation(path: string): string {
     if (code === 'ENOENT' || code === 'ENOTDIR') return resolve(path);
     throw error;
   }
-}
-
-function sameLocation(a: unknown, b: unknown): boolean {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  return canonicalLocation(a) === canonicalLocation(b);
-}
-
-function findProjectRoot(start: string): string {
-  const fallback = resolve(start);
-  let current = fallback;
-  while (!hasGitEntry(current)) {
-    const parent = dirname(current);
-    if (sameLocation(current, parent)) return fallback;
-    current = parent;
-  }
-  return current;
 }
 
 function ensureDirectory(path: string, flagName: string): string {
@@ -539,7 +520,6 @@ function resolveProjectIdentity(dir: string): ProjectIdentity {
       key: `dir-${base}-${hash}`,
       kind: 'dir',
       root: baseDir,
-      legacyRoot: findProjectRoot(baseDir),
       commonDir: null,
       remote: null,
       normalizedRemote: null,
@@ -550,7 +530,6 @@ function resolveProjectIdentity(dir: string): ProjectIdentity {
   const rawToplevel = runGit(baseDir, ['rev-parse', '--show-toplevel']);
   const toplevel = rawToplevel && rawToplevel.length > 0 ? canonicalLocation(resolve(baseDir, rawToplevel)) : null;
   const repoRoot = basename(commonDir) === '.git' ? canonicalLocation(dirname(commonDir)) : (toplevel ?? commonDir);
-  const legacyRoot = toplevel ?? repoRoot;
 
   const remote = readGitRemote(baseDir);
   if (remote !== null) {
@@ -562,7 +541,6 @@ function resolveProjectIdentity(dir: string): ProjectIdentity {
         key: `${slug}-${hash}`,
         kind: 'remote',
         root: repoRoot,
-        legacyRoot,
         commonDir,
         remote,
         normalizedRemote: normalized,
@@ -576,7 +554,6 @@ function resolveProjectIdentity(dir: string): ProjectIdentity {
     key: `local-${base}-${hash}`,
     kind: 'local',
     root: repoRoot,
-    legacyRoot,
     commonDir,
     remote,
     normalizedRemote: null,
@@ -589,10 +566,6 @@ function projectStorePath(vaultDir: string, projectKey: string): string {
 
 function globalStorePath(vaultDir: string): string {
   return join(vaultDir, 'global', 'insights.jsonl');
-}
-
-function legacyStorePath(projectRoot: string): string {
-  return join(projectRoot, '.pi', 'hindsight.jsonl');
 }
 
 function inferHost(): HostName {
@@ -933,13 +906,6 @@ function searchDocs(vaultDir: string, projectKey: string | undefined, scope: Que
   return matches;
 }
 
-function warnIfLegacyExists(legacyRoot: string): void {
-  const legacyFile = legacyStorePath(legacyRoot);
-  if (isExistingFile(legacyFile)) {
-    process.stderr.write(`hindsight: legacy memory found at ${legacyFile}; run "hindsight.ts migrate" to import into vault\n`);
-  }
-}
-
 function addEntry(options: ParsedOptions, vaultDir: string): void {
   const scope: EntryScope = options.scope === 'global' ? 'global' : 'project';
   const entry: HindsightEntry = {
@@ -1032,9 +998,7 @@ function recallEntries(options: ParsedOptions, vaultDir: string): void {
   reportVaultRemoteStaleness(vaultDir, options.checkRemote);
   let projectKey: string | undefined;
   if (scope === 'project' || scope === 'all') {
-    const identity = resolveProjectIdentity(options.dir);
-    projectKey = identity.key;
-    warnIfLegacyExists(identity.legacyRoot);
+    projectKey = resolveProjectIdentity(options.dir).key;
     reportActiveHandoffs(vaultDir, projectKey);
   }
   const entries = loadScopedEntries(vaultDir, projectKey, scope, options.includeArchived);
@@ -1215,84 +1179,7 @@ function redactEntry(options: ParsedOptions, vaultDir: string): void {
   else process.stdout.write(`Redacted ${matched} line(s) for ${scope} hindsight entry ${options.targetId} in ${realTargetFile}\n`);
 }
 
-function toMigratedEntry(record: Record<string, unknown>, id: string): Record<string, unknown> {
-  return {
-    ...record,
-    id,
-    timestamp: typeof record.timestamp === 'string' ? record.timestamp : new Date().toISOString(),
-    host: isHostName(record.host) ? record.host : 'unknown',
-    scope: record.scope === 'global' || record.scope === 'project' ? record.scope : 'project',
-  };
-}
-
-function migrateLegacy(options: ParsedOptions, vaultDir: string): void {
-  const identity = resolveProjectIdentity(options.dir);
-  const sourceFile = legacyStorePath(identity.legacyRoot);
-  const targetFile = projectStorePath(vaultDir, identity.key);
-
-  const legacyRead = readRecords(sourceFile);
-  reportMalformed(legacyRead.malformed);
-  if (legacyRead.missing) {
-    if (options.json) {
-      process.stdout.write(
-        `${JSON.stringify({
-          projectKey: identity.key,
-          source: sourceFile,
-          target: targetFile,
-          missing: true,
-          migrated: 0,
-          skipped: 0,
-          malformed: legacyRead.malformed,
-          legacyPreserved: true,
-        })}\n`,
-      );
-    } else {
-      process.stdout.write(`No legacy hindsight file at ${sourceFile}\n`);
-    }
-    return;
-  }
-
-  const targetRead = readRecords(targetFile);
-  reportMalformed(targetRead.malformed);
-  const existingIds = new Set<string>(targetRead.records.map((line) => recordId(line.record)));
-
-  const toAppend: string[] = [];
-  let migrated = 0;
-  let skipped = 0;
-  for (const line of legacyRead.records) {
-    const id = recordId(line.record);
-    if (existingIds.has(id)) {
-      skipped += 1;
-      continue;
-    }
-    existingIds.add(id);
-    toAppend.push(JSON.stringify(toMigratedEntry(line.record, id)));
-    migrated += 1;
-  }
-
-  appendJsonlLines(targetFile, toAppend);
-
-  if (options.json) {
-    process.stdout.write(
-      `${JSON.stringify({
-        projectKey: identity.key,
-        source: sourceFile,
-        target: targetFile,
-        missing: false,
-        migrated,
-        skipped,
-        malformed: legacyRead.malformed,
-        legacyPreserved: true,
-      })}\n`,
-    );
-  } else {
-    process.stdout.write(
-      `Migrated ${migrated} entries (skipped ${skipped} existing) into ${targetFile}. Legacy file ${sourceFile} was preserved; remove it after review.\n`,
-    );
-  }
-}
-
-function printProjectKey(options: ParsedOptions): void {
+function printProjectKey(options: ParsedOptions, vaultDir: string): void {
   const identity = resolveProjectIdentity(options.dir);
   if (options.json) {
     process.stdout.write(
@@ -1303,6 +1190,7 @@ function printProjectKey(options: ParsedOptions): void {
         commonDir: identity.commonDir,
         remote: identity.remote,
         normalizedRemote: identity.normalizedRemote,
+        vault: vaultDir,
       })}\n`,
     );
   } else {
@@ -1313,19 +1201,18 @@ function printProjectKey(options: ParsedOptions): void {
 function main(): number {
   const options = parseArguments(process.argv.slice(2));
   if (typeof options === 'number') return options;
+  const vaultDir = resolveVaultDir(options.vault);
   if (options.command === 'project-key') {
-    printProjectKey(options);
+    printProjectKey(options, vaultDir);
     return 0;
   }
 
-  const vaultDir = resolveVaultDir(options.vault);
   if (options.command === 'add') addEntry(options, vaultDir);
   else if (options.command === 'recall') recallEntries(options, vaultDir);
   else if (options.command === 'search') searchEntries(options, vaultDir);
   else if (options.command === 'promote') promoteEntry(options, vaultDir);
   else if (options.command === 'archive') archiveEntry(options, vaultDir);
-  else if (options.command === 'redact') redactEntry(options, vaultDir);
-  else migrateLegacy(options, vaultDir);
+  else redactEntry(options, vaultDir);
   return 0;
 }
 
