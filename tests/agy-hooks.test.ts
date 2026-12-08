@@ -149,6 +149,18 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
   );
   assert.deepEqual(safeCmd, { decision: 'allow' });
 
+  for (const cmd of [
+    'git add skills/agy-consult/scripts/agy-ask.ts',
+    'git diff skills/agy-consult/scripts/agy-ask.ts',
+    'rg -n effort skills/dev-orchestration/scripts/run-worker.ts',
+  ]) {
+    assert.deepEqual(
+      evaluatePreToolUse({ modelName: 'gemini-4-neon-high', toolCall: { name: 'run_command', args: { CommandLine: cmd } } }, { env: {} }),
+      { decision: 'allow' },
+      cmd,
+    );
+  }
+
   assert.deepEqual(
     evaluatePreToolUse({ modelName: 'gemini-4-neon-high', toolCall: { name: 'read_file', args: { Path: '/tmp/a' } } }, { env: {} }),
     { decision: 'allow' },
