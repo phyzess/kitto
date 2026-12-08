@@ -110,20 +110,27 @@ test('init refuses vault overlapping with Kitto config source or sharing its rem
 
   await assert.rejects(() => planMemoryInit({ home, dir: join(source, 'memory'), env }), /must not overlap/);
   await assert.rejects(() => planMemoryInit({ home, dir: join(linkBase, 'vault'), repo: remote, env }), /must be separate/);
+  const remoteLink = join(linkBase, 'shared-link.git');
+  symlinkSync(remote, remoteLink);
+  await assert.rejects(() => planMemoryInit({ home, dir: join(linkBase, 'vault'), repo: remoteLink, env }), /must be separate/);
 });
 
-test('sync blocks secrets, merges JSONL across remotes, and preserves MD conflicts for resolve', async (t: TestContext) => {
+test('sync strips GIT_* overrides, scans unpushed commit history for secrets, merges JSONL, and preserves MD conflicts', async (t: TestContext) => {
   const { linkBase, env } = makeSandbox(t);
+  const decoy = join(linkBase, 'decoy');
+  mkdirSync(decoy, { recursive: true });
+  git(decoy, ['init', '-b', 'main'], env);
+  const pollutedEnv: NodeJS.ProcessEnv = { ...env, GIT_DIR: join(decoy, '.git'), GIT_WORK_TREE: decoy };
   const remote = initBareRepo(join(linkBase, 'remote.git'), env);
   const homeA = join(linkBase, 'home-a');
   const homeB = join(linkBase, 'home-b');
   const vaultA = join(linkBase, 'vault-a');
   const vaultB = join(linkBase, 'vault-b');
 
-  await applyMemoryInit(await planMemoryInit({ home: homeA, dir: vaultA, repo: remote, env }), { env });
+  await applyMemoryInit(await planMemoryInit({ home: homeA, dir: vaultA, repo: remote, env: pollutedEnv }), { env: pollutedEnv });
   writeFileSync(join(vaultA, 'events.jsonl'), JSON.stringify({ id: '1', text: 'base', updated_at: '2026-01-01T00:00:00Z' }) + '\n');
   writeFileSync(join(vaultA, 'notes.md'), 'base note\n');
-  const firstSync = await applyMemorySync(await planMemorySync({ home: homeA, env }), { env });
+  const firstSync = await applyMemorySync(await planMemorySync({ home: homeA, env: pollutedEnv }), { env: pollutedEnv });
   assert.equal(firstSync.pushed, true);
 
   await applyMemoryInit(await planMemoryInit({ home: homeB, dir: vaultB, repo: remote, env }), { env });
@@ -131,6 +138,21 @@ test('sync blocks secrets, merges JSONL across remotes, and preserves MD conflic
   writeFileSync(join(vaultA, 'leak.txt'), 'token = ghp_abcdefghijklmnopqrstuvwxyz123456\n');
   await assert.rejects(async () => applyMemorySync(await planMemorySync({ home: homeA, env }), { env }), /Refusing to sync memory vault/);
   rmSync(join(vaultA, 'leak.txt'));
+
+  // Intermediate unpushed commit that adds and later removes a secret must still block push.
+  const histHome = join(linkBase, 'home-hist');
+  const histVault = join(linkBase, 'vault-hist');
+  await applyMemoryInit(await planMemoryInit({ home: histHome, dir: histVault, repo: remote, env }), { env });
+  writeFileSync(join(histVault, 'temp-secret.txt'), 'ghp_1234567890abcdefghijklmnop123456\n');
+  git(histVault, ['add', 'temp-secret.txt'], env);
+  git(histVault, ['-c', 'user.name=T', '-c', 'user.email=t@e.invalid', 'commit', '-m', 'add secret'], env);
+  rmSync(join(histVault, 'temp-secret.txt'));
+  git(histVault, ['add', '-A'], env);
+  git(histVault, ['-c', 'user.name=T', '-c', 'user.email=t@e.invalid', 'commit', '-m', 'remove secret'], env);
+  await assert.rejects(
+    async () => applyMemorySync(await planMemorySync({ home: histHome, env }), { env }),
+    /Refusing to sync memory vault/,
+  );
 
   writeFileSync(
     join(vaultA, 'events.jsonl'),
@@ -154,6 +176,7 @@ test('sync blocks secrets, merges JSONL across remotes, and preserves MD conflic
   assert.equal(syncB.pushed, true);
   assert.deepEqual(syncB.mergedJsonlFiles, ['events.jsonl']);
   assert.equal(syncB.conflicts.length, 1);
+  assert.equal(readFileSync(join(vaultB, 'notes.md'), 'utf8').trim(), 'from B');
 
   const mergedIds = readFileSync(join(vaultB, 'events.jsonl'), 'utf8')
     .trim()

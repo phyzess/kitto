@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Repo Slimming: remove comment-ratchet, `rule-eval`, and legacy npm release tooling; consolidate repo checks into `scripts/check-repo.ts`; simplify `setup.sh`, CI scripts, `rules/*.yml`, docs, and truncate pre-0.12.0 changelog history (older releases remain in git history).
+- Repo Slimming: remove legacy/unused commands and tooling (`kitto worktree`, `kitto scope`, `kitto task-route`, interactive setup wizard and `@clack/prompts` dependency, `dsh-usage.ts`, `agy-ask.ts`, `workflow-template.ts`, `gh-doctor`, `jev-decide`, `kitto-worktree`, comment-ratchet, `rule-eval`, and legacy npm release scripts); consolidate repo checks into `scripts/check-repo.ts`; simplify `lib/memory-sync.ts` (keeping `GIT_*` env isolation, unpushed commit-range secret scanning, JSONL merge, and `.conflict-*` preservation), `setup.sh`, CI scripts, `rules/*.yml`, docs, and truncate pre-0.12.0 changelog history (older releases remain in git history).
 - Pi (`config/pi/settings.json`): isolate `pi-subagents@0.89.0` built-in `worker` and `delegate` from ambient host extensions (`subagents.agentOverrides.{worker,delegate}.extensions: []`) so `pi-hashline-edit-pro@7.2.0` no longer removes native `edit` and trips their strict tool allowlist.
 - Skills (`agy-consult`): align `skills/agy-consult/scripts/agy-ask.ts` default model with `agy 1.5.26` (`agy models` full ID `gemini-4-neon-high`), omitting `--effort` unless explicitly set via `-e` or `AGY_ASK_EFFORT`.
 - Routing (`lib/routing-probe.ts`): probe local `claude auth status` (verified on `claude 2.1.331`) for the `anthropic` pool so expired or signed-out logins mark `auth-broken` before dispatch while preserving active quota/outage holds and degrading cleanly when the CLI is absent.

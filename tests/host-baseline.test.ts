@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { hosts, routingHostVersion } from '../lib/host-pins.ts';
@@ -21,9 +20,6 @@ test('the routing-validated DSH is not older than the setup baseline', () => {
 });
 
 test('no pinned version literal is repeated outside the source file', () => {
-  const args = existsSync(join(root, 'scripts/check-repo.ts'))
-    ? ['scripts/check-repo.ts', 'versions']
-    : ['scripts/check-version-literals.ts'];
-  const result = spawnSync(process.execPath, args, { cwd: root, encoding: 'utf8' });
+  const result = spawnSync(process.execPath, ['scripts/check-repo.ts', 'versions'], { cwd: root, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
 });

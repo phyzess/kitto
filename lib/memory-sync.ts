@@ -185,10 +185,22 @@ export function normalizeRemoteUrl(raw: string): string {
   }
 }
 
+const STRIPPED_GIT_ENV = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_PREFIX',
+];
+
 function runGit(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env): { status: number; stdout: string; stderr: string } {
+  const cleanEnv: NodeJS.ProcessEnv = { ...env, GIT_TERMINAL_PROMPT: '0' };
+  for (const key of STRIPPED_GIT_ENV) delete cleanEnv[key];
   const result = spawnSync('git', args, {
     cwd,
-    env: { ...env, GIT_TERMINAL_PROMPT: '0' },
+    env: cleanEnv,
     encoding: 'utf8',
     timeout: gitTimeoutMs(args),
   });
@@ -289,21 +301,37 @@ export function mergeJsonlContents(localText: string, remoteText: string): strin
   return lines.length ? `${lines.join('\n')}\n` : '';
 }
 
+function assertNoSecretsInText(labelPath: string, text: string): void {
+  for (const { label, pattern } of SECRET_PATTERNS) {
+    if (pattern.test(text)) throw new Error(`Refusing to sync memory vault: detected ${label} in ${labelPath}.`);
+  }
+  if (extname(labelPath) === '.json') {
+    try {
+      const [secret] = literalSecretsIn(JSON.parse(text));
+      if (secret) throw new Error(`Refusing to sync memory vault: detected ${secret.label} in ${labelPath} (${secret.path}).`);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('Refusing to sync')) throw error;
+    }
+  }
+}
+
 async function scanSecretsInVault(vaultDir: string, relPaths: string[]): Promise<void> {
   for (const rel of relPaths) {
     const full = join(vaultDir, rel);
     if (!existsSync(full) || !lstatSync(full).isFile()) continue;
-    const text = await readFile(full, 'utf8');
-    for (const { label, pattern } of SECRET_PATTERNS) {
-      if (pattern.test(text)) throw new Error(`Refusing to sync memory vault: detected ${label} in ${rel}.`);
-    }
-    if (extname(rel) === '.json') {
-      try {
-        const [secret] = literalSecretsIn(JSON.parse(text));
-        if (secret) throw new Error(`Refusing to sync memory vault: detected ${secret.label} in ${rel} (${secret.path}).`);
-      } catch (error) {
-        if (error instanceof Error && error.message.startsWith('Refusing to sync')) throw error;
-      }
+    assertNoSecretsInText(rel, await readFile(full, 'utf8'));
+  }
+}
+
+function scanCommitRangeSecrets(vaultDir: string, range: string, env: NodeJS.ProcessEnv): void {
+  const revList = runGit(vaultDir, ['rev-list', range], env);
+  if (revList.status !== 0 || !revList.stdout) return;
+  for (const sha of revList.stdout.split('\n').filter(Boolean)) {
+    const files = runGit(vaultDir, ['diff-tree', '--no-commit-id', '--name-only', '-r', '--root', '--diff-filter=AM', sha], env);
+    if (files.status !== 0) continue;
+    for (const rel of files.stdout.split('\n').filter(Boolean)) {
+      const blob = runGit(vaultDir, ['show', `${sha}:${rel}`], env);
+      if (blob.status === 0) assertNoSecretsInText(`${rel} (commit ${sha.slice(0, 7)})`, blob.stdout);
     }
   }
 }
@@ -495,6 +523,7 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
         }
       }
       if (runGit(plan.vaultDir, ['rev-parse', 'HEAD'], env).status === 0) {
+        scanCommitRangeSecrets(plan.vaultDir, hasRemoteRef ? `${remoteRef}..HEAD` : 'HEAD', env);
         gitOrThrow(plan.vaultDir, ['push', plan.remoteName, `HEAD:refs/heads/${plan.branch}`], env);
         pushed = true;
       }

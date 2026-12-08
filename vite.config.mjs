@@ -31,7 +31,7 @@ export default defineConfig({
     dts: false,
     plugins: [stableNodeImports],
     outExtensions: () => ({ js: '.mjs' }),
-    deps: { neverBundle: [/^node:/, '@clack/prompts'] },
+    deps: { neverBundle: [/^node:/] },
     hooks: {
       'build:done': async () => {
         const { assembleDist } = await import('./scripts/build-dist.ts');
