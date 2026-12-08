@@ -10,7 +10,7 @@ export interface PreToolUseInput {
 }
 
 export interface PreToolUseDecision {
-  decision?: 'allow' | 'deny' | 'ask' | 'force_ask';
+  decision: 'allow' | 'deny' | 'ask' | 'force_ask';
   reason?: string;
 }
 
@@ -329,10 +329,10 @@ function checkDestructiveSegment(words: string[]): PreToolUseDecision | null {
 
 export function evaluatePreToolUse(payload: PreToolUseInput, options: PreToolUseOptions = {}): PreToolUseDecision {
   const toolName = typeof payload.toolCall?.name === 'string' ? payload.toolCall.name : '';
-  if (toolName !== 'run_command') return {};
+  if (toolName !== 'run_command') return { decision: 'allow' };
   const args = payload.toolCall?.args;
   const command = typeof args?.CommandLine === 'string' ? args.CommandLine : '';
-  if (!command.trim()) return {};
+  if (!command.trim()) return { decision: 'allow' };
 
   const sessionModel = typeof payload.modelName === 'string' ? payload.modelName : '';
   const sessionFamily = inferFamily(sessionModel);
@@ -352,7 +352,7 @@ export function evaluatePreToolUse(payload: PreToolUseInput, options: PreToolUse
     }
   }
 
-  return destructiveDecision ?? {};
+  return destructiveDecision ?? { decision: 'allow' };
 }
 
 async function runCli(): Promise<void> {
@@ -364,7 +364,7 @@ async function runCli(): Promise<void> {
     try {
       payload = JSON.parse(raw) as PreToolUseInput;
     } catch {
-      process.stdout.write('{}\n');
+      process.stdout.write('{"decision":"allow"}\n');
       return;
     }
   }

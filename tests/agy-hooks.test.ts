@@ -83,7 +83,7 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
     },
     { env: {} },
   );
-  assert.deepEqual(runWorkerWriteSameFamily, {});
+  assert.deepEqual(runWorkerWriteSameFamily, { decision: 'allow' });
 
   const runWorkerCrossFamily = evaluatePreToolUse(
     {
@@ -97,7 +97,7 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
     },
     { env: {} },
   );
-  assert.deepEqual(runWorkerCrossFamily, {});
+  assert.deepEqual(runWorkerCrossFamily, { decision: 'allow' });
 
   const allowedCrossFamily = evaluatePreToolUse(
     {
@@ -109,7 +109,7 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
     },
     { env: {} },
   );
-  assert.deepEqual(allowedCrossFamily, {});
+  assert.deepEqual(allowedCrossFamily, { decision: 'allow' });
 
   const allowedSelftest = evaluatePreToolUse(
     {
@@ -118,7 +118,7 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
     },
     { env: {} },
   );
-  assert.deepEqual(allowedSelftest, {});
+  assert.deepEqual(allowedSelftest, { decision: 'allow' });
 
   for (const cmd of [
     'git push --force origin main',
@@ -147,7 +147,16 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
     },
     { env: {} },
   );
-  assert.deepEqual(safeCmd, {});
+  assert.deepEqual(safeCmd, { decision: 'allow' });
+
+  assert.deepEqual(
+    evaluatePreToolUse({ modelName: 'gemini-4-neon-high', toolCall: { name: 'read_file', args: { Path: '/tmp/a' } } }, { env: {} }),
+    { decision: 'allow' },
+  );
+  assert.deepEqual(
+    evaluatePreToolUse({ modelName: 'gemini-4-neon-high', toolCall: { name: 'run_command', args: { CommandLine: '   ' } } }, { env: {} }),
+    { decision: 'allow' },
+  );
 
   const cli = spawnSync(process.execPath, [preToolScript], {
     input: JSON.stringify({
@@ -159,9 +168,19 @@ test('PreToolUse hook blocks same-family agy-consult/run-worker and prompts on d
   assert.equal(cli.status, 0, cli.stderr);
   assert.equal(JSON.parse(cli.stdout).decision, 'deny');
 
+  const cliAllow = spawnSync(process.execPath, [preToolScript], {
+    input: JSON.stringify({
+      modelName: 'gemini-4-neon-high',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git status -sb' } },
+    }),
+    encoding: 'utf8',
+  });
+  assert.equal(cliAllow.status, 0, cliAllow.stderr);
+  assert.deepEqual(JSON.parse(cliAllow.stdout), { decision: 'allow' });
+
   const badJson = spawnSync(process.execPath, [preToolScript], { input: '{broken', encoding: 'utf8' });
   assert.equal(badJson.status, 0, badJson.stderr);
-  assert.deepEqual(JSON.parse(badJson.stdout), {});
+  assert.deepEqual(JSON.parse(badJson.stdout), { decision: 'allow' });
 });
 
 test('PreInvocation hook scans backwards past 64KB trailing tool output and deduplicates via state file by conversationId', (t: TestContext) => {
