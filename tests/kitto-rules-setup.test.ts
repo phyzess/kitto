@@ -72,7 +72,8 @@ test('options, baselines, Node preflight, atomic directory replace, and shared r
   const common = readFileSync(join(root, 'config/instructions/common.md'), 'utf8');
   for (const pat of [
     /若当前会话已挂载 `i-have-adhd` skill.*未部署时跳过，勿在文件系统搜索/,
-    /加载 `hindsight` skill.*hindsight\.ts recall --limit 20/,
+    /加载 `hindsight` skill.*hindsight\.ts recall --format compact/,
+    /mem-log\.ts/,
     /agy-consult.*不同家族/,
     /pending-route/,
     /T0、单模型单人任务跳过/,
