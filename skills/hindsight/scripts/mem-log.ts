@@ -1147,7 +1147,14 @@ function handleRead(episodicDir: string, options: ParsedOptions): void {
   const projectKey = options.projectOverride ?? resolveProjectKey(options.dir);
   const projDir = projectDirPath(episodicDir, projectKey);
   const allShards = listShardFiles(projDir, fileKind);
-  const effectivePrunedBefore = index?.projects[projectKey]?.prunedBefore ?? index?.prunedBefore;
+  const projectPrunedBefore = index?.projects[projectKey]?.prunedBefore;
+  const globalPrunedBefore = index?.prunedBefore;
+  const effectivePrunedBefore =
+    projectPrunedBefore && globalPrunedBefore
+      ? projectPrunedBefore > globalPrunedBefore
+        ? projectPrunedBefore
+        : globalPrunedBefore
+      : (projectPrunedBefore ?? globalPrunedBefore);
 
   if (options.shard !== undefined) {
     const shardFile = `${fileKind}-${options.shard}.tsv`;

@@ -1,9 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, statSync } from 'node:fs';
 import type { Dirent } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { canonicalLocation, sha256 } from './project-key.ts';
 import { redactSecrets } from './secrets.ts';
@@ -258,16 +257,47 @@ function parseFirstWorkspaceUriPath(raw: unknown): string | null {
   return null;
 }
 
+type SqliteModule = {
+  DatabaseSync: new (
+    location: string,
+    options?: { readOnly?: boolean },
+  ) => {
+    prepare(sql: string): { all(): unknown[] };
+    close(): void;
+  };
+};
+
+function loadSqliteModule(): SqliteModule | null {
+  try {
+    const getBuiltin = (process as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule;
+    if (typeof getBuiltin !== 'function') return null;
+    const mod = getBuiltin('node:sqlite') as Partial<SqliteModule> | undefined;
+    return typeof mod?.DatabaseSync === 'function' ? (mod as SqliteModule) : null;
+  } catch {
+    return null;
+  }
+}
+
 function loadAgyWorkspaceMap(dbPath: string, cache?: Map<string, Map<string, string>>): Map<string, string> {
   const canonicalDb = canonicalLocation(dbPath);
   const cached = cache?.get(canonicalDb);
   if (cached !== undefined) return cached;
 
   const map = new Map<string, string>();
-  if (existsSync(dbPath)) {
-    let db: DatabaseSync | null = null;
+  const sqlite = existsSync(dbPath) ? loadSqliteModule() : null;
+  if (sqlite) {
+    let tempDir: string | null = null;
+    let db: InstanceType<SqliteModule['DatabaseSync']> | null = null;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
+      // Copy DB (+ WAL if present) into a private temp dir so SQLite never creates -shm/-wal files inside agyHome.
+      tempDir = mkdtempSync(join(tmpdir(), 'kitto-agy-db-'));
+      chmodSync(tempDir, 0o700);
+      const copyPath = join(tempDir, 'conversation_summaries.db');
+      copyFileSync(dbPath, copyPath);
+      const walPath = `${dbPath}-wal`;
+      if (existsSync(walPath)) copyFileSync(walPath, `${copyPath}-wal`);
+
+      db = new sqlite.DatabaseSync(copyPath, { readOnly: true });
       const rows = db.prepare('SELECT conversation_id, workspace_uris FROM conversation_summaries').all() as Array<{
         conversation_id?: unknown;
         workspace_uris?: unknown;
@@ -284,6 +314,13 @@ function loadAgyWorkspaceMap(dbPath: string, cache?: Map<string, Map<string, str
         db?.close();
       } catch {
         // ignore close errors
+      }
+      if (tempDir) {
+        try {
+          rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+          // ignore temp cleanup errors
+        }
       }
     }
   }

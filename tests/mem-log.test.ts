@@ -333,8 +333,12 @@ test('ingests all 5 hosts (pi, claude, codex, agy with truncated_fields, dsh .zs
   const { useRealZstd } = writeDshZstdFixture(dshFile, dshContent);
   const env = useRealZstd ? process.env : { ...process.env, PATH: `${createFakeZstdBin(base)}:${process.env.PATH ?? ''}` };
 
+  const agyHomeDir = join(realHome, '.gemini/antigravity-cli');
+  const agyHomeEntriesBefore = readdirSync(agyHomeDir).sort();
   const ingestRes = runMemLog(['ingest', '--home', linkedHome, '--episodic-dir', episodicDir, '--json'], { env });
   assert.equal(ingestRes.status, 0, ingestRes.stderr);
+  // Ingest must never create -shm/-wal or mutate files inside host home directories
+  assert.deepEqual(readdirSync(agyHomeDir).sort(), agyHomeEntriesBefore);
   const summary = JSON.parse(ingestRes.stdout);
   assert.equal(summary.filesScanned, 6);
   assert.equal(summary.filesUpdated, 6);
