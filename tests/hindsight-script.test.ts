@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import {
+  appendFileSync,
   chmodSync,
   cpSync,
   existsSync,
@@ -19,12 +20,16 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test, type TestContext } from 'vitest';
+import { withDirLock } from '../skills/hindsight/lib/lock.ts';
+import { detectEntrySecret, detectSecret } from '../skills/hindsight/lib/secrets.ts';
 
 type Entry = {
   id: string;
   timestamp: string;
   host?: string;
   scope?: string;
+  priority?: 'pinned' | 'normal';
+  provenance?: { host?: string; session_id?: string; log_ref?: string };
   context: string;
   insight: string;
   tags: string[];
@@ -32,6 +37,7 @@ type Entry = {
   supersedes?: string;
   archived?: boolean;
   promoted_to?: string;
+  no_restore_superseded?: boolean;
   redacted?: boolean;
   redacted_reason?: string;
 };
@@ -70,6 +76,12 @@ function sandbox(t: TestContext): Sandbox {
     GIT_CONFIG_NOSYSTEM: '1',
   };
   delete env.KITTO_HOST;
+  delete env.KITTO_MEMORY_DIR;
+  delete env.AGY_HOME;
+  delete env.PI_SESSION_DIR;
+  delete env.PI_CODING_AGENT_DIR;
+  delete env.CODEX_HOME;
+  delete env.DSH_HOME;
   return { root, home, xdgData, kittoHome, vault, repo, env };
 }
 
@@ -533,7 +545,17 @@ test('redact scrubs secrets in place (including symlinks) and recall warns on st
   initGitRepo(box.repo, box.env);
   const safe = runJson<Entry>(box, ['add', '--context', 'safe', '--insight', 'keep', '--dir', box.repo, '--json']);
   const secret = 'ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456';
-  const leaky = runJson<Entry>(box, ['add', '--context', `leak ${secret}`, '--insight', `token ${secret}`, '--dir', box.repo, '--json']);
+  const leaky: Entry = {
+    id: '11111111-2222-4333-8444-555555555555',
+    timestamp: new Date().toISOString(),
+    host: 'unknown',
+    scope: 'project',
+    context: `leak ${secret}`,
+    insight: `token ${secret}`,
+    tags: [],
+    file_paths: [],
+  };
+  appendFileSync(projectFile(box), `${JSON.stringify(leaky)}\n`, 'utf8');
   assert.equal(run(box, ['archive', leaky.id, '--dir', box.repo]).status, 0);
 
   const redRes = run(box, ['redact', leaky.id, '--reason', 'accidental token', '--dir', box.repo, '--json']);
@@ -597,4 +619,455 @@ test('redact scrubs secrets in place (including symlinks) and recall warns on st
     /vault is behind origin\/main by 1 commit\(s\)/u,
   );
   assert.equal(run(box, ['search', 'foo', '--check-remote', '--dir', box.repo]).status, 2);
+});
+
+test('pre-write secret gate blocks all high-confidence secrets without false positives on query params', (t) => {
+  const box = sandbox(t);
+  initGitRepo(box.repo, box.env);
+
+  const secretSamples: Array<[string, string]> = [
+    ['openai-style key', 'sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz'],
+    ['GitHub token', 'ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456'],
+    ['GitHub fine-grained token', 'github_pat_11AAAAAA00000000000000_BBBBBBBBBBBBBB'],
+    ['Slack token', 'xoxb-1234567890-abcdef123456'],
+    ['AWS access key', 'AKIAIOSFODNN7EXAMPLE'],
+    ['JWT', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'],
+    ['private key', '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQE='],
+    ['URL with embedded credentials', 'https://alice:s3cr3t@git.example.com/org/repo.git'],
+  ];
+
+  for (const [expectedLabel, sample] of secretSamples) {
+    assert.equal(detectSecret(sample), expectedLabel);
+    const res = run(box, ['add', '--context', 'auth config', '--insight', `do not paste ${sample}`, '--dir', box.repo]);
+    assert.equal(res.status, 2, `expected secret rejection for ${expectedLabel}`);
+    assert.match(res.stderr, /\$\{VAR\}/u);
+    assert.equal(existsSync(projectFile(box)), false, `secret ${expectedLabel} must not be written to disk`);
+  }
+
+  // Also reject secrets in tags and file_paths
+  const tagReject = run(box, ['add', '--context', 'c', '--insight', 'i', '--tags', 'ok,xoxp-123456789012', '--dir', box.repo]);
+  assert.equal(tagReject.status, 2);
+  const fileReject = run(box, [
+    'add',
+    '--context',
+    'c',
+    '--insight',
+    'i',
+    '--files',
+    'https://user:pass@example.com/file.ts',
+    '--dir',
+    box.repo,
+  ]);
+  assert.equal(fileReject.status, 2);
+  assert.equal(existsSync(projectFile(box)), false);
+
+  // Zero false positives on prose query parameters or ${VAR} placeholders
+  const proseSafe = [
+    'Document query params like https://api.example.com/v1?key=docs&token=example&auth=none',
+    'Use ${OPENAI_API_KEY} and ${GITHUB_TOKEN} placeholders instead of literal secrets',
+    'Set ?token=placeholder or #sig=demo in unit tests',
+  ];
+  for (const text of proseSafe) {
+    assert.equal(detectSecret(text), null);
+    assert.equal(detectEntrySecret({ context: text, insight: text, tags: ['?key=ok'], file_paths: ['docs/api.md'] }), null);
+  }
+  const okEntry = runJson<Entry>(box, [
+    'add',
+    '--context',
+    proseSafe[0],
+    '--insight',
+    proseSafe[1],
+    '--tags',
+    'docs,auth',
+    '--dir',
+    box.repo,
+    '--json',
+  ]);
+  assert.equal(okEntry.context, proseSafe[0]);
+});
+
+test('v2.1 schema (priority, provenance), host auto-detection, KITTO_MEMORY_DIR alias, and redact remote reminder', (t) => {
+  const box = sandbox(t);
+  initGitRepo(box.repo, box.env, 'https://github.com/org/v21-test.git');
+
+  // Priority + provenance on add and preservation across promote
+  const pinned = runJson<Entry>(
+    box,
+    [
+      'add',
+      '--context',
+      'evergreen invariant',
+      '--insight',
+      'always restore process.env in vitest',
+      '--priority',
+      'pinned',
+      '--session-id',
+      'sess-abc-123',
+      '--log-ref',
+      'turns-2026-12.tsv#seq42',
+      '--dir',
+      box.repo,
+      '--json',
+    ],
+    box.repo,
+    { AGY_HOME: '/tmp/agy-home' },
+  );
+  assert.equal(pinned.host, 'agy');
+  assert.equal(pinned.priority, 'pinned');
+  assert.deepEqual(pinned.provenance, {
+    host: 'agy',
+    session_id: 'sess-abc-123',
+    log_ref: 'turns-2026-12.tsv#seq42',
+  });
+
+  const promoted = runJson<{ promoted: Entry; archived: { no_restore_superseded?: boolean } }>(box, [
+    'promote',
+    pinned.id,
+    '--dir',
+    box.repo,
+    '--json',
+  ]);
+  assert.equal(promoted.promoted.priority, 'pinned');
+  assert.deepEqual(promoted.promoted.provenance, pinned.provenance);
+  assert.equal(promoted.archived.no_restore_superseded, true);
+
+  // Host auto-detection precedence across all host signals
+  const hostCases: Array<[NodeJS.ProcessEnv, string]> = [
+    [{ AGY_HOME: '/tmp/agy' }, 'agy'],
+    [{ PI_SESSION_DIR: '/tmp/pi-sess' }, 'pi'],
+    [{ PI_CODING_AGENT_DIR: '/tmp/pi-agent' }, 'pi'],
+    [{ CODEX_HOME: '/tmp/codex' }, 'codex'],
+    [{ DSH_HOME: '/tmp/dsh' }, 'dsh'],
+    [{}, 'unknown'],
+    [{ AGY_HOME: '/tmp/agy', KITTO_HOST: 'codex' }, 'codex'],
+  ];
+  for (const [envPatch, expectedHost] of hostCases) {
+    const added = runJson<Entry>(
+      box,
+      ['add', '--context', `host-${expectedHost}`, '--insight', 'detected', '--dir', box.repo, '--json'],
+      box.repo,
+      envPatch,
+    );
+    assert.equal(added.host, expectedHost);
+  }
+  const flagOverride = runJson<Entry>(
+    box,
+    ['add', '--context', 'flag-wins', '--insight', 'explicit', '--host', 'pi', '--dir', box.repo, '--json'],
+    box.repo,
+    { KITTO_HOST: 'dsh', AGY_HOME: '/tmp/agy' },
+  );
+  assert.equal(flagOverride.host, 'pi');
+
+  // Deprecated KITTO_MEMORY_DIR alias precedence + stderr warning
+  const legacyVault = join(box.root, 'legacy-mem-vault');
+  const legacyEnv: NodeJS.ProcessEnv = { ...box.env, KITTO_MEMORY_DIR: legacyVault };
+  delete legacyEnv.KITTO_VAULT_DIR;
+  const legacyRes = runScript(
+    script,
+    box.repo,
+    ['add', '--context', 'legacy', '--insight', 'alias', '--dir', box.repo, '--json'],
+    legacyEnv,
+  );
+  assert.equal(legacyRes.status, 0, legacyRes.stderr);
+  assert.match(legacyRes.stderr, /KITTO_MEMORY_DIR is deprecated.*KITTO_VAULT_DIR/u);
+  assert.equal(existsSync(projectFile(box, box.repo, legacyVault)), true);
+
+  // KITTO_VAULT_DIR takes precedence over KITTO_MEMORY_DIR without deprecation warning
+  const modernRes = run(box, ['add', '--context', 'modern', '--insight', 'vault', '--dir', box.repo, '--json'], box.repo, {
+    KITTO_MEMORY_DIR: legacyVault,
+  });
+  assert.equal(modernRes.status, 0, modernRes.stderr);
+  assert.doesNotMatch(modernRes.stderr, /KITTO_MEMORY_DIR is deprecated/u);
+
+  // Redact emits working-tree / git-history reminder when vault has a git remote configured
+  const remoteVault = join(box.root, 'remote-vault');
+  initGitRepo(remoteVault, box.env, 'https://github.com/org/private-vault.git');
+  const remoteEnv = { ...box.env, KITTO_VAULT_DIR: remoteVault };
+  const target = JSON.parse(
+    runScript(script, box.repo, ['add', '--context', 'oops', '--insight', 'remove me', '--dir', box.repo, '--json'], remoteEnv).stdout,
+  ) as Entry;
+  const redactRemote = runScript(script, box.repo, ['redact', target.id, '--reason', 'cleanup', '--dir', box.repo, '--json'], remoteEnv);
+  assert.equal(redactRemote.status, 0, redactRemote.stderr);
+  assert.match(redactRemote.stderr, /working tree/u);
+  assert.match(redactRemote.stderr, /rotate|history/u);
+});
+
+test('withDirLock manages owner.json, recovers stale dead-PID/expired locks, and times out on live locks', (t) => {
+  const box = sandbox(t);
+  const lockDir = join(box.root, '.locks', 'unit.lock');
+
+  const value = withDirLock(lockDir, () => {
+    assert.equal(existsSync(lockDir), true);
+    const owner = JSON.parse(readFileSync(join(lockDir, 'owner.json'), 'utf8')) as { pid: number; createdAt: string };
+    assert.equal(owner.pid, process.pid);
+    assert.equal(Number.isFinite(Date.parse(owner.createdAt)), true);
+    return 42;
+  });
+  assert.equal(value, 42);
+  assert.equal(existsSync(lockDir), false);
+
+  // Cleans up lock when callback throws
+  assert.throws(
+    () =>
+      withDirLock(lockDir, () => {
+        throw new Error('boom');
+      }),
+    /boom/u,
+  );
+  assert.equal(existsSync(lockDir), false);
+
+  // Recovers stale lock with dead PID
+  const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { encoding: 'utf8' });
+  const deadPid = exited.pid ?? 999_999;
+  mkdirSync(lockDir, { recursive: true });
+  writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: deadPid, createdAt: new Date().toISOString() }));
+  assert.equal(
+    withDirLock(lockDir, () => 'recovered-dead-pid', { timeoutMs: 500 }),
+    'recovered-dead-pid',
+  );
+  assert.equal(existsSync(lockDir), false);
+
+  // Recovers stale lock older than staleMs even with live PID
+  mkdirSync(lockDir, { recursive: true });
+  writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, createdAt: new Date(Date.now() - 60_000).toISOString() }));
+  assert.equal(
+    withDirLock(lockDir, () => 'recovered-expired', { timeoutMs: 500, staleMs: 1_000 }),
+    'recovered-expired',
+  );
+
+  // Times out when held by a live PID with fresh timestamp
+  mkdirSync(lockDir, { recursive: true });
+  writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+  assert.throws(
+    () => withDirLock(lockDir, () => 'never', { timeoutMs: 60, staleMs: 30_000, initialBackoffMs: 10 }),
+    /timed out waiting for lock/u,
+  );
+  rmSync(lockDir, { recursive: true, force: true });
+
+  // CLI write command recovers stale vault lock and cleans up afterwards
+  initGitRepo(box.repo, box.env);
+  const vaultLock = join(box.vault, '.locks', 'hindsight.lock');
+  mkdirSync(vaultLock, { recursive: true });
+  writeFileSync(join(vaultLock, 'owner.json'), JSON.stringify({ pid: deadPid, createdAt: new Date().toISOString() }));
+  runJson<Entry>(box, ['add', '--context', 'locked', '--insight', 'recovered', '--dir', box.repo, '--json']);
+  assert.equal(existsSync(vaultLock), false);
+});
+
+test('refined supersedes archive contract: plain archive restores, --promoted-to and --no-restore-superseded keep suppressed', (t) => {
+  const box = sandbox(t);
+  initGitRepo(box.repo, box.env);
+
+  // Case 1: plain archive restores predecessor
+  const a1 = runJson<Entry>(box, ['add', '--context', 'plain', '--insight', 'v1', '--dir', box.repo, '--json']);
+  const a2 = runJson<Entry>(box, ['add', '--context', 'plain', '--insight', 'v2', '--supersedes', a1.id, '--dir', box.repo, '--json']);
+  assert.deepEqual(
+    runJson<Entry[]>(box, ['recall', '--scope', 'project', '--dir', box.repo, '--json']).map((e) => e.id),
+    [a2.id],
+  );
+  assert.equal(run(box, ['archive', a2.id, '--dir', box.repo]).status, 0);
+  assert.deepEqual(
+    runJson<Entry[]>(box, ['recall', '--scope', 'project', '--dir', box.repo, '--json']).map((e) => e.id),
+    [a1.id],
+  );
+  assert.equal(run(box, ['archive', a1.id, '--dir', box.repo]).status, 0);
+
+  // Case 2: archive --promoted-to writes no_restore_superseded: true and keeps predecessor suppressed
+  const b1 = runJson<Entry>(box, ['add', '--context', 'promo', '--insight', 'v1', '--dir', box.repo, '--json']);
+  const b2 = runJson<Entry>(box, ['add', '--context', 'promo', '--insight', 'v2', '--supersedes', b1.id, '--dir', box.repo, '--json']);
+  const promoTomb = runJson<{ archived: boolean; promoted_to: string; no_restore_superseded: boolean }>(box, [
+    'archive',
+    b2.id,
+    '--promoted-to',
+    'docs/adr/099.md',
+    '--dir',
+    box.repo,
+    '--json',
+  ]);
+  assert.equal(promoTomb.no_restore_superseded, true);
+  assert.deepEqual(runJson<Entry[]>(box, ['recall', '--scope', 'project', '--dir', box.repo, '--json']), []);
+
+  // Case 3: archive --no-restore-superseded keeps predecessor suppressed
+  const c1 = runJson<Entry>(box, ['add', '--context', 'explicit', '--insight', 'v1', '--dir', box.repo, '--json']);
+  const c2 = runJson<Entry>(box, ['add', '--context', 'explicit', '--insight', 'v2', '--supersedes', c1.id, '--dir', box.repo, '--json']);
+  const noRestoreTomb = runJson<{ archived: boolean; no_restore_superseded: boolean }>(box, [
+    'archive',
+    c2.id,
+    '--no-restore-superseded',
+    '--dir',
+    box.repo,
+    '--json',
+  ]);
+  assert.equal(noRestoreTomb.no_restore_superseded, true);
+  assert.deepEqual(runJson<Entry[]>(box, ['recall', '--scope', 'project', '--dir', box.repo, '--json']), []);
+});
+
+test('stratified quota recall, compact format truncation/cap, get <id>, omitted-count notice, and episodic anchor', (t) => {
+  const box = sandbox(t);
+  initGitRepo(box.repo, box.env, 'https://github.com/org/fast-path.git');
+  const key = projectKeyFor(box);
+  const pFile = projectFile(box);
+  const gFile = join(box.vault, 'global', 'insights.jsonl');
+  mkdirSync(join(box.vault, 'projects', key), { recursive: true });
+  mkdirSync(join(box.vault, 'global'), { recursive: true });
+
+  // Seed 74 active entries: 4 global pinned, 4 project pinned, 37 project normal, 29 global normal
+  const pLines: string[] = [];
+  const gLines: string[] = [];
+  const baseMs = Date.parse('2026-01-01T00:00:00.000Z');
+  let seq = 0;
+  const makeRec = (scope: 'project' | 'global', priority: 'pinned' | 'normal', idx: number, idPrefix: string): Entry => {
+    seq += 1;
+    return {
+      id: `${idPrefix}${String(idx).padStart(4, '0')}-0000-4000-8000-000000000000`,
+      timestamp: new Date(baseMs + seq * 60_000).toISOString(),
+      host: 'agy',
+      scope,
+      ...(priority === 'pinned' ? { priority: 'pinned' as const } : {}),
+      context: `${scope} ${priority} ctx #${idx}`,
+      insight: `${scope} ${priority} insight #${idx}`,
+      tags: [scope, priority],
+      file_paths: [],
+    };
+  };
+
+  for (let i = 1; i <= 4; i += 1) gLines.push(JSON.stringify(makeRec('global', 'pinned', i, '1000')));
+  for (let i = 1; i <= 4; i += 1) pLines.push(JSON.stringify(makeRec('project', 'pinned', i, '2000')));
+  for (let i = 1; i <= 37; i += 1) pLines.push(JSON.stringify(makeRec('project', 'normal', i, '3000')));
+  for (let i = 1; i <= 29; i += 1) gLines.push(JSON.stringify(makeRec('global', 'normal', i, '4000')));
+  writeFileSync(pFile, `${pLines.join('\n')}\n`);
+  writeFileSync(gFile, `${gLines.join('\n')}\n`);
+
+  const stratifiedRes = run(box, ['recall', '--dir', box.repo, '--json']);
+  assert.equal(stratifiedRes.status, 0, stratifiedRes.stderr);
+  const picked = JSON.parse(stratifiedRes.stdout) as Entry[];
+  assert.equal(picked.length, 16);
+  assert.equal(picked.filter((e) => e.scope === 'global' && e.priority === 'pinned').length, 4);
+  assert.equal(picked.filter((e) => e.scope === 'project' && e.priority === 'pinned').length, 4);
+  assert.equal(picked.filter((e) => e.scope === 'project' && e.priority !== 'pinned').length, 6);
+  assert.equal(picked.filter((e) => e.scope === 'global' && e.priority !== 'pinned').length, 2);
+  assert.match(stratifiedRes.stderr, /hindsight: omitted 31 project \/ 27 global active entries \(run search or hindsight\.ts get <id>\)/u);
+
+  // Explicit --limit N without --stratified prioritizes pinned entries within N
+  const limitedRes = run(box, ['recall', '--limit', '10', '--dir', box.repo, '--json']);
+  assert.equal(limitedRes.status, 0, limitedRes.stderr);
+  const limited = JSON.parse(limitedRes.stdout) as Entry[];
+  assert.equal(limited.length, 10);
+  assert.equal(limited.filter((e) => e.priority === 'pinned').length, 8);
+  assert.match(limitedRes.stderr, /hindsight: omitted \d+ project \/ \d+ global active entries/u);
+
+  // Unused pinned quota rolls over to recency prioritizing project
+  const rollBox = sandbox(t);
+  initGitRepo(rollBox.repo, rollBox.env, 'https://github.com/org/rollover.git');
+  const rollKey = projectKeyFor(rollBox);
+  mkdirSync(join(rollBox.vault, 'projects', rollKey), { recursive: true });
+  mkdirSync(join(rollBox.vault, 'global'), { recursive: true });
+  const rpLines: string[] = [JSON.stringify(makeRec('project', 'pinned', 1, '5000'))];
+  const rgLines: string[] = [JSON.stringify(makeRec('global', 'pinned', 1, '6000'))];
+  for (let i = 1; i <= 20; i += 1) rpLines.push(JSON.stringify(makeRec('project', 'normal', i, '7000')));
+  for (let i = 1; i <= 20; i += 1) rgLines.push(JSON.stringify(makeRec('global', 'normal', i, '8000')));
+  writeFileSync(projectFile(rollBox), `${rpLines.join('\n')}\n`);
+  writeFileSync(join(rollBox.vault, 'global', 'insights.jsonl'), `${rgLines.join('\n')}\n`);
+  const rollRes = run(rollBox, ['recall', '--stratified', '--dir', rollBox.repo, '--json']);
+  assert.equal(rollRes.status, 0, rollRes.stderr);
+  const rollPicked = JSON.parse(rollRes.stdout) as Entry[];
+  assert.equal(rollPicked.length, 16);
+  assert.equal(rollPicked.filter((e) => e.scope === 'global' && e.priority === 'pinned').length, 1);
+  assert.equal(rollPicked.filter((e) => e.scope === 'project' && e.priority === 'pinned').length, 1);
+  assert.equal(rollPicked.filter((e) => e.scope === 'project' && e.priority !== 'pinned').length, 12);
+  assert.equal(rollPicked.filter((e) => e.scope === 'global' && e.priority !== 'pinned').length, 2);
+  assert.match(rollRes.stderr, /hindsight: omitted 8 project \/ 18 global active entries/u);
+
+  // --format compact single-line format, 400-char entry truncation, 10,000-char total cap, and get <id>
+  const compactBox = sandbox(t);
+  initGitRepo(compactBox.repo, compactBox.env);
+  const compactKey = projectKeyFor(compactBox);
+  mkdirSync(join(compactBox.vault, 'projects', compactKey), { recursive: true });
+  const longInsight = 'L'.repeat(600);
+  const longEntry = runJson<Entry>(compactBox, [
+    'add',
+    '--context',
+    'multiline\ncontext',
+    '--insight',
+    longInsight,
+    '--tags',
+    'alpha,beta',
+    '--priority',
+    'pinned',
+    '--dir',
+    compactBox.repo,
+    '--json',
+  ]);
+  const compactSingle = run(compactBox, ['recall', '--format', 'compact', '--dir', compactBox.repo]);
+  assert.equal(compactSingle.status, 0, compactSingle.stderr);
+  const singleLines = compactSingle.stdout.trimEnd().split('\n');
+  assert.equal(singleLines.length, 1);
+  assert.ok(singleLines[0].length <= 400, `expected <= 400 chars, got ${singleLines[0].length}`);
+  const id8 = longEntry.id.slice(0, 8);
+  assert.match(singleLines[0], new RegExp(`^\\[project:pinned:${id8} \\d{4}-\\d{2}-\\d{2}\\] multiline context => `, 'u'));
+  assert.ok(singleLines[0].endsWith(`...[truncated; hindsight.ts get ${id8}]`));
+
+  // get <id> by full UUID and 8-char prefix
+  const gotFull = run(compactBox, ['get', longEntry.id, '--dir', compactBox.repo]);
+  assert.equal(gotFull.status, 0, gotFull.stderr);
+  assert.deepEqual(JSON.parse(gotFull.stdout), longEntry);
+  const gotPrefix = runJson<Entry>(compactBox, ['get', id8, '--dir', compactBox.repo, '--json']);
+  assert.deepEqual(gotPrefix, longEntry);
+  assert.equal(run(compactBox, ['get', id8.slice(0, 7), '--dir', compactBox.repo]).status, 2);
+  assert.equal(run(compactBox, ['get', 'deadbeef9999', '--dir', compactBox.repo]).status, 1);
+
+  // Ambiguous prefix detection
+  const ambigA = { ...longEntry, id: 'aaaa1111-0000-4000-8000-000000000001' };
+  const ambigB = { ...longEntry, id: 'aaaa1111-0000-4000-8000-000000000002' };
+  appendFileSync(projectFile(compactBox), `${JSON.stringify(ambigA)}\n${JSON.stringify(ambigB)}\n`);
+  const ambigRes = run(compactBox, ['get', 'aaaa1111', '--dir', compactBox.repo]);
+  assert.equal(ambigRes.status, 1);
+  assert.match(ambigRes.stderr, /ambiguous id prefix/u);
+
+  // Hard 10,000-char total cap in --format compact reports omitted count
+  const capLines: string[] = [];
+  for (let i = 1; i <= 35; i += 1) {
+    capLines.push(
+      JSON.stringify({
+        id: `9999${String(i).padStart(4, '0')}-0000-4000-8000-000000000000`,
+        timestamp: new Date(baseMs + i * 60_000).toISOString(),
+        host: 'agy',
+        scope: 'project',
+        context: `cap entry ${i}`,
+        insight: 'X'.repeat(500),
+        tags: ['cap'],
+        file_paths: [],
+      }),
+    );
+  }
+  writeFileSync(projectFile(compactBox), `${capLines.join('\n')}\n`);
+  const capRes = run(compactBox, ['recall', '--limit', '35', '--format', 'compact', '--dir', compactBox.repo]);
+  assert.equal(capRes.status, 0, capRes.stderr);
+  assert.ok(capRes.stdout.length <= 10_000, `expected <= 10000 chars, got ${capRes.stdout.length}`);
+  assert.ok(capRes.stdout.trimEnd().split('\n').length < 35);
+  assert.match(capRes.stderr, /hindsight: omitted \d+ project \/ 0 global active entries/u);
+
+  // Optional episodic anchor line (zero-body) when $KITTO_HOME/episodic/projects/<key>/ exists
+  const episodicDir = join(compactBox.kittoHome, 'episodic', 'projects', compactKey);
+  mkdirSync(episodicDir, { recursive: true });
+  writeFileSync(join(episodicDir, 'turns-2026-11.tsv'), '1\t2026-11-01 00:00\tagy:abcd1234\tuser\tEPISODIC_BODY_SECRET\n');
+  writeFileSync(join(episodicDir, 'turns-2026-12.tsv'), '2\t2026-12-01 00:00\tagy:abcd1234\tassistant\tEPISODIC_BODY_SECRET\n');
+  writeFileSync(join(episodicDir, 'episodes-2026-12.tsv'), '1\t2026-12-01 00:00\tagy:abcd1234\tcmd\tok\tEPISODIC_BODY_SECRET\n');
+  const epiRes = run(compactBox, ['recall', '--limit', '1', '--dir', compactBox.repo, '--json']);
+  assert.equal(epiRes.status, 0, epiRes.stderr);
+  assert.match(epiRes.stderr, /hindsight: episodic: 2 turn shard\(s\) \(2026-11\.\.2026-12\), 1 episode shard\(s\) available/u);
+  assert.equal(epiRes.stdout.includes('EPISODIC_BODY_SECRET') || epiRes.stderr.includes('EPISODIC_BODY_SECRET'), false);
+
+  // Usage error validation for new flags
+  for (const args of [
+    ['add', '--context', 'c', '--insight', 'i', '--priority', 'urgent', '--dir', compactBox.repo],
+    ['recall', '--format', 'xml', '--dir', compactBox.repo],
+    ['recall', '--format', 'compact', '--json', '--dir', compactBox.repo],
+    ['recall', '--no-restore-superseded', '--dir', compactBox.repo],
+    ['search', 'foo', '--stratified', '--dir', compactBox.repo],
+    ['get', '--dir', compactBox.repo],
+  ]) {
+    const r = run(compactBox, args);
+    assert.equal(r.status, 2, args.join(' '));
+    assert.match(r.stderr, /^hindsight:/u);
+  }
 });
