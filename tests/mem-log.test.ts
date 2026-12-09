@@ -117,8 +117,15 @@ test('redactSecrets redacts all 7 literal secret patterns plus userinfo URLs wit
   const redactedMulti = redactSecrets(multi);
   assert.equal(redactedMulti, 'first [SECRET_REDACTED:openai-style key] and second [SECRET_REDACTED:openai-style key]');
 
-  // Ordinary query parameters in prose are NOT flagged or redacted
-  const prose = 'See https://docs.example.com/api?key=demo&token=abc for query syntax.';
+  // Full PEM private key body (not just the header) must be redacted
+  const pem = 'before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA_SECRET_PEM_BODY_LINE\n-----END RSA PRIVATE KEY-----\nafter';
+  const redactedPem = redactSecrets(pem);
+  assert.equal(redactedPem, 'before\n[SECRET_REDACTED:private key]\nafter');
+  assert.ok(!redactedPem.includes('SECRET_PEM_BODY_LINE'));
+
+  // Ordinary query parameters, hyphenated words ending in sk-, and bare-user SSH URLs are NOT flagged
+  const prose =
+    'See https://docs.example.com/api?key=demo&token=abc, branch feat/task-model-routing-v2, flask-sqlalchemy-integration, and ssh://git@github.com/org/repo.git.';
   assert.equal(detectSecret(prose), null);
   assert.equal(redactSecrets(prose), prose);
 });
