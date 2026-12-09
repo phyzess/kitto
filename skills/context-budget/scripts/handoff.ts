@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -56,18 +56,18 @@ type Handoff = {
  * plus userinfo-only URL credentials. Deliberately avoids flagging prose query
  * parameters such as `?key=` or `?token=`.
  */
-const SECRET_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
-  ['openai-style key', /sk-[A-Za-z0-9_-]{16,}/],
+export const SECRET_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['openai-style key', /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/],
   ['GitHub token', /(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/],
   ['GitHub fine-grained token', /github_pat_[A-Za-z0-9_]{20,}/],
   ['Slack token', /xox[baprs]-[A-Za-z0-9-]{10,}/],
   ['AWS access key', /AKIA[0-9A-Z]{16}/],
   ['JWT', /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/],
   ['private key', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
-  ['URL with embedded credentials', /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\s]+@/],
+  ['URL with embedded credentials', /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\s:@]+:[^/?#\s@]+@/],
 ];
 
-function detectSecret(text: string): string | null {
+export function detectSecret(text: string): string | null {
   for (const [label, pattern] of SECRET_PATTERNS) {
     if (pattern.test(text)) return label;
   }
@@ -436,8 +436,20 @@ function main(): void {
   process.stdout.write(content);
 }
 
-try {
-  main();
-} catch (error) {
-  fail(error instanceof Error ? error.message : String(error));
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(entry) === resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectExecution()) {
+  try {
+    main();
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+  }
 }

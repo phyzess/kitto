@@ -492,8 +492,32 @@ function globalStorePath(vaultDir: string): string {
   return join(vaultDir, 'global', 'insights.jsonl');
 }
 
+function canonicalPathForLock(target: string): string {
+  const abs = resolve(target);
+  const parts: string[] = [];
+  let current = abs;
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return parts.length === 0 ? real : join(real, ...parts);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      parts.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function vaultLockDir(vaultDir: string): string {
+  const vaultHash = sha256(canonicalPathForLock(vaultDir)).slice(0, 16);
+  return join(resolveKittoHome(), 'locks', `hindsight-${vaultHash}.lock`);
+}
+
 function withVaultLock<T>(vaultDir: string, fn: () => T): T {
-  return withDirLock(join(vaultDir, '.locks', 'hindsight.lock'), fn);
+  return withDirLock(vaultLockDir(vaultDir), fn);
 }
 
 function hasEnvSignal(name: string): boolean {
@@ -1162,7 +1186,7 @@ function recallEntries(options: ParsedOptions, vaultDir: string): void {
 function getEntry(options: ParsedOptions, vaultDir: string): void {
   const scope: QueryScope = options.scope ?? 'all';
   const projectKey = scope === 'project' || scope === 'all' ? resolveProjectIdentity(options.dir).key : undefined;
-  const entries = loadScopedEntries(vaultDir, projectKey, scope, true);
+  const entries = loadScopedEntries(vaultDir, projectKey, scope, options.includeArchived);
   const target = options.targetId;
 
   const exactMatches = entries.filter((entry) => entry.id === target);
@@ -1310,6 +1334,9 @@ function buildRedactedRecord(
   }
   if (typeof original.promoted_to === 'string' && original.promoted_to.trim().length > 0) {
     redacted.promoted_to = original.promoted_to.trim();
+  }
+  if (original.no_restore_superseded === true) {
+    redacted.no_restore_superseded = true;
   }
   if (reason.length > 0) redacted.redacted_reason = reason;
   return redacted;

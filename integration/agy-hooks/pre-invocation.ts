@@ -8,6 +8,8 @@ export interface PreInvocationInput {
   conversationId?: unknown;
   transcriptPath?: unknown;
   invocationNum?: unknown;
+  cwd?: unknown;
+  workspacePaths?: unknown;
 }
 
 export interface PreInvocationResult {
@@ -26,7 +28,6 @@ interface WarnedState {
 
 const DEFAULT_CONTEXT_REDLINE_TOKENS = 200_000;
 const CHUNK_BYTES = 64 * 1024;
-const HEAD_SCAN_BYTES = 64 * 1024;
 const MAX_SCAN_BYTES = 4 * 1024 * 1024;
 const MAX_WARNED_IDS = 200;
 const MARKER = '[kitto:context-budget-200k]';
@@ -42,7 +43,11 @@ function resolveRedlineTokens(env: NodeJS.ProcessEnv = process.env): number {
 }
 
 function formatTokenThreshold(tokens: number): string {
-  return tokens >= 1_000 ? `${Math.round(tokens / 1_000)}K` : `${tokens}`;
+  if (tokens >= 1_000) {
+    if (tokens % 1_000 === 0) return `${tokens / 1_000}K`;
+    if (tokens % 100 === 0) return `${(tokens / 1_000).toFixed(1)}K`;
+  }
+  return `${tokens}`;
 }
 
 function shellQuote(value: string): string {
@@ -55,68 +60,26 @@ function sanitizeCwd(candidate: string): string | null {
   return trimmed;
 }
 
-function findWorkspaceCwd(transcriptPath: string): string | null {
-  let fd: number | undefined;
-  try {
-    fd = openSync(transcriptPath, 'r');
-    const size = fstatSync(fd).size;
-    if (size <= 0) return null;
-    const length = Math.min(HEAD_SCAN_BYTES, size);
-    const buffer = Buffer.alloc(length);
-    const bytesRead = readSync(fd, buffer, 0, length, 0);
-    if (bytesRead <= 0) return null;
-    const headText = buffer.subarray(0, bytesRead).toString('utf8');
-
-    for (const line of headText.split('\n')) {
-      if (!line || line[0] !== '{') continue;
-      let row: Record<string, unknown>;
-      try {
-        row = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      if (typeof row.cwd === 'string') {
-        const cwd = sanitizeCwd(row.cwd);
-        if (cwd) return cwd;
-      }
-      if (typeof row.content === 'string') {
-        const workspaceMatch = /Active Workspaces:\r?\n-\s+([^\r\n]+)/u.exec(row.content);
-        if (workspaceMatch?.[1]) {
-          const cwd = sanitizeCwd(workspaceMatch[1]);
-          if (cwd) return cwd;
-        }
-      }
-    }
-
-    // Fallback when the first JSONL line exceeds HEAD_SCAN_BYTES and is truncated mid-object.
-    const escapedMatch = /Active Workspaces:(?:\\r)?\\n-\s+((?:[^"\\]|\\\\|\\[^rn])+)/u.exec(headText);
-    if (escapedMatch?.[1]) {
-      try {
-        const decoded = JSON.parse(`"${escapedMatch[1]}"`) as string;
-        const cwd = sanitizeCwd(decoded);
-        if (cwd) return cwd;
-      } catch {
-        const cwd = sanitizeCwd(escapedMatch[1]);
-        if (cwd) return cwd;
-      }
-    }
-
-    const plainMatch = /Active Workspaces:\r?\n-\s+([^\r\n]+)/u.exec(headText);
-    if (plainMatch?.[1]) {
-      const cwd = sanitizeCwd(plainMatch[1]);
+/**
+ * Extract the agent's workspace path from the documented agy PreInvocation hook
+ * stdin payload (`cwd`, falling back to the first valid `workspacePaths` entry).
+ * Real agy `transcript.jsonl` rows do not contain `cwd` or `Active Workspaces:`
+ * entries; when neither payload field is present, callers safely fall back to
+ * `handoff.ts --vault` without `--dir`.
+ */
+function resolveWorkspaceCwd(payload: PreInvocationInput): string | null {
+  if (typeof payload.cwd === 'string') {
+    const cwd = sanitizeCwd(payload.cwd);
+    if (cwd) return cwd;
+  }
+  if (Array.isArray(payload.workspacePaths)) {
+    for (const candidate of payload.workspacePaths) {
+      if (typeof candidate !== 'string') continue;
+      const cwd = sanitizeCwd(candidate);
       if (cwd) return cwd;
     }
-
-    return null;
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {}
-    }
   }
+  return null;
 }
 
 function defaultStatePath(): string {
@@ -215,7 +178,7 @@ export function evaluatePreInvocation(payload: PreInvocationInput, options: PreI
   saveWarnedIds(statePath, warned);
   const approxK = Math.round(promptTokens / 1_000);
   const redlineLabel = formatTokenThreshold(redlineTokens);
-  const workspaceCwd = findWorkspaceCwd(transcriptPath);
+  const workspaceCwd = resolveWorkspaceCwd(payload);
   const handoffCmd = workspaceCwd ? `${HANDOFF_CMD_BASE} --dir ${shellQuote(workspaceCwd)} --vault` : `${HANDOFF_CMD_BASE} --vault`;
   return {
     injectSteps: [

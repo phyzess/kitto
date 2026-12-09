@@ -160,7 +160,7 @@ export interface MemoryVaultSummary {
 const DEFAULT_BRANCH = 'main';
 const CONFLICT_RE = /\.conflict-[^/]+$/;
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
-const URL_USERINFO_RE = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\s]+@/;
+const URL_USERINFO_RE = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\s:@]+:[^/?#\s@]+@/;
 
 const MEMORY_USAGE = `Kitto private memory vault
 
@@ -328,6 +328,7 @@ function extractRecordTimestamp(obj: Record<string, unknown>): { ms: number; raw
 
 interface ParsedIdRecord {
   id: string;
+  hasExplicitId: boolean;
   obj: Record<string, unknown>;
   canon: string;
   ts: number;
@@ -336,9 +337,17 @@ interface ParsedIdRecord {
   isRedacted: boolean;
 }
 
+function legacyRecordId(obj: Record<string, unknown>): string {
+  const base: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (key === 'id' || key === 'host' || key === 'scope') continue;
+    if (value !== undefined) base[key] = value;
+  }
+  return `v1-${sha256Hex(canonicalJson(base)).slice(0, 16)}`;
+}
+
 export function mergeJsonlWithReport(localText: string, remoteText: string): JsonlMergeResult {
   const byId = new Map<string, Map<string, ParsedIdRecord>>();
-  const idlessByCanon = new Map<string, { obj: Record<string, unknown>; canon: string; ts: number; rawTs: string }>();
   const otherJsonSeen = new Set<string>();
   const malformedSeen = new Set<string>();
   const malformedOrder: string[] = [];
@@ -362,26 +371,24 @@ export function mergeJsonlWithReport(localText: string, remoteText: string): Jso
         const obj = parsed as Record<string, unknown>;
         const canon = canonicalJson(obj);
         const { ms, raw: rawTs } = extractRecordTimestamp(obj);
-        if (typeof obj.id === 'string' && obj.id.trim().length > 0) {
-          const id = obj.id.trim();
-          let group = byId.get(id);
-          if (!group) {
-            group = new Map();
-            byId.set(id, group);
-          }
-          if (!group.has(canon)) {
-            group.set(canon, {
-              id,
-              obj,
-              canon,
-              ts: ms,
-              rawTs,
-              isArchived: obj.archived === true,
-              isRedacted: obj.redacted === true,
-            });
-          }
-        } else if (!idlessByCanon.has(canon)) {
-          idlessByCanon.set(canon, { obj, canon, ts: ms, rawTs });
+        const hasExplicitId = typeof obj.id === 'string' && obj.id.trim().length > 0;
+        const id = hasExplicitId ? (obj.id as string).trim() : legacyRecordId(obj);
+        let group = byId.get(id);
+        if (!group) {
+          group = new Map();
+          byId.set(id, group);
+        }
+        if (!group.has(canon)) {
+          group.set(canon, {
+            id,
+            hasExplicitId,
+            obj,
+            canon,
+            ts: ms,
+            rawTs,
+            isArchived: obj.archived === true,
+            isRedacted: obj.redacted === true,
+          });
         }
       } else {
         otherJsonSeen.add(JSON.stringify(parsed));
@@ -394,9 +401,12 @@ export function mergeJsonlWithReport(localText: string, remoteText: string): Jso
     const records = [...group.values()];
     const redacted = records.filter((rec) => rec.isRedacted);
     if (redacted.length > 0) {
-      // Rule A: redacted: true strictly dominates and drops all plaintext lines for this id.
+      // Rule A: redacted: true strictly dominates and drops all plaintext lines for this id
+      // (including id-less v1 legacy records grouped under their derived v1-<sha16> id).
+      // Keep every distinct redacted line (all are plaintext-free) so per-line metadata such
+      // as supersedes, promoted_to, and no_restore_superseded is preserved across merges.
       redacted.sort((a, b) => a.ts - b.ts || compareStrings(a.rawTs, b.rawTs) || compareStrings(a.canon, b.canon));
-      emitted.push(redacted[redacted.length - 1]);
+      emitted.push(...redacted);
     } else {
       // Rule B: preserve append-only folding semantics (base entries + archived tombstones).
       emitted.push(...records);
@@ -405,15 +415,16 @@ export function mergeJsonlWithReport(localText: string, remoteText: string): Jso
 
   emitted.sort(
     (a, b) =>
-      a.ts - b.ts || (a.isArchived ? 1 : 0) - (b.isArchived ? 1 : 0) || compareStrings(a.id, b.id) || compareStrings(a.canon, b.canon),
+      a.ts - b.ts ||
+      compareStrings(a.rawTs, b.rawTs) ||
+      (a.isArchived ? 1 : 0) - (b.isArchived ? 1 : 0) ||
+      compareStrings(a.id, b.id) ||
+      compareStrings(a.canon, b.canon),
   );
 
-  const idless = [...idlessByCanon.values()].sort(
-    (a, b) => a.ts - b.ts || compareStrings(a.rawTs, b.rawTs) || compareStrings(a.canon, b.canon),
-  );
   const otherJson = [...otherJsonSeen].sort(compareStrings);
 
-  const lines = [...emitted.map((rec) => JSON.stringify(rec.obj)), ...idless.map((rec) => rec.canon), ...otherJson, ...malformedOrder];
+  const lines = [...emitted.map((rec) => (rec.hasExplicitId ? JSON.stringify(rec.obj) : rec.canon)), ...otherJson, ...malformedOrder];
   const malformedCount = malformedOrder.length;
   const warnings = malformedCount > 0 ? [`Preserved ${malformedCount} malformed JSONL line(s) during merge.`] : [];
   return {

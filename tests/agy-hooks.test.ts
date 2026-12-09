@@ -109,7 +109,7 @@ test('PreInvocation hook scans backwards past 64KB and deduplicates by conversat
   assert.deepEqual(JSON.parse(spawnSync(process.execPath, [preInvScript], { input: '{broken', encoding: 'utf8' }).stdout), {});
 });
 
-test('PreInvocation hook extracts Active Workspaces cwd into --dir, falls back cleanly, and honors KITTO_CONTEXT_REDLINE_TOKENS', (t: TestContext) => {
+test('PreInvocation hook extracts cwd/workspacePaths from real agy hook payload, falls back cleanly, and honors KITTO_CONTEXT_REDLINE_TOKENS', (t: TestContext) => {
   const dir = mkdtempSync(join(tmpdir(), 'kitto-agy-preinv-opts-'));
   const previousRedline = process.env.KITTO_CONTEXT_REDLINE_TOKENS;
   t.onTestFinished(() => {
@@ -120,69 +120,107 @@ test('PreInvocation hook extracts Active Workspaces cwd into --dir, falls back c
 
   const statePath = join(dir, 'agy-hooks-state.json');
 
-  // 1. Active Workspaces extracted from head JSONL row and shell-quoted into --dir
+  // Real agy transcript.jsonl row shapes (no cwd or Active Workspaces rows on disk).
+  const realTranscript = join(dir, 'transcript.jsonl');
+  writeFileSync(
+    realTranscript,
+    [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-09T01:09:10Z',
+        content: '<USER_REQUEST>\nFix hooks\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-09T01:09:11Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 60_000,
+        cache_read_tokens: 160_000,
+        output_tokens: 641,
+        tool_calls: [],
+      }),
+    ].join('\n') + '\n',
+  );
+
+  // 1. Documented PreInvocation payload `cwd` is shell-quoted into --dir
   const workspacePath = "/tmp/my workspace/it's-repo";
-  const withWorkspace = join(dir, 'with-workspace.jsonl');
-  writeFileSync(
-    withWorkspace,
-    [
-      JSON.stringify({
-        type: 'SYSTEM',
-        content: `System context\nActive Workspaces:\n- ${workspacePath}\nCommand Working Directory: ${workspacePath}`,
-      }),
-      JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 60_000, cache_read_tokens: 160_000 }),
-    ].join('\n') + '\n',
-  );
   delete process.env.KITTO_CONTEXT_REDLINE_TOKENS;
-  const workspaceMsg =
-    evaluatePreInvocation({ conversationId: 'conv-ws', transcriptPath: withWorkspace }, { statePath }).injectSteps?.[0]?.systemMessage
-      .systemMessage ?? '';
-  assert.match(workspaceMsg, /\[kitto:context-budget-200k\]/);
+  const cwdMsg =
+    evaluatePreInvocation(
+      {
+        conversationId: 'conv-cwd',
+        transcriptPath: realTranscript,
+        cwd: workspacePath,
+        workspacePaths: ['/home/projects/fallback'],
+      },
+      { statePath },
+    ).injectSteps?.[0]?.systemMessage.systemMessage ?? '';
+  assert.match(cwdMsg, /\[kitto:context-budget-200k\]/);
   assert.ok(
-    workspaceMsg.includes(`handoff.ts --dir '/tmp/my workspace/it'\\''s-repo' --vault`),
-    `expected shell-quoted --dir in message, got: ${workspaceMsg}`,
+    cwdMsg.includes(`handoff.ts --dir '/tmp/my workspace/it'\\''s-repo' --vault`),
+    `expected shell-quoted --dir from payload.cwd, got: ${cwdMsg}`,
   );
 
-  // 2. Truncated oversized first line (> 64KB) still extracts Active Workspaces from head chunk
-  const oversizedHead = join(dir, 'oversized-head.jsonl');
-  writeFileSync(
-    oversizedHead,
-    [
-      JSON.stringify({
-        type: 'SYSTEM',
-        content: `Active Workspaces:\n- /home/projects/kitto\n${'z'.repeat(80_000)}`,
-      }),
-      JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100_000, cache_read_tokens: 120_000 }),
-    ].join('\n') + '\n',
-  );
-  const oversizedMsg =
-    evaluatePreInvocation({ conversationId: 'conv-big-head', transcriptPath: oversizedHead }, { statePath }).injectSteps?.[0]?.systemMessage
-      .systemMessage ?? '';
+  // 2. Falls back to first valid `workspacePaths` entry when `cwd` is absent or contains control chars
+  const wsPathsMsg =
+    evaluatePreInvocation(
+      {
+        conversationId: 'conv-wspaths',
+        transcriptPath: realTranscript,
+        cwd: '/bad/path\nwith-newline',
+        workspacePaths: ['  ', '/bad\0null', '/home/projects/kitto'],
+      },
+      { statePath },
+    ).injectSteps?.[0]?.systemMessage.systemMessage ?? '';
   assert.ok(
-    oversizedMsg.includes("handoff.ts --dir '/home/projects/kitto' --vault"),
-    `expected --dir from oversized head line, got: ${oversizedMsg}`,
+    wsPathsMsg.includes("handoff.ts --dir '/home/projects/kitto' --vault"),
+    `expected --dir from payload.workspacePaths, got: ${wsPathsMsg}`,
   );
 
-  // 3. Fallback when Active Workspaces and cwd are absent
-  const noWorkspace = join(dir, 'no-workspace.jsonl');
-  writeFileSync(noWorkspace, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 90_000, cache_read_tokens: 130_000 })}\n`);
+  // 3. Fallback when both `cwd` and `workspacePaths` are absent from payload
   const fallbackMsg =
-    evaluatePreInvocation({ conversationId: 'conv-fallback', transcriptPath: noWorkspace }, { statePath }).injectSteps?.[0]?.systemMessage
-      .systemMessage ?? '';
+    evaluatePreInvocation({ conversationId: 'conv-fallback', transcriptPath: realTranscript }, { statePath }).injectSteps?.[0]
+      ?.systemMessage.systemMessage ?? '';
   assert.ok(fallbackMsg.includes('handoff.ts --vault'), `expected generic handoff.ts --vault, got: ${fallbackMsg}`);
   assert.equal(fallbackMsg.includes('--dir'), false, `did not expect --dir in fallback message: ${fallbackMsg}`);
 
-  // 4. KITTO_CONTEXT_REDLINE_TOKENS positive integer override and invalid-value fallback
+  // 4. KITTO_CONTEXT_REDLINE_TOKENS positive integer override, exact threshold formatting, and invalid-value fallback
   const midTokens = join(dir, 'mid-tokens.jsonl');
-  writeFileSync(midTokens, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 30_000, cache_read_tokens: 90_000 })}\n`);
+  writeFileSync(
+    midTokens,
+    `${JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-09T01:09:11Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 30_000,
+      cache_read_tokens: 90_000,
+      output_tokens: 200,
+    })}\n`,
+  );
 
   process.env.KITTO_CONTEXT_REDLINE_TOKENS = '100000';
   const lowThreshold = evaluatePreInvocation({ conversationId: 'conv-low', transcriptPath: midTokens }, { statePath });
-  const lowMsg = lowThreshold.injectSteps?.[0]?.systemMessage.systemMessage ?? '';
-  assert.match(lowMsg, /100K soft redline/);
+  assert.match(lowThreshold.injectSteps?.[0]?.systemMessage.systemMessage ?? '', /100K soft redline/);
+
+  process.env.KITTO_CONTEXT_REDLINE_TOKENS = '1500';
+  const halfKThreshold = evaluatePreInvocation({ conversationId: 'conv-1500', transcriptPath: midTokens }, { statePath });
+  assert.match(halfKThreshold.injectSteps?.[0]?.systemMessage.systemMessage ?? '', /1\.5K soft redline/);
+
+  process.env.KITTO_CONTEXT_REDLINE_TOKENS = '1250';
+  const exactThreshold = evaluatePreInvocation({ conversationId: 'conv-1250', transcriptPath: midTokens }, { statePath });
+  assert.match(exactThreshold.injectSteps?.[0]?.systemMessage.systemMessage ?? '', /1250 soft redline/);
 
   process.env.KITTO_CONTEXT_REDLINE_TOKENS = '300000';
-  assert.deepEqual(evaluatePreInvocation({ conversationId: 'conv-high', transcriptPath: withWorkspace }, { statePath }), {});
+  assert.deepEqual(evaluatePreInvocation({ conversationId: 'conv-high', transcriptPath: realTranscript }, { statePath }), {});
 
   for (const bad of ['0', '-5000', 'abc', '100.5', '', '  ', '100k']) {
     process.env.KITTO_CONTEXT_REDLINE_TOKENS = bad;
@@ -193,7 +231,7 @@ test('PreInvocation hook extracts Active Workspaces cwd into --dir, falls back c
     );
   }
   process.env.KITTO_CONTEXT_REDLINE_TOKENS = '-1';
-  const defaultFallback = evaluatePreInvocation({ conversationId: 'conv-bad-above', transcriptPath: noWorkspace }, { statePath });
+  const defaultFallback = evaluatePreInvocation({ conversationId: 'conv-bad-above', transcriptPath: realTranscript }, { statePath });
   assert.match(defaultFallback.injectSteps?.[0]?.systemMessage.systemMessage ?? '', /200K soft redline/);
 });
 

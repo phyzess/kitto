@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
+import { literalSecretsIn } from '../lib/mcp-credentials.ts';
 import {
   applyMemoryInit,
   applyMemoryResolve,
@@ -24,6 +25,8 @@ import {
 } from '../lib/memory-sync.ts';
 import { sameLocation } from '../lib/paths.ts';
 import { CURRENT_SCHEMA } from '../lib/state-schema.ts';
+import { detectSecret as handoffDetectSecret } from '../skills/context-budget/scripts/handoff.ts';
+import { detectSecret as hindsightDetectSecret, redactSecrets } from '../skills/hindsight/lib/secrets.ts';
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
 const HINDSIGHT_SCRIPT = join(REPO_ROOT, 'skills', 'hindsight', 'scripts', 'hindsight.ts');
@@ -186,12 +189,14 @@ test('mergeJsonlContents enforces monotonic lattice for redacted, archived tombs
   }
   assert.deepEqual(malformedRows, ['{broken-remote-json', '{broken-local-json']);
 
-  // Rule A: redacted strictly dominates despite newer local clock skew, keeping only latest redacted_at.
+  // Rule A: redacted strictly dominates despite newer local clock skew, keeping all distinct redacted lines.
   const secretRows = validRows.filter((row) => row.id === 'entry-secret');
-  assert.equal(secretRows.length, 1);
-  assert.equal(secretRows[0].redacted, true);
-  assert.equal(secretRows[0].redacted_at, '2026-01-06T00:00:00Z');
-  assert.equal(secretRows[0].insight, '[REDACTED]');
+  assert.equal(secretRows.length, 2);
+  assert.deepEqual(
+    secretRows.map((row) => row.redacted_at),
+    ['2026-01-05T00:00:00Z', '2026-01-06T00:00:00Z'],
+  );
+  assert.ok(secretRows.every((row) => row.redacted === true && row.insight === '[REDACTED]'));
   assert.equal(report.content.includes('sensitive plaintext'), false);
 
   // Rule B: archived tombstones preserved after base entries (including equal-timestamp ties).
@@ -663,4 +668,213 @@ test('applyMemoryResolve acquires home lock and summarizeMemoryVault reports sta
   const resolved = await applyMemoryResolve(resolvePlan);
   assert.equal(resolved.remaining.length, 0);
   assert.equal(readFileSync(join(vault, 'notes.md'), 'utf8'), 'remote\n');
+});
+
+test('mergeJsonlContents drops id-less legacy v1 plaintext when redacted and preserves distinct redacted metadata lines', (t: TestContext) => {
+  const { linkBase, env } = makeSandbox(t);
+  const vault = join(linkBase, 'v1-vault');
+  const globalDir = join(vault, 'global');
+  mkdirSync(globalDir, { recursive: true });
+  const globalFile = join(globalDir, 'insights.jsonl');
+
+  // Legacy v1 record has no literal id field; hindsight derives v1-<sha16> from canonical minus id/host/scope.
+  const plaintextV1Obj = {
+    timestamp: '2025-11-01T00:00:00.000Z',
+    context: 'legacy auth note',
+    insight: 'password is hunter2',
+    tags: ['legacy'],
+    file_paths: [],
+  };
+  const plaintextV1 = `${JSON.stringify(plaintextV1Obj)}\n`;
+  writeFileSync(globalFile, plaintextV1);
+
+  const recalled = spawnSync(process.execPath, [HINDSIGHT_SCRIPT, 'recall', '--scope', 'global', '--vault', vault, '--json'], {
+    env,
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  assert.equal(recalled.status, 0, recalled.stderr);
+  const v1Id = (JSON.parse(recalled.stdout) as Array<{ id: string }>)[0].id;
+  assert.match(v1Id, /^v1-[0-9a-f]{16}$/);
+
+  const redactRes = spawnSync(
+    process.execPath,
+    [HINDSIGHT_SCRIPT, 'redact', v1Id, '--scope', 'global', '--reason', 'scrub v1 secret', '--vault', vault, '--json'],
+    { env, encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(redactRes.status, 0, redactRes.stderr);
+  const redactedV1 = readFileSync(globalFile, 'utf8');
+  assert.equal(redactedV1.includes('hunter2'), false);
+
+  // Merging redacted v1 with peer's id-less plaintext v1 (in both directions) must NEVER resurrect plaintext.
+  const mergedForward = mergeJsonlContents(redactedV1, plaintextV1);
+  const mergedReverse = mergeJsonlContents(plaintextV1, redactedV1);
+  assert.equal(mergedForward.includes('hunter2'), false, `plaintext resurrected (forward): ${mergedForward}`);
+  assert.equal(mergedReverse.includes('hunter2'), false, `plaintext resurrected (reverse): ${mergedReverse}`);
+  const mergedRows = mergedForward
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(mergedRows.length, 1);
+  assert.equal(mergedRows[0].id, v1Id);
+  assert.equal(mergedRows[0].redacted, true);
+
+  // Feeding merged output back to hindsight.ts confirms plaintext does not reappear when folding.
+  writeFileSync(globalFile, mergedForward);
+  const afterMerge = spawnSync(
+    process.execPath,
+    [HINDSIGHT_SCRIPT, 'recall', '--scope', 'global', '--include-archived', '--vault', vault, '--json'],
+    { env, encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(afterMerge.status, 0, afterMerge.stderr);
+  assert.equal(afterMerge.stdout.includes('hunter2'), false);
+  const foldedV1 = (JSON.parse(afterMerge.stdout) as Array<Record<string, unknown>>)[0];
+  assert.equal(foldedV1.insight, '[REDACTED]');
+
+  // Multiple distinct redacted lines for one id preserve supersedes, promoted_to, and no_restore_superseded.
+  const predecessor = {
+    id: 'entry-pred',
+    timestamp: '2026-01-01T00:00:00.000Z',
+    host: 'agy',
+    scope: 'global',
+    context: 'old rule',
+    insight: 'should remain suppressed',
+    tags: [],
+    file_paths: [],
+  };
+  const redactedBase = {
+    id: 'entry-succ',
+    timestamp: '2026-01-02T00:00:00.000Z',
+    host: 'agy',
+    scope: 'global',
+    context: '[REDACTED]',
+    insight: '[REDACTED]',
+    tags: [],
+    file_paths: [],
+    supersedes: 'entry-pred',
+    archived: true,
+    redacted: true,
+    redacted_at: '2026-01-04T00:00:00.000Z',
+  };
+  const redactedTombstone = {
+    id: 'entry-succ',
+    timestamp: '2026-01-03T00:00:00.000Z',
+    host: 'agy',
+    scope: 'global',
+    context: '[REDACTED]',
+    insight: '[REDACTED]',
+    tags: [],
+    file_paths: [],
+    promoted_to: 'docs/adr/042.md',
+    no_restore_superseded: true,
+    archived: true,
+    redacted: true,
+    redacted_at: '2026-01-04T00:00:00.000Z',
+  };
+  const peerPlaintextSucc = {
+    id: 'entry-succ',
+    timestamp: '2026-01-02T00:00:00.000Z',
+    host: 'agy',
+    scope: 'global',
+    context: 'leaked',
+    insight: 'plaintext-succ-secret',
+    tags: [],
+    file_paths: [],
+    supersedes: 'entry-pred',
+  };
+  const mergedRedacted = mergeJsonlContents(
+    [JSON.stringify(predecessor), JSON.stringify(redactedBase), JSON.stringify(redactedTombstone)].join('\n') + '\n',
+    [JSON.stringify(predecessor), JSON.stringify(peerPlaintextSucc)].join('\n') + '\n',
+  );
+  assert.equal(mergedRedacted.includes('plaintext-succ-secret'), false);
+  const succRows = mergedRedacted
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((row) => row.id === 'entry-succ');
+  assert.equal(succRows.length, 2);
+  assert.equal(
+    succRows.some((row) => row.supersedes === 'entry-pred'),
+    true,
+  );
+  assert.equal(
+    succRows.some((row) => row.promoted_to === 'docs/adr/042.md' && row.no_restore_superseded === true),
+    true,
+  );
+
+  // Hindsight recall must keep entry-pred suppressed after folding both redacted lines.
+  writeFileSync(globalFile, mergedRedacted);
+  const activeAfter = spawnSync(process.execPath, [HINDSIGHT_SCRIPT, 'recall', '--scope', 'global', '--vault', vault, '--json'], {
+    env,
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  assert.equal(activeAfter.status, 0, activeAfter.stderr);
+  assert.deepEqual(JSON.parse(activeAfter.stdout), []);
+});
+
+test('secret scanners maintain parity across mcp-credentials, memory-sync, hindsight, and handoff', () => {
+  const fullPemBody = 'MIIEowIBAAKCAQEA0123456789abcdefABCDEF\nZXhhbXBsZS1wcml2YXRlLWtleS1ib2R5';
+  const fullPem = `prefix\n-----BEGIN RSA PRIVATE KEY-----\n${fullPemBody}\n-----END RSA PRIVATE KEY-----\nsuffix`;
+  const truncatedPem = `prefix\n-----BEGIN OPENSSH PRIVATE KEY-----\n${fullPemBody}`;
+
+  const literalTruePositives: Array<[string, string]> = [
+    ['openai-style key', 'OPENAI_API_KEY=sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz'],
+    ['GitHub token', 'ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456'],
+    ['GitHub fine-grained token', 'github_pat_11AAAAAA00000000000000_BBBBBBBBBBBBBB'],
+    ['Slack token', 'xoxb-1234567890-abcdef123456'],
+    ['AWS access key', 'AKIAIOSFODNN7EXAMPLE'],
+    ['JWT', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'],
+    ['private key', fullPem],
+  ];
+
+  for (const [label, sample] of literalTruePositives) {
+    assert.equal(literalSecretsIn(sample)[0]?.label, label, `mcp-credentials missed ${label}`);
+    assert.equal(hindsightDetectSecret(sample), label, `hindsight secrets missed ${label}`);
+    assert.equal(handoffDetectSecret(sample), label, `handoff missed ${label}`);
+    assert.throws(
+      () => assertNoSecretsInText('global/insights.jsonl', `${JSON.stringify({ id: 'p', insight: sample })}\n`),
+      /Refusing to sync memory vault/,
+      `memory-sync missed ${label}`,
+    );
+  }
+
+  // URL with embedded password is blocked across memory scanners (mcp-credentials handles URLs via urlCredentialReason).
+  const urlWithPassword = 'git clone https://user:pass@github.com/org/private.git';
+  assert.equal(hindsightDetectSecret(urlWithPassword), 'URL with embedded credentials');
+  assert.equal(handoffDetectSecret(urlWithPassword), 'URL with embedded credentials');
+  assert.throws(
+    () => assertNoSecretsInText('global/insights.jsonl', `${JSON.stringify({ id: 'u', insight: urlWithPassword })}\n`),
+    /Refusing to sync memory vault/,
+  );
+
+  // Full PEM block redaction removes the entire base64 body (both closed and truncated PEM blocks).
+  const redactedFullPem = redactSecrets(fullPem);
+  assert.equal(redactedFullPem, 'prefix\n[SECRET_REDACTED:private key]\nsuffix');
+  assert.equal(redactedFullPem.includes('MIIEowIBAAKCAQEA'), false);
+  assert.equal(redactedFullPem.includes('ZXhhbXBsZS1wcml2YXRlLWtleS1ib2R5'), false);
+  const redactedTruncPem = redactSecrets(truncatedPem);
+  assert.equal(redactedTruncPem, 'prefix\n[SECRET_REDACTED:private key]');
+  assert.equal(redactedTruncPem.includes('MIIEowIBAAKCAQEA'), false);
+
+  // False-positive guards must pass all scanners cleanly.
+  const safeSamples = [
+    'branch feat/task-model-routing-v2',
+    'package flask-sqlalchemy-integration',
+    'disk-cache-eviction-policy-v2',
+    'risk-mitigation-checklist-v1',
+    'mask-sensitive-output-helper',
+    'ssh://git@github.com/org/repo.git',
+    'https://example.com?token=docs&key=example',
+  ];
+  for (const sample of safeSamples) {
+    assert.deepEqual(literalSecretsIn(sample), [], `mcp-credentials false positive on ${sample}`);
+    assert.equal(hindsightDetectSecret(sample), null, `hindsight false positive on ${sample}`);
+    assert.equal(handoffDetectSecret(sample), null, `handoff false positive on ${sample}`);
+    assert.equal(redactSecrets(sample), sample, `redactSecrets altered safe text: ${sample}`);
+    assert.doesNotThrow(
+      () => assertNoSecretsInText('global/insights.jsonl', `${JSON.stringify({ id: 'ok', insight: sample })}\n`),
+      `memory-sync false positive on ${sample}`,
+    );
+  }
 });

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   chmodSync,
@@ -661,11 +662,12 @@ test('pre-write secret gate blocks all high-confidence secrets without false pos
   assert.equal(fileReject.status, 2);
   assert.equal(existsSync(projectFile(box)), false);
 
-  // Zero false positives on prose query parameters or ${VAR} placeholders
+  // Zero false positives on prose query parameters, ${VAR} placeholders, words ending in sk-, or ssh://git@ URLs
   const proseSafe = [
     'Document query params like https://api.example.com/v1?key=docs&token=example&auth=none',
     'Use ${OPENAI_API_KEY} and ${GITHUB_TOKEN} placeholders instead of literal secrets',
     'Set ?token=placeholder or #sig=demo in unit tests',
+    'Work on branch feat/task-model-routing-v2 with flask-sqlalchemy-integration and ssh://git@github.com/org/repo.git',
   ];
   for (const text of proseSafe) {
     assert.equal(detectSecret(text), null);
@@ -676,7 +678,7 @@ test('pre-write secret gate blocks all high-confidence secrets without false pos
     '--context',
     proseSafe[0],
     '--insight',
-    proseSafe[1],
+    proseSafe[3],
     '--tags',
     'docs,auth',
     '--dir',
@@ -684,6 +686,7 @@ test('pre-write secret gate blocks all high-confidence secrets without false pos
     '--json',
   ]);
   assert.equal(okEntry.context, proseSafe[0]);
+  assert.equal(okEntry.insight, proseSafe[3]);
 });
 
 test('v2.1 schema (priority, provenance), host auto-detection, KITTO_MEMORY_DIR alias, and redact remote reminder', (t) => {
@@ -792,9 +795,11 @@ test('v2.1 schema (priority, provenance), host auto-detection, KITTO_MEMORY_DIR 
   assert.match(redactRemote.stderr, /rotate|history/u);
 });
 
-test('withDirLock manages owner.json, recovers stale dead-PID/expired locks, and times out on live locks', (t) => {
+test('withDirLock manages owner.json, recovers stale locks without listener leaks, and stores vault lock under kittoHome', (t) => {
   const box = sandbox(t);
   const lockDir = join(box.root, '.locks', 'unit.lock');
+  const sigintBefore = process.listenerCount('SIGINT');
+  const sigtermBefore = process.listenerCount('SIGTERM');
 
   const value = withDirLock(lockDir, () => {
     assert.equal(existsSync(lockDir), true);
@@ -805,8 +810,10 @@ test('withDirLock manages owner.json, recovers stale dead-PID/expired locks, and
   });
   assert.equal(value, 42);
   assert.equal(existsSync(lockDir), false);
+  assert.equal(process.listenerCount('SIGINT'), sigintBefore);
+  assert.equal(process.listenerCount('SIGTERM'), sigtermBefore);
 
-  // Cleans up lock when callback throws
+  // Cleans up lock and signal handlers when callback throws
   assert.throws(
     () =>
       withDirLock(lockDir, () => {
@@ -815,6 +822,8 @@ test('withDirLock manages owner.json, recovers stale dead-PID/expired locks, and
     /boom/u,
   );
   assert.equal(existsSync(lockDir), false);
+  assert.equal(process.listenerCount('SIGINT'), sigintBefore);
+  assert.equal(process.listenerCount('SIGTERM'), sigtermBefore);
 
   // Recovers stale lock with dead PID
   const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { encoding: 'utf8' });
@@ -826,6 +835,8 @@ test('withDirLock manages owner.json, recovers stale dead-PID/expired locks, and
     'recovered-dead-pid',
   );
   assert.equal(existsSync(lockDir), false);
+  assert.equal(process.listenerCount('SIGINT'), sigintBefore);
+  assert.equal(process.listenerCount('SIGTERM'), sigtermBefore);
 
   // Recovers stale lock older than staleMs even with live PID
   mkdirSync(lockDir, { recursive: true });
@@ -835,22 +846,49 @@ test('withDirLock manages owner.json, recovers stale dead-PID/expired locks, and
     'recovered-expired',
   );
 
-  // Times out when held by a live PID with fresh timestamp
+  // Times out when held by a live PID with fresh timestamp (and does not leak signal listeners)
   mkdirSync(lockDir, { recursive: true });
   writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
   assert.throws(
     () => withDirLock(lockDir, () => 'never', { timeoutMs: 60, staleMs: 30_000, initialBackoffMs: 10 }),
     /timed out waiting for lock/u,
   );
+  assert.equal(process.listenerCount('SIGINT'), sigintBefore);
+  assert.equal(process.listenerCount('SIGTERM'), sigtermBefore);
   rmSync(lockDir, { recursive: true, force: true });
 
-  // CLI write command recovers stale vault lock and cleans up afterwards
+  // Respects active reclaim guard held by another live waiter instead of clobbering the lock
+  const guardDir = `${lockDir}.reclaim`;
+  mkdirSync(lockDir, { recursive: true });
+  writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: deadPid, createdAt: new Date().toISOString() }));
+  mkdirSync(guardDir, { recursive: true });
+  writeFileSync(join(guardDir, 'owner.json'), JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+  assert.throws(
+    () => withDirLock(lockDir, () => 'never-while-guarded', { timeoutMs: 60, staleMs: 30_000, initialBackoffMs: 10 }),
+    /timed out waiting for lock/u,
+  );
+  assert.equal(existsSync(lockDir), true);
+  rmSync(guardDir, { recursive: true, force: true });
+  rmSync(lockDir, { recursive: true, force: true });
+
+  // CLI write command stores vault lock under $KITTO_HOME/locks/hindsight-<vaultHash>.lock (never inside <vault>/.locks)
   initGitRepo(box.repo, box.env);
-  const vaultLock = join(box.vault, '.locks', 'hindsight.lock');
-  mkdirSync(vaultLock, { recursive: true });
-  writeFileSync(join(vaultLock, 'owner.json'), JSON.stringify({ pid: deadPid, createdAt: new Date().toISOString() }));
+  const vaultHash = createHash('sha256').update(realpathSync(box.vault)).digest('hex').slice(0, 16);
+  const externalLock = join(box.kittoHome, 'locks', `hindsight-${vaultHash}.lock`);
+  mkdirSync(externalLock, { recursive: true });
+  writeFileSync(join(externalLock, 'owner.json'), JSON.stringify({ pid: deadPid, createdAt: new Date().toISOString() }));
   runJson<Entry>(box, ['add', '--context', 'locked', '--insight', 'recovered', '--dir', box.repo, '--json']);
-  assert.equal(existsSync(vaultLock), false);
+  assert.equal(existsSync(externalLock), false);
+  assert.equal(existsSync(join(box.vault, '.locks')), false);
+
+  // Symlinked vault path maps to the exact same canonical lock path
+  const vaultLink = join(box.root, 'vault-link');
+  symlinkSync(box.vault, vaultLink);
+  mkdirSync(externalLock, { recursive: true });
+  writeFileSync(join(externalLock, 'owner.json'), JSON.stringify({ pid: deadPid, createdAt: new Date().toISOString() }));
+  runJson<Entry>(box, ['add', '--context', 'symlink-locked', '--insight', 'recovered', '--dir', box.repo, '--vault', vaultLink, '--json']);
+  assert.equal(existsSync(externalLock), false);
+  assert.equal(existsSync(join(box.vault, '.locks')), false);
 });
 
 test('refined supersedes archive contract: plain archive restores, --promoted-to and --no-restore-superseded keep suppressed', (t) => {
@@ -899,6 +937,14 @@ test('refined supersedes archive contract: plain archive restores, --promoted-to
   ]);
   assert.equal(noRestoreTomb.no_restore_superseded, true);
   assert.deepEqual(runJson<Entry[]>(box, ['recall', '--scope', 'project', '--dir', box.repo, '--json']), []);
+
+  // Case 4: redacting an entry archived with --no-restore-superseded preserves the flag so predecessor never resurrects
+  assert.equal(run(box, ['redact', c2.id, '--reason', 'scrub', '--dir', box.repo]).status, 0);
+  assert.deepEqual(runJson<Entry[]>(box, ['recall', '--scope', 'project', '--dir', box.repo, '--json']), []);
+  const redactedC2 = runJson<Entry>(box, ['get', c2.id, '--include-archived', '--dir', box.repo, '--json']);
+  assert.equal(redactedC2.redacted, true);
+  assert.equal(redactedC2.no_restore_superseded, true);
+  assert.equal(redactedC2.supersedes, c1.id);
 });
 
 test('stratified quota recall, compact format truncation/cap, get <id>, omitted-count notice, and episodic anchor', (t) => {
@@ -1014,6 +1060,23 @@ test('stratified quota recall, compact format truncation/cap, get <id>, omitted-
   assert.deepEqual(gotPrefix, longEntry);
   assert.equal(run(compactBox, ['get', id8.slice(0, 7), '--dir', compactBox.repo]).status, 2);
   assert.equal(run(compactBox, ['get', 'deadbeef9999', '--dir', compactBox.repo]).status, 1);
+
+  // get filters archived entries by default and includes them only with --include-archived
+  const archivedTarget = runJson<Entry>(compactBox, [
+    'add',
+    '--context',
+    'archivable',
+    '--insight',
+    'hide from default get',
+    '--dir',
+    compactBox.repo,
+    '--json',
+  ]);
+  assert.equal(run(compactBox, ['archive', archivedTarget.id, '--dir', compactBox.repo]).status, 0);
+  assert.equal(run(compactBox, ['get', archivedTarget.id, '--dir', compactBox.repo]).status, 1);
+  const gotArchived = runJson<Entry>(compactBox, ['get', archivedTarget.id, '--include-archived', '--dir', compactBox.repo, '--json']);
+  assert.equal(gotArchived.id, archivedTarget.id);
+  assert.equal(gotArchived.archived, true);
 
   // Ambiguous prefix detection
   const ambigA = { ...longEntry, id: 'aaaa1111-0000-4000-8000-000000000001' };

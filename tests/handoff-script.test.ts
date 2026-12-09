@@ -380,4 +380,18 @@ test('handoff blocks literal secrets before writing --vault or --out while allow
   ]);
   assert.equal(proseVault.status, 0, proseVault.stderr);
   assert.match(proseVault.stdout, /^Wrote /);
+
+  // Branch names containing sk- inside words and bare-username SSH URLs must not trigger false positives
+  git(f.repo, ['checkout', '-b', 'feat/task-model-routing-v2']);
+  const safeBranchVault = f.run([
+    '--dir',
+    f.repo,
+    '--goal',
+    'integrate flask-sqlalchemy-integration from ssh://git@github.com/org/repo.git',
+    '--vault',
+    '--vault-dir',
+    vaultDir,
+  ]);
+  assert.equal(safeBranchVault.status, 0, safeBranchVault.stderr);
+  assert.match(safeBranchVault.stdout.trim(), /feat-task-model-routing-v2\.md$/);
 });
