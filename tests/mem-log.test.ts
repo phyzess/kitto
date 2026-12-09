@@ -21,6 +21,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
 import { detectSelfSearchPlaceholder, truncateEpisodeSummary } from '../skills/hindsight/lib/host-parsers.ts';
+import {
+  applyMicroSkillOps,
+  buildDistillPrompt,
+  jaccardSimilarity,
+  pairFlawedWithGrounded,
+  renderMicroSkills,
+  tokenizeForJaccard,
+  validateMicroSkills,
+} from '../skills/hindsight/lib/micro-skills.ts';
+import type { RecallTrace } from '../skills/hindsight/lib/micro-skills.ts';
 import { resolveProjectKey } from '../skills/hindsight/lib/project-key.ts';
 import { detectSecret, redactSecrets } from '../skills/hindsight/lib/secrets.ts';
 
@@ -1797,4 +1807,447 @@ test('keeps episodic store physically separate from Git vault and serializes con
   const gitStatus = spawnSync('git', ['status', '--porcelain'], { cwd: vaultDir, encoding: 'utf8' });
   assert.equal(gitStatus.status, 0);
   assert.equal(gitStatus.stdout.trim(), '', 'episodic ingest must never touch the Git vault');
+});
+
+test('validateMicroSkills enforces <=12 rules, arrow format, <=80 Unicode code points, zero secrets, and no duplicates', () => {
+  // Valid file with comments, blank lines, CJK, and emoji totaling exactly 80 code points
+  const exact80 = `${'🔥'.repeat(73)} → run`; // 73 + 6 = 79; add 1 more char -> 80 code points
+  const rule80 = `${exact80}!`;
+  assert.equal([...rule80].length, 80);
+  assert.ok(rule80.length > 80, 'surrogate pairs have UTF-16 length > 80 while code-point length == 80');
+
+  const validMd = [
+    '# Project Micro-Skills',
+    '',
+    '# Comment line',
+    `- ${rule80}`,
+    '- search truncated=true → narrow --since or run stats first',
+    '- 中英文查询无命中 → 用正则 | 组合中英同义词',
+    '- query mentions ?key=demo → safe prose query params allowed',
+  ].join('\n');
+  const okRes = validateMicroSkills(validMd);
+  assert.equal(okRes.ok, true, okRes.errors.join('; '));
+  assert.equal(okRes.rules.length, 4);
+  assert.deepEqual(okRes.errors, []);
+
+  // 12 rules pass; 13 rules fail
+  const twelveRules = Array.from({ length: 12 }, (_, idx) => `- trigger ${idx + 1} → action ${idx + 1}`).join('\n');
+  assert.equal(validateMicroSkills(twelveRules).ok, true);
+  const thirteenRules = Array.from({ length: 13 }, (_, idx) => `- trigger ${idx + 1} → action ${idx + 1}`).join('\n');
+  const res13 = validateMicroSkills(thirteenRules);
+  assert.equal(res13.ok, false);
+  assert.ok(res13.errors.some((e) => e.includes('13') && e.includes('12')));
+
+  // Format violations: missing arrow (ASCII ->), empty trigger, empty action, bare prose, indented sub-bullet
+  for (const [label, badMd] of [
+    ['ASCII arrow', '- search fails -> narrow range'],
+    ['bare prose bullet', '- always narrow search windows'],
+    ['empty trigger', '- → run stats first'],
+    ['empty action', '- search truncated →   '],
+    ['non-bullet line', 'trigger → action without bullet'],
+    ['indented bullet', '  - trigger → action'],
+  ] as const) {
+    const badRes = validateMicroSkills(badMd);
+    assert.equal(badRes.ok, false, `expected failure for ${label}`);
+    assert.ok(badRes.errors.length > 0, `expected concrete error for ${label}`);
+  }
+
+  // 81 Unicode code points rejected
+  const rule81 = `${rule80}x`;
+  assert.equal([...rule81].length, 81);
+  const overLen = validateMicroSkills(`- ${rule81}`);
+  assert.equal(overLen.ok, false);
+  assert.ok(overLen.errors.some((e) => e.includes('80')));
+
+  // Secret rejection (7 literal patterns + userinfo URL, in both rule and comment lines)
+  const secretSamples = [
+    '- token leak → use sk-proj-1234567890abcdef123456',
+    '- token leak → use ghp_1234567890abcdefghij1234567890',
+    '- token leak → use github_pat_1234567890abcdefghij_12345',
+    '- token leak → use xoxb-1234567890-abcdef1234',
+    '- token leak → use AKIAIOSFODNN7EXAMPLE',
+    '- jwt leak → eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+    '- pem → -----BEGIN RSA PRIVATE KEY-----',
+    '- url cred → https://alice:s3cr3t@git.example.com/repo',
+    '# comment with ghp_1234567890abcdefghij1234567890',
+  ];
+  for (const sample of secretSamples) {
+    const secRes = validateMicroSkills(sample);
+    assert.equal(secRes.ok, false, `expected secret rejection for: ${sample}`);
+    assert.ok(secRes.errors.some((e) => e.includes('secret')));
+  }
+
+  // Duplicate detection (case-insensitive & whitespace normalized)
+  const dupMd = ['- When Truncated → narrow --since', '- when  truncated→narrow   --since'].join('\n');
+  const dupRes = validateMicroSkills(dupMd);
+  assert.equal(dupRes.ok, false);
+  assert.ok(dupRes.errors.some((e) => e.includes('duplicate')));
+});
+
+test('applyMicroSkillOps enforces <=3 mutating ops, atomic re-validation, and 1-based ADD/EDIT/DELETE/NO_CHANGE', () => {
+  const initial = ['truncated search → narrow --since first', 'zero hits → retry with bilingual regex'];
+
+  // Up to 3 mutating ops (+ NO_CHANGE) succeed
+  const okBatch = applyMicroSkillOps(initial, [
+    { op: 'NO_CHANGE' },
+    { op: 'EDIT', index: 1, rule: 'truncated=true → narrow --since or run stats' },
+    { op: 'DELETE', index: 2 },
+    { op: 'ADD', rule: 'multi-hop conflict → read around-seq before answering' },
+  ]);
+  assert.equal(okBatch.ok, true, okBatch.errors.join('; '));
+  assert.equal(okBatch.appliedCount, 3);
+  assert.deepEqual(okBatch.rules, [
+    'truncated=true → narrow --since or run stats',
+    'multi-hop conflict → read around-seq before answering',
+  ]);
+
+  // >3 mutating ops rejected cleanly without mutating existing rules
+  const tooMany = applyMicroSkillOps(initial, [
+    { op: 'ADD', rule: 'a → b' },
+    { op: 'ADD', rule: 'c → d' },
+    { op: 'ADD', rule: 'e → f' },
+    { op: 'ADD', rule: 'g → h' },
+  ]);
+  assert.equal(tooMany.ok, false);
+  assert.equal(tooMany.appliedCount, 0);
+  assert.deepEqual(tooMany.rules, initial);
+  assert.ok(tooMany.errors.some((e) => e.includes('4') && e.includes('3')));
+
+  // Out-of-range index, duplicate resulting rule, >12 total rules, and multiline injection all fail atomically
+  assert.equal(applyMicroSkillOps(initial, [{ op: 'DELETE', index: 9 }]).ok, false);
+  assert.equal(applyMicroSkillOps(initial, [{ op: 'ADD', rule: 'ZERO HITS → retry with bilingual regex' }]).ok, false);
+  assert.equal(applyMicroSkillOps(initial, [{ op: 'ADD', rule: 'a → b\n- c → d' }]).ok, false);
+
+  const twelve = Array.from({ length: 12 }, (_, idx) => `t${idx + 1} → a${idx + 1}`);
+  assert.equal(applyMicroSkillOps(twelve, [{ op: 'ADD', rule: 't13 → a13' }]).ok, false);
+  // Deleting 1 and adding 1 keeps count at 12 -> valid
+  const swap12 = applyMicroSkillOps(twelve, [
+    { op: 'DELETE', index: 1 },
+    { op: 'ADD', rule: 't13 → a13' },
+  ]);
+  assert.equal(swap12.ok, true, swap12.errors.join('; '));
+  assert.equal(swap12.rules.length, 12);
+});
+
+test('pairFlawedWithGrounded pairs undistilled flawed traces by alphanumeric/CJK Jaccard similarity and builds distill prompt', () => {
+  assert.deepEqual([...tokenizeForJaccard('memory-sync 路径配置')].sort(), ['memory', 'sync', '配', '置', '径', '路'].sort());
+  assert.ok(jaccardSimilarity('vault sync merge 规则', 'vault sync 规则冲突') > jaccardSimilarity('vault sync merge 规则', 'vitest env'));
+
+  const traces: RecallTrace[] = [
+    {
+      id: 'g1',
+      timestamp: '2026-12-01T10:00:00Z',
+      query: 'vitest isolate env cleanup bug',
+      commands: ['mem-log.ts search vitest'],
+      tool_calls: 1,
+      truncated: false,
+      verdict: 'grounded',
+    },
+    {
+      id: 'g2',
+      timestamp: '2026-12-02T10:00:00Z',
+      query: 'memory-sync vault 合并冲突策略',
+      commands: ['mem-log.ts search "memory-sync|合并"'],
+      tool_calls: 2,
+      truncated: false,
+      verdict: 'grounded',
+    },
+    {
+      id: 'f1',
+      timestamp: '2026-12-03T10:00:00Z',
+      query: 'memory-sync 合并规则在哪里',
+      commands: ['mem-log.ts search merge'],
+      tool_calls: 1,
+      truncated: true,
+      verdict: 'flawed',
+      symptom: 'unhandled_truncation',
+    },
+    {
+      id: 'f-distilled',
+      timestamp: '2026-12-04T10:00:00Z',
+      query: 'already distilled flaw',
+      commands: [],
+      tool_calls: 0,
+      truncated: false,
+      verdict: 'flawed',
+      distilled: true,
+    },
+  ];
+
+  const pairs = pairFlawedWithGrounded(traces);
+  assert.equal(pairs.length, 1, 'already-distilled flawed traces must be excluded');
+  assert.equal(pairs[0].flawed.id, 'f1');
+  assert.equal(pairs[0].grounded?.id, 'g2');
+  assert.equal(pairs[0].similarity, Number((4 / 14).toFixed(4)));
+
+  // When no grounded traces exist, grounded is null
+  const noGrounded = pairFlawedWithGrounded([traces[2]]);
+  assert.equal(noGrounded.length, 1);
+  assert.equal(noGrounded[0].grounded, null);
+  assert.equal(noGrounded[0].similarity, 0);
+
+  const prompt = buildDistillPrompt('proj-demo', ['rule one → act one'], pairs);
+  assert.ok(prompt.includes('1. rule one → act one'));
+  assert.ok(prompt.includes('recommended batch threshold: 4'));
+  assert.ok(prompt.includes('at most 3 atomic JSON operations'));
+  assert.ok(prompt.includes('micro-skills apply'));
+});
+
+test('mem-log.ts Phase 3 CLI: trace-record redaction & permissions, read-only distill-prompt/validate, atomic apply & domain isolation', (t: TestContext) => {
+  const base = makeTempDir(t, 'kitto-memlog-phase3-');
+  const kittoHome = join(base, 'kitto-home');
+  const episodicDir = join(kittoHome, 'episodic');
+  const vaultDir = join(base, 'vault');
+  const projectDir = join(base, 'repo');
+  const home = join(base, 'home');
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(vaultDir, { recursive: true });
+  mkdirSync(home, { recursive: true });
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    KITTO_HOME: kittoHome,
+    KITTO_VAULT_DIR: vaultDir,
+  };
+  delete env.KITTO_EPISODIC_DIR;
+  delete env.KITTO_MEMORY_DIR;
+
+  const projectKey = resolveProjectKey(projectDir);
+  const tracesPath = join(episodicDir, 'projects', projectKey, 'recall-traces.jsonl');
+  const microSkillsPath = join(vaultDir, 'projects', projectKey, 'micro-skills.md');
+
+  // 1. Read-only micro-skills validate on missing project default exits 0 and writes nothing
+  const preSnapVault = snapshotTree(vaultDir);
+  const preSnapHome = snapshotTree(kittoHome);
+  const valMissingDefault = runMemLog(['micro-skills', 'validate', '--dir', projectDir, '--vault', vaultDir, '--json'], { env });
+  assert.equal(valMissingDefault.status, 0, valMissingDefault.stderr);
+  const valMissingPayload = JSON.parse(valMissingDefault.stdout);
+  assert.deepEqual(valMissingPayload, {
+    ok: true,
+    exists: false,
+    file: microSkillsPath,
+    projectKey,
+    rules: [],
+    errors: [],
+  });
+  assert.deepEqual(snapshotTree(vaultDir), preSnapVault);
+  assert.deepEqual(snapshotTree(kittoHome), preSnapHome);
+
+  // Missing explicit --file exits 2
+  const missingExplicit = join(base, 'does-not-exist.md');
+  const valMissingExplicit = runMemLog(['micro-skills', 'validate', '--file', missingExplicit, '--json'], { env });
+  assert.equal(valMissingExplicit.status, 2);
+  assert.equal(JSON.parse(valMissingExplicit.stdout).ok, false);
+
+  // 2. trace-record writes redacted local JSONL (0600 file, 0700 dirs) outside Git Vault
+  const recFlawed = runMemLog(
+    [
+      'trace-record',
+      '--query',
+      'find sync key sk-proj-1234567890abcdef123456 in vault',
+      '--verdict',
+      'flawed',
+      '--cmd',
+      'mem-log.ts search "vault|sync"',
+      '--cmd',
+      'curl https://alice:s3cr3t@git.example.com/repo',
+      '--truncated',
+      '--symptom',
+      'unhandled_truncation',
+      '--note',
+      'leaked ghp_1234567890abcdefghij1234567890 in note',
+      '--dir',
+      projectDir,
+      '--json',
+    ],
+    { env },
+  );
+  assert.equal(recFlawed.status, 0, recFlawed.stderr);
+  const recFlawedPayload = JSON.parse(recFlawed.stdout);
+  assert.equal(recFlawedPayload.projectKey, projectKey);
+  assert.equal(recFlawedPayload.file, tracesPath);
+  assert.equal(recFlawedPayload.trace.tool_calls, 2);
+  assert.equal(recFlawedPayload.trace.truncated, true);
+  assert.equal(recFlawedPayload.trace.verdict, 'flawed');
+  assert.equal(recFlawedPayload.trace.symptom, 'unhandled_truncation');
+  assert.equal(detectSecret(recFlawedPayload.trace.query), null);
+  assert.ok(recFlawedPayload.trace.query.includes('[SECRET_REDACTED:openai-style key]'));
+  assert.equal(detectSecret(recFlawedPayload.trace.commands.join(' ')), null);
+  assert.equal(detectSecret(recFlawedPayload.trace.note), null);
+  assert.equal(existsSync(tracesPath), true);
+  assert.equal(statSync(tracesPath).mode & 0o777, 0o600);
+  assert.equal(statSync(join(episodicDir, 'projects', projectKey)).mode & 0o777, 0o700);
+  assert.deepEqual(snapshotTree(vaultDir), preSnapVault, 'trace-record must never touch the Git Vault');
+
+  // Record a grounded trace using --commands JSON array and explicit --tool-calls
+  const recGrounded = runMemLog(
+    [
+      'trace-record',
+      '--query',
+      'find sync rules in vault logs',
+      '--verdict',
+      'grounded',
+      '--commands',
+      JSON.stringify(['mem-log.ts stats "vault|sync"', 'mem-log.ts read --around-seq 12']),
+      '--tool-calls',
+      '3',
+      '--dir',
+      projectDir,
+      '--json',
+    ],
+    { env },
+  );
+  assert.equal(recGrounded.status, 0, recGrounded.stderr);
+  assert.equal(JSON.parse(recGrounded.stdout).trace.tool_calls, 3);
+
+  // 3. Read-only search/stats/distill-prompt/validate perform zero writes and create no locks
+  const snapEpisodicBeforeRead = snapshotTree(episodicDir);
+  const snapVaultBeforeRead = snapshotTree(vaultDir);
+  const searchRes = runMemLog(['search', 'vault', '--dir', projectDir, '--home', home, '--episodic-dir', episodicDir], { env });
+  assert.equal(searchRes.status, 0, searchRes.stderr);
+  const distillRes = runMemLog(['distill-prompt', '--dir', projectDir, '--vault', vaultDir, '--json'], { env });
+  assert.equal(distillRes.status, 0, distillRes.stderr);
+  const distillPayload = JSON.parse(distillRes.stdout);
+  assert.equal(distillPayload.undistilledFlawedCount, 1);
+  assert.equal(distillPayload.recommendedThreshold, 4);
+  assert.equal(distillPayload.ready, true);
+  assert.equal(distillPayload.pairs.length, 1);
+  assert.equal(distillPayload.pairs[0].grounded.verdict, 'grounded');
+  assert.ok(distillPayload.pairs[0].similarity > 0);
+  assert.ok(distillPayload.prompt.includes('micro-skills apply'));
+
+  // --min-flawed threshold gating
+  const distillGated = runMemLog(['distill-prompt', '--dir', projectDir, '--vault', vaultDir, '--min-flawed', '4', '--json'], { env });
+  assert.equal(distillGated.status, 0, distillGated.stderr);
+  assert.equal(JSON.parse(distillGated.stdout).ready, false);
+
+  assert.deepEqual(snapshotTree(episodicDir), snapEpisodicBeforeRead, 'read-only commands must not write episodic dir or locks');
+  assert.deepEqual(snapshotTree(vaultDir), snapVaultBeforeRead, 'read-only commands must not write vault dir');
+
+  // 4. Domain isolation: --global and --promote are explicitly refused with exit 2
+  for (const flag of ['--global', '--promote']) {
+    const refused = runMemLog(
+      ['micro-skills', 'apply', flag, '--ops', JSON.stringify([{ op: 'ADD', rule: 'a → b' }]), '--dir', projectDir, '--vault', vaultDir],
+      { env },
+    );
+    assert.equal(refused.status, 2, `expected exit 2 for ${flag}`);
+    assert.match(refused.stderr, /cannot be auto-promoted to global/u);
+    assert.equal(existsSync(join(vaultDir, 'global', 'micro-skills.md')), false);
+  }
+
+  // 5. Atomic micro-skills apply: failure writes nothing and does NOT mark traces distilled
+  const badOpsRes = runMemLog(
+    [
+      'micro-skills',
+      'apply',
+      '--ops',
+      JSON.stringify([
+        { op: 'ADD', rule: 'valid trigger → valid action' },
+        { op: 'ADD', rule: 'bad bare prose without arrow' },
+      ]),
+      '--mark-distilled',
+      '--dir',
+      projectDir,
+      '--vault',
+      vaultDir,
+      '--json',
+    ],
+    { env },
+  );
+  assert.equal(badOpsRes.status, 2);
+  assert.equal(existsSync(microSkillsPath), false, 'failed apply must not create micro-skills.md');
+  assert.equal(
+    JSON.parse(runMemLog(['distill-prompt', '--dir', projectDir, '--vault', vaultDir, '--json'], { env }).stdout).undistilledFlawedCount,
+    1,
+  );
+
+  // >3 mutating ops rejected cleanly
+  const tooManyRes = runMemLog(
+    [
+      'micro-skills',
+      'apply',
+      '--ops',
+      JSON.stringify([
+        { op: 'ADD', rule: 't1 → a1' },
+        { op: 'ADD', rule: 't2 → a2' },
+        { op: 'ADD', rule: 't3 → a3' },
+        { op: 'ADD', rule: 't4 → a4' },
+      ]),
+      '--dir',
+      projectDir,
+      '--vault',
+      vaultDir,
+    ],
+    { env },
+  );
+  assert.equal(tooManyRes.status, 2);
+  assert.equal(existsSync(microSkillsPath), false);
+
+  // 6. Successful apply via --ops-file + --mark-distilled writes 0600 file and keeps locks outside vault
+  const opsFilePath = join(base, 'ops.json');
+  writeFileSync(
+    opsFilePath,
+    JSON.stringify([
+      { op: 'ADD', rule: 'truncated=true → narrow --since or run stats first' },
+      { op: 'ADD', rule: 'zero hits → combine bilingual synonyms with |' },
+    ]),
+    'utf8',
+  );
+  const applyOk = runMemLog(
+    ['micro-skills', 'apply', '--ops-file', opsFilePath, '--mark-distilled', '--dir', projectDir, '--vault', vaultDir, '--json'],
+    { env },
+  );
+  assert.equal(applyOk.status, 0, applyOk.stderr);
+  const applyPayload = JSON.parse(applyOk.stdout);
+  assert.equal(applyPayload.ok, true);
+  assert.equal(applyPayload.appliedOps, 2);
+  assert.equal(applyPayload.ruleCount, 2);
+  assert.equal(applyPayload.markedDistilled, 1);
+  assert.equal(existsSync(microSkillsPath), true);
+  assert.equal(statSync(microSkillsPath).mode & 0o777, 0o600);
+  // Lock directory was created under $KITTO_HOME/locks, NEVER inside vault
+  assert.equal(existsSync(join(kittoHome, 'locks')), true);
+  assert.equal(existsSync(join(vaultDir, '.locks')), false);
+  assert.equal(existsSync(join(vaultDir, 'locks')), false);
+
+  // Validate now passes on the written file
+  const valOk = runMemLog(['micro-skills', 'validate', '--dir', projectDir, '--vault', vaultDir, '--json'], { env });
+  assert.equal(valOk.status, 0, valOk.stderr);
+  assert.equal(JSON.parse(valOk.stdout).rules.length, 2);
+
+  // Flawed trace is now marked distilled -> undistilledFlawedCount == 0
+  const afterDistill = JSON.parse(runMemLog(['distill-prompt', '--dir', projectDir, '--vault', vaultDir, '--json'], { env }).stdout);
+  assert.equal(afterDistill.undistilledFlawedCount, 0);
+  assert.equal(afterDistill.ready, false);
+
+  // 7. Subsequent invalid apply rolls back without altering existing micro-skills.md
+  const beforeInvalidContent = readFileSync(microSkillsPath, 'utf8');
+  const invalidSecretOp = runMemLog(
+    [
+      'micro-skills',
+      'apply',
+      '--ops',
+      JSON.stringify([{ op: 'EDIT', index: 1, rule: 'leak → use AKIAIOSFODNN7EXAMPLE' }]),
+      '--dir',
+      projectDir,
+      '--vault',
+      vaultDir,
+    ],
+    { env },
+  );
+  assert.equal(invalidSecretOp.status, 2);
+  assert.equal(
+    readFileSync(microSkillsPath, 'utf8'),
+    beforeInvalidContent,
+    'existing micro-skills.md must remain untouched on failed apply',
+  );
+
+  // 8. Validate rejects an invalid file explicitly with exit 2
+  const brokenFile = join(base, 'broken-micro-skills.md');
+  writeFileSync(brokenFile, `${renderMicroSkills(['valid → rule'])}\n- bare prose without arrow\n`, 'utf8');
+  const valBroken = runMemLog(['micro-skills', 'validate', '--file', brokenFile, '--json'], { env });
+  assert.equal(valBroken.status, 2);
+  assert.equal(JSON.parse(valBroken.stdout).ok, false);
+  assert.ok(JSON.parse(valBroken.stdout).errors.length > 0);
 });

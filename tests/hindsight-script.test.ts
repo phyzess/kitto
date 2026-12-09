@@ -78,6 +78,7 @@ function sandbox(t: TestContext): Sandbox {
   };
   delete env.KITTO_HOST;
   delete env.KITTO_MEMORY_DIR;
+  delete env.KITTO_EPISODIC_DIR;
   delete env.AGY_HOME;
   delete env.PI_SESSION_DIR;
   delete env.PI_CODING_AGENT_DIR;
@@ -1133,4 +1134,104 @@ test('stratified quota recall, compact format truncation/cap, get <id>, omitted-
     assert.equal(r.status, 2, args.join(' '));
     assert.match(r.stderr, /^hindsight:/u);
   }
+});
+
+test('recall exposes project micro-skills.md zero-body index and >=4 undistilled flawed trace reminder without crashing', (t) => {
+  const box = sandbox(t);
+  initGitRepo(box.repo, box.env, 'https://github.com/phyzess/kitto-layer-c.git');
+  const key = projectKeyFor(box);
+
+  runJson<Entry>(box, ['add', '--context', 'fast path baseline', '--insight', 'keep startup bounded', '--dir', box.repo, '--json']);
+
+  // Absent micro-skills.md and absent recall-traces.jsonl -> no Layer C lines on stderr
+  const cleanRes = run(box, ['recall', '--format', 'compact', '--dir', box.repo]);
+  assert.equal(cleanRes.status, 0, cleanRes.stderr);
+  assert.equal(cleanRes.stderr.includes('micro-skills'), false);
+  assert.equal(cleanRes.stderr.includes('distill-prompt'), false);
+
+  // Valid project micro-skills.md -> zero-body discovery line on stderr (rule body never leaked)
+  const msPath = join(box.vault, 'projects', key, 'micro-skills.md');
+  mkdirSync(join(box.vault, 'projects', key), { recursive: true });
+  writeFileSync(
+    msPath,
+    [
+      '# Project Micro-Skills',
+      '',
+      '- SECRET_RULE_BODY_NEVER_PRINT → narrow --since before read',
+      '- zero hits → retry bilingual regex',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const validMsRes = run(box, ['recall', '--format', 'compact', '--dir', box.repo]);
+  assert.equal(validMsRes.status, 0, validMsRes.stderr);
+  assert.match(validMsRes.stderr, /hindsight: micro-skills: 2 project rule\(s\) in .*micro-skills\.md \(apply during Deep Recall\)/u);
+  assert.equal(validMsRes.stdout.includes('SECRET_RULE_BODY_NEVER_PRINT'), false);
+  assert.equal(validMsRes.stderr.includes('SECRET_RULE_BODY_NEVER_PRINT'), false);
+
+  // Invalid micro-skills.md -> warns on stderr without crashing recall
+  writeFileSync(msPath, '- invalid bare prose bullet without arrow\n', 'utf8');
+  const invalidMsRes = run(box, ['recall', '--format', 'compact', '--dir', box.repo]);
+  assert.equal(invalidMsRes.status, 0, invalidMsRes.stderr);
+  assert.ok(invalidMsRes.stdout.includes('fast path baseline'), 'recall must still return entries when micro-skills.md is invalid');
+  assert.match(invalidMsRes.stderr, /hindsight: micro-skills: invalid file at .*micro-skills\.md/u);
+
+  // Recall traces: < 4 undistilled flawed traces (3 flawed + 2 distilled flawed + 3 grounded + malformed line) -> NO reminder
+  const tracesDir = join(box.kittoHome, 'episodic', 'projects', key);
+  mkdirSync(tracesDir, { recursive: true });
+  const tracesPath = join(tracesDir, 'recall-traces.jsonl');
+  const makeTrace = (id: string, verdict: 'grounded' | 'flawed', distilled = false): string =>
+    JSON.stringify({
+      id,
+      timestamp: '2026-12-09T00:00:00Z',
+      query: `query ${id}`,
+      commands: ['mem-log.ts search foo'],
+      tool_calls: 1,
+      truncated: verdict === 'flawed',
+      verdict,
+      ...(distilled ? { distilled: true } : {}),
+    });
+
+  writeFileSync(
+    tracesPath,
+    [
+      '{not valid json',
+      makeTrace('f1', 'flawed'),
+      makeTrace('f2', 'flawed'),
+      makeTrace('f3', 'flawed'),
+      makeTrace('f-done-1', 'flawed', true),
+      makeTrace('f-done-2', 'flawed', true),
+      makeTrace('g1', 'grounded'),
+      makeTrace('g2', 'grounded'),
+      makeTrace('g3', 'grounded'),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const underThresholdRes = run(box, ['recall', '--format', 'compact', '--dir', box.repo]);
+  assert.equal(underThresholdRes.status, 0, underThresholdRes.stderr);
+  assert.equal(underThresholdRes.stderr.includes('distill-prompt'), false, 'must not remind when undistilled flawed < 4');
+  assert.equal(underThresholdRes.stderr.includes('0 turn shard'), false, 'must not emit empty episodic anchor when only traces exist');
+
+  // 4th undistilled flawed trace -> triggers 1-line reminder
+  appendFileSync(tracesPath, `${makeTrace('f4', 'flawed')}\n`, 'utf8');
+  const atThresholdRes = run(box, ['recall', '--format', 'compact', '--dir', box.repo]);
+  assert.equal(atThresholdRes.status, 0, atThresholdRes.stderr);
+  assert.match(
+    atThresholdRes.stderr,
+    new RegExp(
+      `hindsight: 4 undistilled flawed recall trace\\(s\\) for ${key.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}; run "mem-log\\.ts distill-prompt" to refine project micro-skills`,
+      'u',
+    ),
+  );
+
+  // Respects KITTO_EPISODIC_DIR override cleanly
+  const altEpisodic = join(box.root, 'alt-episodic');
+  const altRes = run(box, ['recall', '--format', 'compact', '--dir', box.repo], box.repo, { KITTO_EPISODIC_DIR: altEpisodic });
+  assert.equal(altRes.status, 0, altRes.stderr);
+  assert.equal(altRes.stderr.includes('distill-prompt'), false);
+
+  // --scope global does not emit project micro-skills or project trace reminders
+  const globalOnlyRes = run(box, ['recall', '--scope', 'global', '--format', 'compact', '--dir', box.repo]);
+  assert.equal(globalOnlyRes.status, 0, globalOnlyRes.stderr);
+  assert.equal(globalOnlyRes.stderr.includes('micro-skills'), false);
+  assert.equal(globalOnlyRes.stderr.includes('distill-prompt'), false);
 });

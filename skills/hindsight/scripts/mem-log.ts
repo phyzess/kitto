@@ -13,7 +13,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import type { Dirent } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   ALL_HOSTS,
@@ -25,9 +24,31 @@ import {
 } from '../lib/host-parsers.ts';
 import type { EpisodeKind, EpisodeStatus, HostKind, SourceWatermark, TurnRole } from '../lib/host-parsers.ts';
 import { withDirLock } from '../lib/lock.ts';
+import {
+  applyMicroSkillOps,
+  buildDistillPrompt,
+  isRecallSymptom,
+  isRecallVerdict,
+  MAX_MICRO_SKILL_RULES,
+  pairFlawedWithGrounded,
+  parseMicroSkillOps,
+  parseRecallTraceRecord,
+  projectMicroSkillsPath,
+  readRecallTraces,
+  recallTracesPath,
+  RECOMMENDED_FLAWED_THRESHOLD,
+  renderMicroSkills,
+  resolveEpisodicRoot,
+  resolveVaultDir,
+  sanitizeTraceForStorage,
+  validateMicroSkills,
+  vaultLockDir,
+} from '../lib/micro-skills.ts';
+import type { RecallSymptom, RecallTrace, RecallVerdict } from '../lib/micro-skills.ts';
 import { resolveProjectKey } from '../lib/project-key.ts';
 
-type Command = 'ingest' | 'prune' | 'search' | 'read' | 'stats' | 'date' | 'status';
+type Command = 'ingest' | 'prune' | 'search' | 'read' | 'stats' | 'date' | 'status' | 'trace-record' | 'distill-prompt' | 'micro-skills';
+type MicroSkillsSubcommand = 'validate' | 'apply';
 type FileFilter = 'turns' | 'episodes' | 'all';
 type SingleFileKind = 'turns' | 'episodes';
 type SearchMode = 'compact' | 'full';
@@ -81,6 +102,7 @@ type ParsedOptions = {
   hosts: HostKind[];
   home: string | undefined;
   episodicDir: string | undefined;
+  vault: string | undefined;
   before: string;
   regex: string;
   fileFilter: FileFilter;
@@ -111,6 +133,19 @@ type ParsedOptions = {
   dateTo: string;
   refresh: boolean;
   json: boolean;
+  traceQuery: string;
+  traceVerdict: RecallVerdict | undefined;
+  traceCommands: string[];
+  traceToolCalls: number | undefined;
+  traceTruncated: boolean;
+  traceSymptom: RecallSymptom | undefined;
+  traceNote: string | undefined;
+  minFlawed: number;
+  microSkillsSubcommand: MicroSkillsSubcommand | undefined;
+  microSkillsFile: string | undefined;
+  opsJson: string | undefined;
+  opsFile: string | undefined;
+  markDistilled: boolean;
 };
 
 const HARD_READ_ENTRY_CAP = 100;
@@ -126,12 +161,19 @@ const OFFSET_RE = /^([+-]?\d+)([dwm])$/iu;
 
 const USAGE = `Usage: mem-log.ts <command> [options]
 
-Write commands (acquire global episodic.lock):
+Write commands (explicit opt-in; lock-protected):
   ingest [--incremental|--rebuild] [--hosts pi,claude,codex,agy,dsh] [--home <dir>] [--episodic-dir <dir>] [--json]
   prune --before <YYYY-MM> [--dir <path>] [--all-projects] [--episodic-dir <dir>] [--json]
         (defaults to current working directory's project; pass --all-projects to prune every project)
+  trace-record --query <text> --verdict grounded|flawed [--cmd <str>]... [--commands <json-array>]
+               [--tool-calls <N>] [--truncated]
+               [--symptom unsupported_claim|unhandled_truncation|premature_abstention|other]
+               [--note <text>] [--dir <path>] [--episodic-dir <dir>] [--json]
+  micro-skills apply (--ops <json> | --ops-file <path>) [--mark-distilled] [--dir <path>] [--vault <dir>]
+                     [--episodic-dir <dir>] [--json]
+        (strictly project-bound to <vault>/projects/<project-key>/micro-skills.md; refuses --global/--promote)
 
-Read-only commands (zero-write, lock-free by default; pass --refresh to ingest first):
+Read-only commands (zero-write, lock-free by default; pass --refresh to ingest first on Layer A queries):
   search <regex> [--file turns|episodes|all] [--role user|assistant] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
                  [--dir <path>] [--include-unscoped] [--all-projects] [--order newest|oldest] [--offset <N>]
                  [--limit <N>] [--max-chars <N>] [--mode compact|full] [--refresh] [--json]
@@ -142,14 +184,17 @@ Read-only commands (zero-write, lock-free by default; pass --refresh to ingest f
   date window --ref YYYY-MM-DD --offset <±Nd|±Nw|±Nm>
   date diff <YYYY-MM-DD> <YYYY-MM-DD>
   status [--dir <path>] [--all-projects] [--refresh] [--home <dir>] [--hosts <list>] [--episodic-dir <dir>] [--json]
+  distill-prompt [--min-flawed <N>] [--dir <path>] [--vault <dir>] [--episodic-dir <dir>] [--json]
+  micro-skills validate [--file <path>] [--dir <path>] [--vault <dir>] [--json]
 
 Global options:
-  --episodic-dir <dir>   Override episodic storage root (default: $KITTO_HOME/episodic)
+  --episodic-dir <dir>   Override episodic storage root (default: $KITTO_EPISODIC_DIR or $KITTO_HOME/episodic)
+  --vault <dir>          Override Vault root for micro-skills/distill-prompt (default: $KITTO_VAULT_DIR or $KITTO_HOME/vault)
   --home <dir>           Override home directory for host session discovery
   --hosts <list>         Comma-separated subset of pi,claude,codex,agy,dsh
   -h, --help             Show this help
 
-Exit codes: 0 success, 2 usage error, 1 storage/runtime error.`;
+Exit codes: 0 success, 2 usage/validation error, 1 storage/runtime error.`;
 
 class UsageError extends Error {
   readonly exitCode = 2;
@@ -171,7 +216,10 @@ function isCommand(value: string): value is Command {
     value === 'read' ||
     value === 'stats' ||
     value === 'date' ||
-    value === 'status'
+    value === 'status' ||
+    value === 'trace-record' ||
+    value === 'distill-prompt' ||
+    value === 'micro-skills'
   );
 }
 
@@ -251,6 +299,7 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
   let hosts: HostKind[] = [...ALL_HOSTS];
   let home: string | undefined;
   let episodicDir: string | undefined;
+  let vault: string | undefined;
   let before = '';
   let regex = '';
   let fileFilter: FileFilter = first === 'read' ? 'turns' : 'all';
@@ -281,6 +330,19 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
   let dateTo = '';
   let refresh = false;
   let json = false;
+  let traceQuery = '';
+  let traceVerdict: RecallVerdict | undefined;
+  const traceCommands: string[] = [];
+  let traceToolCalls: number | undefined;
+  let traceTruncated = false;
+  let traceSymptom: RecallSymptom | undefined;
+  let traceNote: string | undefined;
+  let minFlawed = 1;
+  let microSkillsSubcommand: MicroSkillsSubcommand | undefined;
+  let microSkillsFile: string | undefined;
+  let opsJson: string | undefined;
+  let opsFile: string | undefined;
+  let markDistilled = false;
 
   const positionals: string[] = [];
 
@@ -294,8 +356,29 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
       json = true;
       continue;
     }
+    if (arg === '--global' || arg === '--promote') {
+      if (first === 'micro-skills') {
+        fail(
+          `refused ${arg}: project micro-skills cannot be auto-promoted to global scope (target is strictly <vault>/projects/<project-key>/micro-skills.md)`,
+        );
+      }
+      fail(`unknown argument: ${arg}`);
+    }
     if (arg === '--all-projects') {
+      if (first === 'trace-record' || first === 'distill-prompt' || first === 'micro-skills') {
+        fail(`--all-projects is not valid with ${first}`);
+      }
       allProjects = true;
+      continue;
+    }
+    if (arg === '--truncated') {
+      if (first !== 'trace-record') fail('--truncated is only valid with trace-record');
+      traceTruncated = true;
+      continue;
+    }
+    if (arg === '--mark-distilled') {
+      if (first !== 'micro-skills') fail('--mark-distilled is only valid with micro-skills apply');
+      markDistilled = true;
       continue;
     }
     if (arg === '--include-unscoped') {
@@ -338,6 +421,13 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
       const value = nextValue();
       if (!value.trim()) fail('--episodic-dir requires a non-empty value');
       episodicDir = resolve(value);
+    } else if (arg === '--vault') {
+      if (first !== 'distill-prompt' && first !== 'micro-skills') {
+        fail('--vault is only valid with distill-prompt or micro-skills');
+      }
+      const value = nextValue();
+      if (!value.trim()) fail('--vault requires a non-empty value');
+      vault = resolve(value);
     } else if (arg === '--home') {
       const value = nextValue();
       if (!value.trim()) fail('--home requires a non-empty value');
@@ -365,6 +455,9 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
           fail(`invalid --file value: ${value}; expected turns, episodes, or all`);
         }
         fileFilter = value;
+      } else if (first === 'micro-skills') {
+        if (!value.trim()) fail('--file requires a non-empty value');
+        microSkillsFile = resolve(value);
       } else {
         fail(`--file is not valid with ${first}`);
       }
@@ -438,6 +531,60 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
       const value = nextValue();
       parseStrictUtcDate(value, '--ref');
       dateRef = value;
+    } else if (arg === '--query') {
+      if (first !== 'trace-record') fail('--query is only valid with trace-record');
+      const value = nextValue();
+      if (!value.trim()) fail('--query requires a non-empty value');
+      traceQuery = value;
+    } else if (arg === '--verdict') {
+      if (first !== 'trace-record') fail('--verdict is only valid with trace-record');
+      const value = nextValue();
+      if (!isRecallVerdict(value)) fail(`invalid --verdict value: ${value}; expected grounded or flawed`);
+      traceVerdict = value;
+    } else if (arg === '--cmd') {
+      if (first !== 'trace-record') fail('--cmd is only valid with trace-record');
+      const value = nextValue();
+      if (!value.trim()) fail('--cmd requires a non-empty value');
+      traceCommands.push(value);
+    } else if (arg === '--commands') {
+      if (first !== 'trace-record') fail('--commands is only valid with trace-record');
+      const raw = nextValue();
+      let parsedCommands: unknown;
+      try {
+        parsedCommands = JSON.parse(raw) as unknown;
+      } catch (error) {
+        fail(`invalid --commands JSON: ${(error as Error).message}`);
+      }
+      if (!Array.isArray(parsedCommands) || !parsedCommands.every((item) => typeof item === 'string')) {
+        fail('--commands must be a JSON array of strings');
+      }
+      traceCommands.push(...parsedCommands);
+    } else if (arg === '--tool-calls') {
+      if (first !== 'trace-record') fail('--tool-calls is only valid with trace-record');
+      traceToolCalls = parseNonNegativeInt(nextValue(), '--tool-calls');
+    } else if (arg === '--symptom') {
+      if (first !== 'trace-record') fail('--symptom is only valid with trace-record');
+      const value = nextValue();
+      if (!isRecallSymptom(value)) {
+        fail(`invalid --symptom value: ${value}; expected unsupported_claim, unhandled_truncation, premature_abstention, or other`);
+      }
+      traceSymptom = value;
+    } else if (arg === '--note') {
+      if (first !== 'trace-record') fail('--note is only valid with trace-record');
+      traceNote = nextValue();
+    } else if (arg === '--min-flawed') {
+      if (first !== 'distill-prompt') fail('--min-flawed is only valid with distill-prompt');
+      minFlawed = parsePositiveInt(nextValue(), '--min-flawed');
+    } else if (arg === '--ops') {
+      if (first !== 'micro-skills') fail('--ops is only valid with micro-skills apply');
+      const value = nextValue();
+      if (!value.trim()) fail('--ops requires a non-empty JSON string');
+      opsJson = value;
+    } else if (arg === '--ops-file') {
+      if (first !== 'micro-skills') fail('--ops-file is only valid with micro-skills apply');
+      const value = nextValue();
+      if (!value.trim()) fail('--ops-file requires a non-empty path');
+      opsFile = resolve(value);
     } else if (!arg.startsWith('-')) {
       positionals.push(arg);
     } else {
@@ -465,8 +612,31 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
     } else {
       fail('date requires subcommand "window" or "diff"');
     }
+  } else if (first === 'micro-skills') {
+    const sub = positionals[0];
+    if (positionals.length !== 1 || (sub !== 'validate' && sub !== 'apply')) {
+      fail('micro-skills requires subcommand "validate" or "apply"');
+    }
+    microSkillsSubcommand = sub;
+    if (sub === 'validate') {
+      if (opsJson !== undefined || opsFile !== undefined || markDistilled) {
+        fail('--ops, --ops-file, and --mark-distilled are only valid with micro-skills apply');
+      }
+    } else {
+      if (microSkillsFile !== undefined) {
+        fail('--file is only valid with micro-skills validate (apply always targets the project micro-skills.md)');
+      }
+      if ((opsJson === undefined && opsFile === undefined) || (opsJson !== undefined && opsFile !== undefined)) {
+        fail('micro-skills apply requires exactly one of --ops <json> or --ops-file <path>');
+      }
+    }
   } else if (positionals.length > 0) {
     fail(`unexpected positional argument: ${positionals[0]}`);
+  }
+
+  if (first === 'trace-record') {
+    if (!traceQuery.trim()) fail('trace-record requires --query <text>');
+    if (traceVerdict === undefined) fail('trace-record requires --verdict grounded|flawed');
   }
 
   if (first === 'read' && fromSeq !== undefined && toSeq !== undefined && toSeq < fromSeq) {
@@ -480,6 +650,7 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
     hosts,
     home,
     episodicDir,
+    vault,
     before,
     regex,
     fileFilter,
@@ -510,19 +681,24 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
     dateTo,
     refresh,
     json,
+    traceQuery,
+    traceVerdict,
+    traceCommands,
+    traceToolCalls,
+    traceTruncated,
+    traceSymptom,
+    traceNote,
+    minFlawed,
+    microSkillsSubcommand,
+    microSkillsFile,
+    opsJson,
+    opsFile,
+    markDistilled,
   };
 }
 
-function resolveKittoHome(): string {
-  const envHome = process.env.KITTO_HOME;
-  if (typeof envHome === 'string' && envHome.trim().length > 0) return resolve(envHome);
-  const envXdg = process.env.XDG_DATA_HOME;
-  const dataHome = typeof envXdg === 'string' && envXdg.trim().length > 0 ? resolve(envXdg) : join(homedir(), '.local', 'share');
-  return resolve(dataHome, 'kitto');
-}
-
 function resolveEpisodicDir(override: string | undefined): string {
-  return override !== undefined ? resolve(override) : join(resolveKittoHome(), 'episodic');
+  return resolveEpisodicRoot(override);
 }
 
 function indexPath(episodicDir: string): string {
@@ -1505,6 +1681,304 @@ function handleStatus(episodicDir: string, options: ParsedOptions): void {
   }
 }
 
+function writeVaultFileAtomic(filePath: string, content: string): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
+  writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+  try {
+    chmodSync(tmpPath, 0o600);
+  } catch {
+    // ignore
+  }
+  renameSync(tmpPath, filePath);
+}
+
+function appendPrivateJsonl(episodicDir: string, filePath: string, line: string): void {
+  ensurePrivateDir(episodicDir);
+  ensurePrivateDir(join(episodicDir, 'projects'));
+  ensurePrivateDir(dirname(filePath));
+  let separator = '';
+  try {
+    const existing = readFileSync(filePath);
+    if (existing.length > 0 && existing[existing.length - 1] !== 0x0a) separator = '\n';
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  appendFileSync(filePath, `${separator}${line}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    chmodSync(filePath, 0o600);
+  } catch {
+    // ignore
+  }
+}
+
+function handleTraceRecord(episodicDir: string, options: ParsedOptions): void {
+  const projectKey = resolveProjectKey(options.dir);
+  const targetFile = recallTracesPath(episodicDir, projectKey);
+  const trace: RecallTrace = sanitizeTraceForStorage({
+    id: randomUUID(),
+    timestamp: new Date().toISOString(),
+    query: options.traceQuery,
+    commands: options.traceCommands,
+    tool_calls: options.traceToolCalls ?? options.traceCommands.length,
+    truncated: options.traceTruncated,
+    verdict: options.traceVerdict!,
+    ...(options.traceSymptom !== undefined ? { symptom: options.traceSymptom } : {}),
+    ...(options.traceNote !== undefined && options.traceNote.length > 0 ? { note: options.traceNote } : {}),
+  });
+
+  withEpisodicLock(episodicDir, () => {
+    appendPrivateJsonl(episodicDir, targetFile, JSON.stringify(trace));
+  });
+
+  if (options.json) {
+    process.stdout.write(`${JSON.stringify({ projectKey, file: targetFile, trace })}\n`);
+    return;
+  }
+  process.stdout.write(`recorded ${trace.verdict} recall trace ${trace.id} for ${projectKey} (${targetFile})\n`);
+}
+
+function handleDistillPrompt(episodicDir: string, options: ParsedOptions): void {
+  const projectKey = resolveProjectKey(options.dir);
+  const vaultDir = resolveVaultDir(options.vault, 'mem-log');
+  const tracesFile = recallTracesPath(episodicDir, projectKey);
+  const microSkillsFile = projectMicroSkillsPath(vaultDir, projectKey);
+
+  const traceRead = readRecallTraces(tracesFile);
+  if (traceRead.malformed > 0) {
+    process.stderr.write(`mem-log: skipped ${traceRead.malformed} malformed line(s) in ${tracesFile}\n`);
+  }
+
+  let existingRules: string[] = [];
+  let existingValid = true;
+  let existingErrors: string[] = [];
+  if (existsSync(microSkillsFile)) {
+    const validation = validateMicroSkills(readFileSync(microSkillsFile, 'utf8'));
+    existingRules = validation.rules;
+    existingValid = validation.ok;
+    existingErrors = validation.errors;
+    if (!validation.ok) {
+      process.stderr.write(
+        `mem-log: warning: existing ${microSkillsFile} has ${validation.errors.length} validation error(s); run "mem-log.ts micro-skills validate"\n`,
+      );
+    }
+  }
+
+  const pairs = pairFlawedWithGrounded(traceRead.traces);
+  const undistilledFlawedCount = pairs.length;
+  const ready = undistilledFlawedCount >= options.minFlawed;
+  const prompt = ready ? buildDistillPrompt(projectKey, existingRules, pairs) : '';
+
+  if (options.json) {
+    process.stdout.write(
+      `${JSON.stringify({
+        projectKey,
+        microSkillsPath: microSkillsFile,
+        tracesPath: tracesFile,
+        existingRules,
+        existingValid,
+        existingErrors,
+        undistilledFlawedCount,
+        minFlawed: options.minFlawed,
+        recommendedThreshold: RECOMMENDED_FLAWED_THRESHOLD,
+        ready,
+        pairs,
+        prompt,
+      })}\n`,
+    );
+    return;
+  }
+
+  if (!ready) {
+    process.stdout.write(
+      `distill-prompt: ${undistilledFlawedCount} undistilled flawed trace(s) for ${projectKey} (min-flawed=${options.minFlawed}, recommended threshold=${RECOMMENDED_FLAWED_THRESHOLD}); nothing to distill\n`,
+    );
+    return;
+  }
+
+  process.stdout.write(`${prompt}\n`);
+}
+
+function handleMicroSkillsValidate(options: ParsedOptions): number {
+  const explicitFile = options.microSkillsFile !== undefined;
+  const projectKey = explicitFile ? null : resolveProjectKey(options.dir);
+  const filePath = explicitFile ? options.microSkillsFile! : projectMicroSkillsPath(resolveVaultDir(options.vault, 'mem-log'), projectKey!);
+
+  if (!existsSync(filePath)) {
+    if (explicitFile) {
+      const errorMsg = `micro-skills file does not exist: ${filePath}`;
+      if (options.json) {
+        process.stdout.write(
+          `${JSON.stringify({ ok: false, exists: false, file: filePath, projectKey, rules: [], errors: [errorMsg] })}\n`,
+        );
+      }
+      process.stderr.write(`mem-log: ${errorMsg}\n`);
+      return 2;
+    }
+
+    if (options.json) {
+      process.stdout.write(`${JSON.stringify({ ok: true, exists: false, file: filePath, projectKey, rules: [], errors: [] })}\n`);
+    } else {
+      process.stdout.write(`micro-skills: no file at ${filePath} (0/${MAX_MICRO_SKILL_RULES} rules, valid)\n`);
+    }
+    return 0;
+  }
+
+  const content = readFileSync(filePath, 'utf8');
+  const validation = validateMicroSkills(content);
+
+  if (validation.ok) {
+    if (options.json) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: true, exists: true, file: filePath, projectKey, rules: validation.rules, errors: [] })}\n`,
+      );
+    } else {
+      process.stdout.write(`micro-skills: valid (${validation.rules.length}/${MAX_MICRO_SKILL_RULES} rules) at ${filePath}\n`);
+    }
+    return 0;
+  }
+
+  if (options.json) {
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, exists: true, file: filePath, projectKey, rules: validation.rules, errors: validation.errors })}\n`,
+    );
+  }
+  process.stderr.write(
+    `mem-log: micro-skills validation failed for ${filePath}:\n${validation.errors.map((e) => `  - ${e}`).join('\n')}\n`,
+  );
+  return 2;
+}
+
+function markFlawedTracesDistilled(episodicDir: string, projectKey: string): number {
+  const targetFile = recallTracesPath(episodicDir, projectKey);
+  if (!existsSync(targetFile)) return 0;
+
+  return withEpisodicLock(episodicDir, () => {
+    if (!existsSync(targetFile)) return 0;
+    const raw = readFileSync(targetFile, 'utf8');
+    const clean = raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
+    const nextLines: string[] = [];
+    let marked = 0;
+
+    for (const line of clean.split(/\r?\n/u)) {
+      if (line.trim().length === 0) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line) as unknown;
+      } catch {
+        nextLines.push(line);
+        continue;
+      }
+      const trace = parseRecallTraceRecord(parsed);
+      if (trace !== null && trace.verdict === 'flawed' && trace.distilled !== true) {
+        marked += 1;
+        nextLines.push(JSON.stringify({ ...trace, distilled: true }));
+      } else {
+        nextLines.push(line);
+      }
+    }
+
+    if (marked > 0) {
+      writePrivateFileAtomic(targetFile, `${nextLines.join('\n')}\n`);
+    }
+    return marked;
+  });
+}
+
+function handleMicroSkillsApply(episodicDir: string, options: ParsedOptions): number {
+  let rawOpsText: string;
+  if (options.opsFile !== undefined) {
+    try {
+      rawOpsText = readFileSync(options.opsFile, 'utf8');
+    } catch (error) {
+      fail(`failed to read --ops-file ${options.opsFile}: ${(error as Error).message}`);
+    }
+  } else {
+    rawOpsText = options.opsJson!;
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawOpsText) as unknown;
+  } catch (error) {
+    fail(`invalid ops JSON: ${(error as Error).message}`);
+  }
+
+  const parsedOps = parseMicroSkillOps(parsedJson);
+  if (!parsedOps.ok) {
+    fail(`invalid ops payload:\n${parsedOps.errors.map((e) => `  - ${e}`).join('\n')}`);
+  }
+
+  const projectKey = resolveProjectKey(options.dir);
+  const vaultDir = resolveVaultDir(options.vault, 'mem-log');
+  const filePath = projectMicroSkillsPath(vaultDir, projectKey);
+
+  const applyOutcome = withDirLock(vaultLockDir(vaultDir), () => {
+    let existingRules: string[] = [];
+    if (existsSync(filePath)) {
+      const existingValidation = validateMicroSkills(readFileSync(filePath, 'utf8'));
+      if (!existingValidation.ok) {
+        return {
+          ok: false as const,
+          errors: [`existing micro-skills file is invalid (${filePath}); fix it before applying ops`, ...existingValidation.errors],
+        };
+      }
+      existingRules = existingValidation.rules;
+    }
+
+    const applied = applyMicroSkillOps(existingRules, parsedOps.ops);
+    if (!applied.ok) {
+      return { ok: false as const, errors: applied.errors };
+    }
+
+    if (applied.appliedCount > 0) {
+      const rendered = renderMicroSkills(applied.rules, projectKey);
+      const finalCheck = validateMicroSkills(rendered);
+      if (!finalCheck.ok) {
+        return { ok: false as const, errors: finalCheck.errors };
+      }
+      writeVaultFileAtomic(filePath, rendered);
+    }
+
+    return {
+      ok: true as const,
+      appliedOps: applied.appliedCount,
+      rules: applied.rules,
+    };
+  });
+
+  if (!applyOutcome.ok) {
+    if (options.json) {
+      process.stdout.write(`${JSON.stringify({ ok: false, projectKey, file: filePath, errors: applyOutcome.errors })}\n`);
+    }
+    process.stderr.write(`mem-log: micro-skills apply rejected:\n${applyOutcome.errors.map((e) => `  - ${e}`).join('\n')}\n`);
+    return 2;
+  }
+
+  const markedDistilled = options.markDistilled ? markFlawedTracesDistilled(episodicDir, projectKey) : 0;
+
+  if (options.json) {
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: true,
+        projectKey,
+        file: filePath,
+        appliedOps: applyOutcome.appliedOps,
+        ruleCount: applyOutcome.rules.length,
+        rules: applyOutcome.rules,
+        markedDistilled,
+      })}\n`,
+    );
+    return 0;
+  }
+
+  const markedSuffix = options.markDistilled ? `; marked ${markedDistilled} flawed trace(s) distilled` : '';
+  process.stdout.write(
+    `applied ${applyOutcome.appliedOps} op(s) to ${filePath} (${applyOutcome.rules.length}/${MAX_MICRO_SKILL_RULES} rules)${markedSuffix}\n`,
+  );
+  return 0;
+}
+
 function main(): number {
   const parsed = parseArguments(process.argv.slice(2));
   if (typeof parsed === 'number') return parsed;
@@ -1546,6 +2020,20 @@ function main(): number {
   if (parsed.command === 'stats') {
     handleStats(episodicDir, parsed);
     return 0;
+  }
+  if (parsed.command === 'trace-record') {
+    handleTraceRecord(episodicDir, parsed);
+    return 0;
+  }
+  if (parsed.command === 'distill-prompt') {
+    handleDistillPrompt(episodicDir, parsed);
+    return 0;
+  }
+  if (parsed.command === 'micro-skills') {
+    if (parsed.microSkillsSubcommand === 'validate') {
+      return handleMicroSkillsValidate(parsed);
+    }
+    return handleMicroSkillsApply(episodicDir, parsed);
   }
   handleStatus(episodicDir, parsed);
   return 0;

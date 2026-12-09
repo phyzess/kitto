@@ -5,16 +5,18 @@ description: Agent-curated private memory and local episodic log — retain and 
 
 # Hindsight — Layered Private Memory & Episodic Deep Recall
 
-Kitto separates memory into two physical tiers:
+Kitto separates memory into three logical layers across two physical tiers:
 
 - **Layer B — Curated Private Memory Vault** (cross-machine private Git repo; `--vault`, `$KITTO_VAULT_DIR`, `$KITTO_HOME/state.json` `memory.dir`, or `$KITTO_HOME/vault`):
   - L1 insights: `<vault>/projects/<project-key>/insights.jsonl` & `<vault>/global/insights.jsonl`
   - L2 active handoffs: `<vault>/projects/<project-key>/handoffs/<ticket-or-branch>.md` (via `context-budget/scripts/handoff.ts --vault`)
   - L3 private docs: `<vault>/{global,projects/<project-key>}/{adrs,notes}/`
-- **Layer A — Local Episodic & Procedural Log** (`$KITTO_HOME/episodic/`, strictly local and never inside the Git Vault, `0700` dirs / `0600` files):
+- **Layer C — Project-Bound Micro-Skills (μS)** (`<vault>/projects/<project-key>/micro-skills.md`, inside the Git Vault, ≤ 12 single-line `- <trigger> → <action>` retrieval rules, ≤ 80 code points each, pure strategy with zero facts or secrets; strictly project-bound and never auto-promoted to `global/micro-skills.md`).
+- **Layer A — Local Episodic & Procedural Log** (`$KITTO_EPISODIC_DIR` or `$KITTO_HOME/episodic/`, strictly local and never inside the Git Vault, `0700` dirs / `0600` files):
   - Monthly sharded append-only TSV logs normalized from 5 hosts (`pi`, `claude`, `codex`, `agy`, `dsh`) under `projects/<project-key>/` (or `_unscoped/` when a session has no `cwd`, e.g., `agy` sessions whose `conversation_id` is absent from `<agyHome>/conversation_summaries.db`):
     - `turns-YYYY-MM.tsv`: verbatim bilateral `user` & `assistant` turns (`seq\tYYYY-MM-DD HH:MM\thost:sid8\trole\tcontent`)
     - `episodes-YYYY-MM.tsv`: procedural `cmd|edit|test|error|note` traces with `ok|fail|info` status, 4,096-char head/tail truncation, pre-disk secret redaction, and `[MEM_SEARCH_OMITTED ...]` self-search isolation.
+    - `recall-traces.jsonl`: opt-in local Deep Recall self-audit traces (`grounded` / `flawed`, secret-redacted) used to distill project micro-skills.
 
 `<project-key>` is derived from `git --git-common-dir` + normalized remote URL (or `local-`/`dir-` hash), so clones and worktrees share one key across both layers.
 
@@ -54,11 +56,11 @@ Because Layer A preserves verbatim details and troubleshooting traces locally, k
 
 ### Read/Write Decoupling & Durability Notes
 
-- **Write commands (global lock)**: `ingest` and `prune` are the only commands that write `$KITTO_HOME/episodic/`. They acquire a single global `.locks/episodic.lock` (shared across projects because `index.json` stores global watermarks and counters).
+- **Write commands (lock-protected)**: `ingest`, `prune`, and `trace-record` acquire `.locks/episodic.lock` under the episodic root. `micro-skills apply` acquires `$KITTO_HOME/locks/hindsight-<vaultHash>.lock` (never inside `<vault>`).
   - **Append-then-index crash window**: `ingest` appends TSV rows before atomically renaming `index.json`. A hard crash between TSV append and index rename can leave uncommitted trailing rows; `ingest --rebuild` resets derived TSVs cleanly from current host logs (note: host logs already rotated away cannot be re-derived, and previously pruned months still present on disk will be re-ingested).
   - **Corrupt / wrong-version `index.json`**: commands exit `1` with an actionable error instead of silently resetting counters and duplicating rows.
   - **Safe `prune` default**: `prune --before <YYYY-MM>` defaults to the current working directory's project (matching `search`/`read`); pass `--all-projects` to prune every project. It deletes only whole monthly shards strictly older than `<YYYY-MM>` without rewriting remaining shards, renumbering logical `seq`, or touching host source logs.
-- **Read commands (zero-write, lock-free by default)**: `search`, `read`, `stats`, `date`, and `status` perform zero writes and take no locks, making them safe for concurrent read-only subagents. When host logs have uningested updates, they print a 1-line `stderr` staleness hint. Pass `--refresh` from a parent session to run incremental `ingest` before querying.
+- **Read commands (zero-write, lock-free by default)**: `search`, `read`, `stats`, `date`, `status`, `distill-prompt`, and `micro-skills validate` perform zero writes and take no locks, making them safe for concurrent read-only subagents. When host logs have uningested updates, Layer A query commands print a 1-line `stderr` staleness hint. Pass `--refresh` from a parent session to run incremental `ingest` before querying.
 - **`agy` workspace scoping & `_unscoped/`**: `agy` transcripts store workspace paths in `<agyHome>/conversation_summaries.db` (`workspace_uris`), which `ingest` reads read-only. Any session without a resolvable `cwd` lands in `_unscoped/`; pass `--include-unscoped` (or `--all-projects`) on `search`/`stats` to include it alongside the current project.
 
 ```bash
@@ -102,6 +104,32 @@ Trigger Deep Recall only when Fast Path is insufficient:
 - **Subagent isolation & model floor**: in hosts with subagents, run `mem-log.ts ingest --incremental` once in the parent session, then delegate read-only `search`/`read`/`stats`/`date` loops to a read-only subagent returning verified conclusions with `<shard>#seq<N>` citations (< 1K tokens) to protect the main context and KV prefix cache. Skip multi-hop Deep Recall on small/lightweight models (≤ 9B / `flash_lite`) — use Layer B Fast Path instead.
 - **Bilingual regex alternation (`|`)**: because local histories mix Chinese, English, and code identifiers, combine bilingual synonyms and symbol names in one pattern (e.g. `vault|记忆库|memory-sync`, `timeout|超时|EAGAIN`).
 - **Abstention rule**: if 2–3 reformulated queries return `total_hits: 0` in `stats`/`search`, or logs only show an unconfirmed plan/mention rather than confirmed execution, **explicitly abstain** ("no confirmed record found in local logs") — never fabricate past details.
+
+## Layer C — Project-Bound Micro-Skills (μS) & Trace Distillation
+
+Layer C captures concise, project-specific retrieval strategies distilled from real Deep Recall misses without bloating global rules:
+
+- **Strict format (`<vault>/projects/<project-key>/micro-skills.md`)**: Markdown list items `- <trigger> → <action>` (using U+2192 `→`), hard cap **≤ 12 rules**, single-line, **≤ 80 Unicode code points** per rule (excluding `- `), no duplicates, pure retrieval/verification/abstention strategy only (no facts, parameter values, answers, or secrets).
+- **Domain isolation**: project micro-skills are strictly bound to `<project-key>` and **never** auto-promoted to `<vault>/global/micro-skills.md` (`micro-skills apply` rejects `--global` and `--promote` with exit code 2).
+- **Fast Path integration (read-only)**: `hindsight.ts recall` emits a zero-body `stderr` discovery line when `<vault>/projects/<project-key>/micro-skills.md` exists (load it only when entering Deep Recall), and emits a 1-line reminder when `>= 4` undistilled `flawed` traces accumulate locally.
+
+```bash
+# 1. Opt-in: record a Deep Recall trace locally (never auto-written by search/read; secrets redacted; 0600)
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts trace-record \
+  --query 'find vault sync merge rule' --verdict flawed --symptom unhandled_truncation \
+  --cmd 'mem-log.ts search "vault|sync"' --truncated --note 'missed older hits due to limit'
+
+# 2. Read-only: pair undistilled flawed traces with nearest grounded traces (Jaccard) and emit distillation prompt
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts distill-prompt [--min-flawed 1] [--json]
+
+# 3. Read-only: validate project micro-skills.md (or an explicit --file)
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts micro-skills validate [--file <path>] [--json]
+
+# 4. Explicit write: atomically apply <= 3 ops (ADD/EDIT/DELETE/NO_CHANGE) after review
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts micro-skills apply \
+  --ops '[{"op":"ADD","rule":"search truncated=true → narrow --since or run stats first"}]' \
+  --mark-distilled
+```
 
 ## Reflect
 

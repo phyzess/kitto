@@ -14,6 +14,15 @@ import type { Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { withDirLock } from '../lib/lock.ts';
+import {
+  countUndistilledFlawedTraces,
+  projectMicroSkillsPath,
+  readRecallTraces,
+  recallTracesPath,
+  RECOMMENDED_FLAWED_THRESHOLD,
+  resolveEpisodicRoot,
+  validateMicroSkills,
+} from '../lib/micro-skills.ts';
 import { hasGitEntry, readGitRemote, resolveProjectIdentity, runGit, sha256 } from '../lib/project-key.ts';
 import { detectEntrySecret } from '../lib/secrets.ts';
 
@@ -857,7 +866,7 @@ function reportOmittedEntries(allEntries: readonly HindsightRecord[], emittedEnt
 }
 
 function reportEpisodicAnchor(projectKey: string): void {
-  const episodicDir = join(resolveKittoHome(), 'episodic', 'projects', projectKey);
+  const episodicDir = join(resolveEpisodicRoot(), 'projects', projectKey);
   let dirEntries: Dirent[];
   try {
     dirEntries = readdirSync(episodicDir, { withFileTypes: true });
@@ -879,6 +888,7 @@ function reportEpisodicAnchor(projectKey: string): void {
     const episodeMatch = /^episodes-(\d{4}-\d{2})\.tsv$/u.exec(entry.name);
     if (episodeMatch) episodeMonths.push(episodeMatch[1]);
   }
+  if (turnMonths.length === 0 && episodeMonths.length === 0) return;
   turnMonths.sort(compareStrings);
   episodeMonths.sort(compareStrings);
   const rangePart =
@@ -886,6 +896,58 @@ function reportEpisodicAnchor(projectKey: string): void {
   process.stderr.write(
     `hindsight: episodic: ${turnMonths.length} turn shard(s)${rangePart}, ${episodeMonths.length} episode shard(s) available\n`,
   );
+}
+
+function reportProjectMicroSkills(vaultDir: string, projectKey: string): void {
+  let filePath: string;
+  try {
+    filePath = projectMicroSkillsPath(vaultDir, projectKey);
+  } catch {
+    return;
+  }
+
+  let content: string;
+  try {
+    content = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    process.stderr.write(`hindsight: micro-skills: unable to read ${filePath} (${(error as Error).message})\n`);
+    return;
+  }
+
+  const validation = validateMicroSkills(content);
+  if (validation.ok) {
+    process.stderr.write(`hindsight: micro-skills: ${validation.rules.length} project rule(s) in ${filePath} (apply during Deep Recall)\n`);
+    return;
+  }
+  process.stderr.write(
+    `hindsight: micro-skills: invalid file at ${filePath} (${validation.errors.length} error(s); run "mem-log.ts micro-skills validate")\n`,
+  );
+}
+
+function reportFlawedRecallTraceReminder(projectKey: string): void {
+  let tracesFile: string;
+  try {
+    tracesFile = recallTracesPath(resolveEpisodicRoot(), projectKey);
+  } catch {
+    return;
+  }
+
+  let readResult: ReturnType<typeof readRecallTraces>;
+  try {
+    readResult = readRecallTraces(tracesFile);
+  } catch {
+    return;
+  }
+  if (readResult.missing) return;
+
+  const undistilledFlawed = countUndistilledFlawedTraces(readResult.traces);
+  if (undistilledFlawed >= RECOMMENDED_FLAWED_THRESHOLD) {
+    process.stderr.write(
+      `hindsight: ${undistilledFlawed} undistilled flawed recall trace(s) for ${projectKey}; run "mem-log.ts distill-prompt" to refine project micro-skills\n`,
+    );
+  }
 }
 
 function searchableText(entry: Record<string, unknown>): string[] {
@@ -1180,7 +1242,11 @@ function recallEntries(options: ParsedOptions, vaultDir: string): void {
   }
 
   reportOmittedEntries(entries, emitted);
-  if (projectKey !== undefined) reportEpisodicAnchor(projectKey);
+  if (projectKey !== undefined) {
+    reportEpisodicAnchor(projectKey);
+    reportProjectMicroSkills(vaultDir, projectKey);
+    reportFlawedRecallTraceReminder(projectKey);
+  }
 }
 
 function getEntry(options: ParsedOptions, vaultDir: string): void {
