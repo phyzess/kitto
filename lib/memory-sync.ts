@@ -195,6 +195,8 @@ const STRIPPED_GIT_ENV = [
   'GIT_PREFIX',
 ];
 
+const GIT_IDENTITY_ARGS = ['-c', 'user.name=Kitto', '-c', 'user.email=kitto@local'];
+
 function runGit(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env): { status: number; stdout: string; stderr: string } {
   const cleanEnv: NodeJS.ProcessEnv = { ...env, GIT_TERMINAL_PROMPT: '0' };
   for (const key of STRIPPED_GIT_ENV) delete cleanEnv[key];
@@ -204,16 +206,17 @@ function runGit(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.en
     encoding: 'utf8',
     timeout: gitTimeoutMs(args),
   });
+  const stderr = (result.stderr ?? '').trim() || result.error?.message || '';
   return {
     status: result.status ?? 1,
     stdout: (result.stdout ?? '').trim(),
-    stderr: (result.stderr ?? '').trim(),
+    stderr,
   };
 }
 
 function gitOrThrow(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env): string {
   const res = runGit(cwd, args, env);
-  if (res.status !== 0) throw new Error(res.stderr || `git ${args[0]} failed`);
+  if (res.status !== 0) throw new Error(res.stderr || res.stdout || `git ${args.join(' ')} failed (exit ${res.status})`);
   return res.stdout;
 }
 
@@ -480,11 +483,7 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
     if (pending.length) {
       await scanSecretsInVault(plan.vaultDir, pending);
       gitOrThrow(plan.vaultDir, ['add', '-A'], env);
-      gitOrThrow(
-        plan.vaultDir,
-        ['-c', 'user.name=Kitto', '-c', 'user.email=kitto@local', 'commit', '-m', `memory sync (${hostname()})`],
-        env,
-      );
+      gitOrThrow(plan.vaultDir, [...GIT_IDENTITY_ARGS, 'commit', '-m', `memory sync (${hostname()})`], env);
     }
 
     if (plan.remoteName) {
@@ -496,9 +495,12 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
         if (!localSha) {
           gitOrThrow(plan.vaultDir, ['checkout', '-B', plan.branch, remoteRef], env);
         } else {
-          const mergeRes = runGit(plan.vaultDir, ['merge', '--no-edit', remoteRef], env);
+          const mergeRes = runGit(plan.vaultDir, [...GIT_IDENTITY_ARGS, 'merge', '--no-edit', remoteRef], env);
           if (mergeRes.status !== 0) {
             const conflicted = runGit(plan.vaultDir, ['diff', '--name-only', '--diff-filter=U'], env).stdout.split('\n').filter(Boolean);
+            if (!conflicted.length && runGit(plan.vaultDir, ['rev-parse', '--verify', 'MERGE_HEAD'], env).status !== 0) {
+              throw new Error(mergeRes.stderr || mergeRes.stdout || 'git merge failed');
+            }
             for (const rel of conflicted) {
               const localText = runGit(plan.vaultDir, ['show', `:2:${rel}`], env).stdout;
               const remoteText = runGit(plan.vaultDir, ['show', `:3:${rel}`], env).stdout;
@@ -514,11 +516,7 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
                 conflicts.push(artifact);
               }
             }
-            gitOrThrow(
-              plan.vaultDir,
-              ['-c', 'user.name=Kitto', '-c', 'user.email=kitto@local', 'commit', '-m', `memory merge (${hostname()})`],
-              env,
-            );
+            gitOrThrow(plan.vaultDir, [...GIT_IDENTITY_ARGS, 'commit', '-m', `memory merge (${hostname()})`], env);
           }
         }
       }

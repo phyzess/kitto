@@ -32,6 +32,9 @@ function makeSandbox(t: TestContext) {
     KITTO_UPDATE_CHECK: '0',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'user.useConfigOnly',
+    GIT_CONFIG_VALUE_0: 'true',
   };
   mkdirSync(env.HOME!, { recursive: true });
   return { realBase, linkBase, env };
