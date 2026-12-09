@@ -31,12 +31,14 @@ type Command = 'ingest' | 'prune' | 'search' | 'read' | 'stats' | 'date' | 'stat
 type FileFilter = 'turns' | 'episodes' | 'all';
 type SingleFileKind = 'turns' | 'episodes';
 type SearchMode = 'compact' | 'full';
+type SearchOrder = 'newest' | 'oldest';
 type StatsBy = 'day' | 'session' | 'role' | 'status';
 type DateSubcommand = 'window' | 'diff';
 
 type ProjectCounters = {
   turnsSeq: number;
   episodesSeq: number;
+  prunedBefore?: string;
 };
 
 type EpisodicIndex = {
@@ -89,7 +91,10 @@ type ParsedOptions = {
   dirExplicit: boolean;
   projectOverride: string | undefined;
   allProjects: boolean;
+  includeUnscoped: boolean;
   limit: number;
+  offset: number;
+  order: SearchOrder;
   maxChars: number;
   mode: SearchMode;
   shard: string | undefined;
@@ -121,17 +126,19 @@ const OFFSET_RE = /^([+-]?\d+)([dwm])$/iu;
 
 const USAGE = `Usage: mem-log.ts <command> [options]
 
-Write commands (acquire episodic lock):
+Write commands (acquire global episodic.lock):
   ingest [--incremental|--rebuild] [--hosts pi,claude,codex,agy,dsh] [--home <dir>] [--episodic-dir <dir>] [--json]
   prune --before <YYYY-MM> [--dir <path>] [--all-projects] [--episodic-dir <dir>] [--json]
+        (defaults to current working directory's project; pass --all-projects to prune every project)
 
 Read-only commands (zero-write, lock-free by default; pass --refresh to ingest first):
   search <regex> [--file turns|episodes|all] [--role user|assistant] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
-                 [--dir <path>] [--all-projects] [--limit <N>] [--max-chars <N>] [--mode compact|full] [--refresh] [--json]
+                 [--dir <path>] [--include-unscoped] [--all-projects] [--order newest|oldest] [--offset <N>]
+                 [--limit <N>] [--max-chars <N>] [--mode compact|full] [--refresh] [--json]
   read [--file turns|episodes] [--shard YYYY-MM] [--from-seq <N> --to-seq <M> | --around-seq <N> [--radius <R>] | --tail <N>]
        [--dir <path>] [--project <key>] [--max-chars <N>] [--refresh] [--json]
   stats <regex> [--by day|session|role|status] [--file turns|episodes|all] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
-                [--dir <path>] [--all-projects] [--refresh] [--json]
+                [--dir <path>] [--include-unscoped] [--all-projects] [--refresh] [--json]
   date window --ref YYYY-MM-DD --offset <±Nd|±Nw|±Nm>
   date diff <YYYY-MM-DD> <YYYY-MM-DD>
   status [--dir <path>] [--all-projects] [--refresh] [--home <dir>] [--hosts <list>] [--episodic-dir <dir>] [--json]
@@ -254,7 +261,10 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
   let dirExplicit = false;
   let projectOverride: string | undefined;
   let allProjects = false;
+  let includeUnscoped = false;
   let limit = DEFAULT_SEARCH_LIMIT;
+  let offset = 0;
+  let order: SearchOrder = 'newest';
   let maxChars = first === 'read' ? DEFAULT_READ_MAX_CHARS : DEFAULT_SEARCH_MAX_CHARS;
   let mode: SearchMode = 'compact';
   let shard: string | undefined;
@@ -286,6 +296,13 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
     }
     if (arg === '--all-projects') {
       allProjects = true;
+      continue;
+    }
+    if (arg === '--include-unscoped') {
+      if (first !== 'search' && first !== 'stats') {
+        fail('--include-unscoped is only valid with search or stats');
+      }
+      includeUnscoped = true;
       continue;
     }
     if (arg === '--refresh') {
@@ -369,6 +386,20 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
     } else if (arg === '--limit') {
       if (first !== 'search') fail('--limit is only valid with search');
       limit = parseNonNegativeInt(nextValue(), '--limit');
+    } else if (arg === '--offset') {
+      if (first === 'search') {
+        offset = parseNonNegativeInt(nextValue(), '--offset');
+      } else if (first === 'date') {
+        dateOffset = nextValue(true);
+        if (!OFFSET_RE.test(dateOffset)) fail(`invalid --offset value: ${dateOffset}; expected ±Nd, ±Nw, or ±Nm`);
+      } else {
+        fail('--offset is only valid with search or date');
+      }
+    } else if (arg === '--order') {
+      if (first !== 'search') fail('--order is only valid with search');
+      const value = nextValue();
+      if (value !== 'newest' && value !== 'oldest') fail(`invalid --order value: ${value}; expected newest or oldest`);
+      order = value;
     } else if (arg === '--max-chars') {
       if (first !== 'search' && first !== 'read') fail('--max-chars is only valid with search or read');
       maxChars = parsePositiveInt(nextValue(), '--max-chars');
@@ -407,10 +438,6 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
       const value = nextValue();
       parseStrictUtcDate(value, '--ref');
       dateRef = value;
-    } else if (arg === '--offset') {
-      if (first !== 'date') fail('--offset is only valid with date');
-      dateOffset = nextValue(true);
-      if (!OFFSET_RE.test(dateOffset)) fail(`invalid --offset value: ${dateOffset}; expected ±Nd, ±Nw, or ±Nm`);
     } else if (!arg.startsWith('-')) {
       positionals.push(arg);
     } else {
@@ -463,7 +490,10 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
     dirExplicit,
     projectOverride,
     allProjects,
+    includeUnscoped,
     limit,
+    offset,
+    order,
     maxChars,
     mode,
     shard,
@@ -548,21 +578,34 @@ function emptyIndex(): EpisodicIndex {
 function readIndexReadOnly(episodicDir: string): EpisodicIndex | null {
   const path = indexPath(episodicDir);
   if (!existsSync(path)) return null;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
-    if (!isPlainRecord(parsed) || parsed.version !== 1) return null;
-    const projects = isPlainRecord(parsed.projects) ? (parsed.projects as Record<string, ProjectCounters>) : {};
-    const sources = isPlainRecord(parsed.sources) ? (parsed.sources as Record<string, SourceWatermark>) : {};
-    return {
-      version: 1,
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
-      prunedBefore: typeof parsed.prunedBefore === 'string' ? parsed.prunedBefore : undefined,
-      projects,
-      sources,
-    };
-  } catch {
-    return null;
+    parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+  } catch (error) {
+    throw new Error(`corrupt episodic index at ${path}: ${(error as Error).message}; repair it or run "mem-log.ts ingest --rebuild"`, {
+      cause: error,
+    });
   }
+  if (!isPlainRecord(parsed)) {
+    throw new Error(`corrupt episodic index at ${path}: root must be a JSON object; repair it or run "mem-log.ts ingest --rebuild"`);
+  }
+  if (parsed.version !== 1) {
+    throw new Error(
+      `unsupported episodic index version ${String(parsed.version)} at ${path} (expected 1); run "mem-log.ts ingest --rebuild" or upgrade mem-log`,
+    );
+  }
+  if (!isPlainRecord(parsed.projects) || !isPlainRecord(parsed.sources)) {
+    throw new Error(
+      `corrupt episodic index at ${path}: missing valid "projects" or "sources" map; repair it or run "mem-log.ts ingest --rebuild"`,
+    );
+  }
+  return {
+    version: 1,
+    updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+    prunedBefore: typeof parsed.prunedBefore === 'string' ? parsed.prunedBefore : undefined,
+    projects: parsed.projects as Record<string, ProjectCounters>,
+    sources: parsed.sources as Record<string, SourceWatermark>,
+  };
 }
 
 function withEpisodicLock<T>(episodicDir: string, fn: () => T): T {
@@ -622,6 +665,7 @@ function runIngest(episodicDir: string, options: { rebuild: boolean; home?: stri
     });
 
     const projectKeyCache = new Map<string, string>();
+    const agyWorkspaceCache = new Map<string, Map<string, string>>();
     const resolveProjectKeyForCwd = (cwd: string | null): string => {
       if (cwd === null || cwd.trim().length === 0) return '_unscoped';
       const cached = projectKeyCache.get(cwd);
@@ -646,6 +690,7 @@ function runIngest(episodicDir: string, options: { rebuild: boolean; home?: stri
       const result = parseHostSource(source, {
         watermark: existingWm,
         episodicDir,
+        agyWorkspaceCache,
         resolveProjectKeyForCwd,
       });
 
@@ -856,17 +901,27 @@ function compileQueryRegex(pattern: string): RegExp {
   }
 }
 
+function truncateToChars(value: string, maxLen: number): string {
+  if (maxLen <= 0) return '';
+  if (value.length <= maxLen) return value;
+  if (maxLen <= 3) return value.slice(0, maxLen);
+  return `${value.slice(0, maxLen - 3)}...`;
+}
+
 function resolveTargetProjectKeys(episodicDir: string, options: ParsedOptions, index: EpisodicIndex | null): string[] {
   if (options.allProjects) return listProjectKeysReadOnly(episodicDir, index);
   if (options.projectOverride) return [options.projectOverride];
-  return [resolveProjectKey(options.dir)];
+  const primary = resolveProjectKey(options.dir);
+  if (options.includeUnscoped && primary !== '_unscoped') {
+    return [primary, '_unscoped'];
+  }
+  return [primary];
 }
 
 function handlePrune(episodicDir: string, options: ParsedOptions): void {
   const result = withEpisodicLock(episodicDir, () => {
     const index = readIndexReadOnly(episodicDir);
-    const targetKeys =
-      options.dirExplicit && !options.allProjects ? [resolveProjectKey(options.dir)] : listProjectKeysReadOnly(episodicDir, index);
+    const targetKeys = options.allProjects ? listProjectKeysReadOnly(episodicDir, index) : [resolveProjectKey(options.dir)];
 
     const deletedShards: string[] = [];
     for (const projectKey of targetKeys) {
@@ -881,14 +936,23 @@ function handlePrune(episodicDir: string, options: ParsedOptions): void {
     }
 
     if (index !== null) {
-      const nextPrunedBefore = index.prunedBefore && index.prunedBefore > options.before ? index.prunedBefore : options.before;
-      index.prunedBefore = nextPrunedBefore;
+      if (options.allProjects) {
+        const nextPrunedBefore = index.prunedBefore && index.prunedBefore > options.before ? index.prunedBefore : options.before;
+        index.prunedBefore = nextPrunedBefore;
+      }
+      for (const projectKey of targetKeys) {
+        const counters = index.projects[projectKey];
+        if (counters) {
+          counters.prunedBefore = counters.prunedBefore && counters.prunedBefore > options.before ? counters.prunedBefore : options.before;
+        }
+      }
       index.updatedAt = new Date().toISOString();
       writePrivateFileAtomic(indexPath(episodicDir), `${JSON.stringify(index, null, 2)}\n`);
     }
 
     return {
       before: options.before,
+      scope: options.allProjects ? 'all-projects' : targetKeys[0],
       deletedCount: deletedShards.length,
       deletedShards,
     };
@@ -904,8 +968,12 @@ function handlePrune(episodicDir: string, options: ParsedOptions): void {
   }
 }
 
-function collectMatchingRows(episodicDir: string, options: ParsedOptions, index: EpisodicIndex | null, queryRe: RegExp): ParsedRow[] {
-  const targetKeys = resolveTargetProjectKeys(episodicDir, options, index);
+function collectMatchingRowsForProjects(
+  episodicDir: string,
+  targetKeys: readonly string[],
+  options: Pick<ParsedOptions, 'since' | 'until' | 'role' | 'fileFilter'>,
+  queryRe: RegExp,
+): ParsedRow[] {
   const sinceMonth = options.since ? options.since.slice(0, 7) : null;
   const untilMonth = options.until ? options.until.slice(0, 7) : null;
   const effectiveFileFilter: FileFilter = options.role !== undefined ? 'turns' : options.fileFilter;
@@ -933,6 +1001,11 @@ function collectMatchingRows(episodicDir: string, options: ParsedOptions, index:
   return hits;
 }
 
+function collectMatchingRows(episodicDir: string, options: ParsedOptions, index: EpisodicIndex | null, queryRe: RegExp): ParsedRow[] {
+  const targetKeys = resolveTargetProjectKeys(episodicDir, options, index);
+  return collectMatchingRowsForProjects(episodicDir, targetKeys, options, queryRe);
+}
+
 function handleSearch(episodicDir: string, options: ParsedOptions): void {
   const queryRe = compileQueryRegex(options.regex);
   if (options.refresh) {
@@ -944,7 +1017,27 @@ function handleSearch(episodicDir: string, options: ParsedOptions): void {
   }
 
   const allHits = collectMatchingRows(episodicDir, options, index, queryRe);
+  allHits.sort((a, b) => {
+    const cmp =
+      a.time.localeCompare(b.time) || a.seq - b.seq || a.projectKey.localeCompare(b.projectKey) || a.fileKind.localeCompare(b.fileKind);
+    return options.order === 'newest' ? -cmp : cmp;
+  });
   const totalHits = allHits.length;
+
+  if (
+    totalHits === 0 &&
+    !options.allProjects &&
+    !options.includeUnscoped &&
+    !options.projectOverride &&
+    existsSync(join(episodicDir, '_unscoped'))
+  ) {
+    const unscopedHits = collectMatchingRowsForProjects(episodicDir, ['_unscoped'], options, queryRe);
+    if (unscopedHits.length > 0) {
+      process.stderr.write(
+        `mem-log: 0 hits in project ${resolveProjectKey(options.dir)}, but ${unscopedHits.length} hit(s) exist in _unscoped; pass --include-unscoped or --all-projects\n`,
+      );
+    }
+  }
 
   type FormattedHit = {
     project: string;
@@ -959,21 +1052,30 @@ function handleSearch(episodicDir: string, options: ParsedOptions): void {
     line: string;
   };
 
+  const pagedHits = options.offset > 0 ? allHits.slice(options.offset) : allHits;
   const shownHits: FormattedHit[] = [];
   let usedChars = 0;
+  let anyEntryTruncated = false;
 
-  for (const row of allHits) {
+  for (const row of pagedHits) {
     if (shownHits.length >= options.limit) break;
     const projected = options.mode === 'compact' ? extractCompactSnippet(row.text, queryRe) : row.text;
     const ref = `${row.shardFile}#seq${row.seq}`;
     const label = rowRoleLabel(row);
-    const projectPrefix = options.allProjects ? `[${row.projectKey}] ` : '';
-    let line = `${projectPrefix}${ref} | ${row.time} | ${row.hostSid} | ${label} | ${projected}`;
+    const projectPrefix = options.allProjects || options.includeUnscoped ? `[${row.projectKey}] ` : '';
+    const prefix = `${projectPrefix}${ref} | ${row.time} | ${row.hostSid} | ${label} | `;
+    let text = projected;
+    let line = `${prefix}${text}`;
 
-    const addition = (shownHits.length > 0 ? 1 : 0) + line.length;
-    if (usedChars + addition > options.maxChars) {
-      if (shownHits.length === 0 && options.maxChars > 20) {
-        line = `${line.slice(0, options.maxChars - 3)}...`;
+    const sepCost = shownHits.length > 0 ? 1 : 0;
+    const remaining = options.maxChars - usedChars - sepCost;
+    if (line.length > remaining) {
+      if (shownHits.length === 0) {
+        const availText = Math.max(0, remaining - prefix.length);
+        text = truncateToChars(projected, availText);
+        line = truncateToChars(`${prefix}${text}`, Math.max(0, remaining));
+        anyEntryTruncated = true;
+        usedChars += sepCost + line.length;
         shownHits.push({
           project: row.projectKey,
           ref,
@@ -983,14 +1085,14 @@ function handleSearch(episodicDir: string, options: ParsedOptions): void {
           time: row.time,
           hostSid: row.hostSid,
           label,
-          text: projected,
+          text,
           line,
         });
       }
       break;
     }
 
-    usedChars += addition;
+    usedChars += sepCost + line.length;
     shownHits.push({
       project: row.projectKey,
       ref,
@@ -1000,17 +1102,19 @@ function handleSearch(episodicDir: string, options: ParsedOptions): void {
       time: row.time,
       hostSid: row.hostSid,
       label,
-      text: projected,
+      text,
       line,
     });
   }
 
-  const truncated = shownHits.length < totalHits;
+  const truncated = options.offset + shownHits.length < totalHits || anyEntryTruncated;
   if (options.json) {
     process.stdout.write(
       `${JSON.stringify({
         query: options.regex,
         mode: options.mode,
+        order: options.order,
+        offset: options.offset,
         total_hits: totalHits,
         shown: shownHits.length,
         truncated,
@@ -1023,7 +1127,11 @@ function handleSearch(episodicDir: string, options: ParsedOptions): void {
   for (const hit of shownHits) {
     process.stdout.write(`${hit.line}\n`);
   }
-  process.stdout.write(`${JSON.stringify({ total_hits: totalHits, shown: shownHits.length, truncated })}\n`);
+  const footer =
+    options.offset > 0
+      ? { total_hits: totalHits, shown: shownHits.length, offset: options.offset, truncated }
+      : { total_hits: totalHits, shown: shownHits.length, truncated };
+  process.stdout.write(`${JSON.stringify(footer)}\n`);
 }
 
 function handleRead(episodicDir: string, options: ParsedOptions): void {
@@ -1039,13 +1147,16 @@ function handleRead(episodicDir: string, options: ParsedOptions): void {
   const projectKey = options.projectOverride ?? resolveProjectKey(options.dir);
   const projDir = projectDirPath(episodicDir, projectKey);
   const allShards = listShardFiles(projDir, fileKind);
+  const effectivePrunedBefore = index?.projects[projectKey]?.prunedBefore ?? index?.prunedBefore;
 
   if (options.shard !== undefined) {
     const shardFile = `${fileKind}-${options.shard}.tsv`;
     const fullPath = join(projDir, shardFile);
     if (!existsSync(fullPath)) {
       const reason =
-        index?.prunedBefore && options.shard < index.prunedBefore ? `pruned before ${index.prunedBefore}` : 'shard pruned or not found';
+        effectivePrunedBefore && options.shard < effectivePrunedBefore
+          ? `pruned before ${effectivePrunedBefore}`
+          : 'shard pruned or not found';
       const message = `[PRUNED_SHARD] ${shardFile} (${reason})`;
       if (options.json) {
         process.stdout.write(
@@ -1102,6 +1213,7 @@ function handleRead(episodicDir: string, options: ParsedOptions): void {
         }
       }
     }
+    matched.sort((a, b) => a.seq - b.seq);
   }
 
   // Detect pruned seq range when reading without --shard
@@ -1132,25 +1244,33 @@ function handleRead(episodicDir: string, options: ParsedOptions): void {
 
   const totalInRange = matched.length;
   const cappedByCount = matched.slice(0, HARD_READ_ENTRY_CAP);
-  const shownEntries: Array<{ row: ParsedRow; line: string }> = [];
+  const shownEntries: Array<{ row: ParsedRow; text: string; line: string }> = [];
   let usedChars = 0;
+  let anyEntryTruncated = false;
 
   for (const row of cappedByCount) {
     const ref = `${row.shardFile}#seq${row.seq}`;
-    let line = `${ref} | ${row.time} | ${row.hostSid} | ${rowRoleLabel(row)} | ${row.text}`;
-    const addition = (shownEntries.length > 0 ? 1 : 0) + line.length;
-    if (usedChars + addition > options.maxChars) {
-      if (shownEntries.length === 0 && options.maxChars > 20) {
-        line = `${line.slice(0, options.maxChars - 3)}...`;
-        shownEntries.push({ row, line });
+    const prefix = `${ref} | ${row.time} | ${row.hostSid} | ${rowRoleLabel(row)} | `;
+    let text = row.text;
+    let line = `${prefix}${text}`;
+    const sepCost = shownEntries.length > 0 ? 1 : 0;
+    const remaining = options.maxChars - usedChars - sepCost;
+    if (line.length > remaining) {
+      if (shownEntries.length === 0) {
+        const availText = Math.max(0, remaining - prefix.length);
+        text = truncateToChars(row.text, availText);
+        line = truncateToChars(`${prefix}${text}`, Math.max(0, remaining));
+        anyEntryTruncated = true;
+        usedChars += sepCost + line.length;
+        shownEntries.push({ row, text, line });
       }
       break;
     }
-    usedChars += addition;
-    shownEntries.push({ row, line });
+    usedChars += sepCost + line.length;
+    shownEntries.push({ row, text, line });
   }
 
-  const truncated = shownEntries.length < totalInRange;
+  const truncated = shownEntries.length < totalInRange || anyEntryTruncated;
   if (options.json) {
     process.stdout.write(
       `${JSON.stringify({
@@ -1161,14 +1281,14 @@ function handleRead(episodicDir: string, options: ParsedOptions): void {
         total_in_range: totalInRange,
         shown: shownEntries.length,
         truncated,
-        entries: shownEntries.map(({ row }) => ({
+        entries: shownEntries.map(({ row, text }) => ({
           ref: `${row.shardFile}#seq${row.seq}`,
           shard: row.shard,
           seq: row.seq,
           time: row.time,
           hostSid: row.hostSid,
           label: rowRoleLabel(row),
-          text: row.text,
+          text,
         })),
       })}\n`,
     );

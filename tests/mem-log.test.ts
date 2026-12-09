@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
 import {
   appendFileSync,
@@ -16,9 +16,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
+import { detectSelfSearchPlaceholder, truncateEpisodeSummary } from '../skills/hindsight/lib/host-parsers.ts';
 import { resolveProjectKey } from '../skills/hindsight/lib/project-key.ts';
 import { detectSecret, redactSecrets } from '../skills/hindsight/lib/secrets.ts';
 
@@ -54,15 +56,31 @@ function snapshotTree(root: string): Record<string, { size: number; mtimeMs: num
   return snap;
 }
 
-function createFakeZstdBin(base: string): string {
-  const bin = join(base, 'fake-zstd-bin');
+function createFakeZstdBin(base: string, exitCode = 0): string {
+  const bin = join(base, exitCode === 0 ? 'fake-zstd-bin' : `fake-zstd-bin-rc${exitCode}`);
   mkdirSync(bin, { recursive: true });
   writeFileSync(
     join(bin, 'zstd'),
-    `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' -e 'const fs=require("node:fs");process.stdout.write(fs.readFileSync(process.argv[1]))' "$2"\n`,
+    `#!/bin/sh\n'${process.execPath.replaceAll("'", "'\\''")}' -e 'const fs=require("node:fs");process.stdout.write(fs.readFileSync(process.argv[1]))' "$2"\nexit ${exitCode}\n`,
     { mode: 0o755 },
   );
   return bin;
+}
+
+function writeAgyConversationSummariesDb(agyHome: string, entries: ReadonlyArray<{ id: string; workspacePaths: string[] }>): void {
+  mkdirSync(agyHome, { recursive: true });
+  const dbPath = join(agyHome, 'conversation_summaries.db');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text PRIMARY KEY, workspace_uris text NOT NULL)');
+    const stmt = db.prepare('INSERT OR REPLACE INTO conversation_summaries (conversation_id, workspace_uris) VALUES (?, ?)');
+    for (const entry of entries) {
+      const uris = entry.workspacePaths.map((p) => pathToFileURL(p).href);
+      stmt.run(entry.id, JSON.stringify(uris));
+    }
+  } finally {
+    db.close();
+  }
 }
 
 function writeDshZstdFixture(filePath: string, content: string): { useRealZstd: boolean } {
@@ -226,45 +244,57 @@ test('ingests all 5 hosts (pi, claude, codex, agy with truncated_fields, dsh .zs
     ].join('\n') + '\n',
   );
 
-  // 4. AGY fixture with Active Workspaces cwd extraction and truncated_fields
+  // 4. AGY fixture using real agy row shapes (conversation_summaries.db for workspace_uris + double-JSON-encoded args + truncated_fields)
+  writeAgyConversationSummariesDb(join(realHome, '.gemini/antigravity-cli'), [{ id: 'agy-sess-1234', workspacePaths: [projectDir] }]);
   const agyTranscriptPath = join(realHome, '.gemini/antigravity-cli/brain/agy-sess-1234/.system_generated/logs/transcript.jsonl');
   writeFileSync(
     agyTranscriptPath,
     [
       JSON.stringify({
         step_index: 0,
-        type: 'SYSTEM_MESSAGE',
-        created_at: '2026-12-04T13:00:00Z',
-        content: `Active Workspaces:\n- ${projectDir}\n`,
-      }),
-      JSON.stringify({
-        step_index: 1,
+        source: 'USER_EXPLICIT',
         type: 'USER_INPUT',
+        status: 'DONE',
         created_at: '2026-12-04T13:01:00Z',
         content: 'Agy user prompt truncated example',
         truncated_fields: ['content'],
       }),
       JSON.stringify({
-        step_index: 2,
+        step_index: 1,
+        source: 'MODEL',
         type: 'PLANNER_RESPONSE',
+        status: 'DONE',
         created_at: '2026-12-04T13:02:00Z',
+        model: 'gemini-4-neon-high',
+        thinking: 'internal agy thinking must not leak',
         content: 'Agy assistant reply with command',
-        tool_calls: [{ name: 'run_command', args: { CommandLine: 'git status' } }],
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: '"git status"', WaitMsBeforeAsync: '5000', toolSummary: '"Git status"' } },
+        ],
       }),
       JSON.stringify({
-        step_index: 3,
+        step_index: 2,
+        source: 'MODEL',
         type: 'GENERIC',
+        status: 'DONE',
         created_at: '2026-12-04T13:03:00Z',
-        content: 'On branch main',
+        content: 'Created At: 2026-12-04T13:03:00Z\nCompleted At: 2026-12-04T13:03:01Z\nCommand exited with code 0.\n\nOn branch main',
         truncated_fields: ['content'],
       }),
     ].join('\n') + '\n',
   );
 
-  // 4b. AGY session with NO cwd -> _unscoped
+  // 4b. AGY session absent from conversation_summaries.db -> _unscoped
   writeFileSync(
     join(realHome, '.gemini/antigravity-cli/brain/agy-unscoped-99/.system_generated/logs/transcript.jsonl'),
-    `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-04T14:00:00Z', content: 'Unscoped agy message' })}\n`,
+    `${JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-04T14:00:00Z',
+      content: 'Unscoped agy message',
+    })}\n`,
   );
 
   // 5. DSH .zstd fixture
@@ -320,20 +350,21 @@ test('ingests all 5 hosts (pi, claude, codex, agy with truncated_fields, dsh .zs
   assert.match(turnsTsv, /\tcodex:codex-98\tuser\tCodex user asks for vitest run$/m);
   assert.match(turnsTsv, /\tcodex:codex-98\tassistant\tCodex assistant found failing test\.$/m);
   assert.doesNotMatch(turnsTsv, /developer system prompt ignored/);
-  assert.match(turnsTsv, /\tagy:agy-sess\tuser\tAgy user prompt truncated example \[agy:truncated_line=2\]$/m);
+  assert.match(turnsTsv, /\tagy:agy-sess\tuser\tAgy user prompt truncated example \[agy:truncated_line=1\]$/m);
   assert.match(turnsTsv, /\tagy:agy-sess\tassistant\tAgy assistant reply with command$/m);
+  assert.doesNotMatch(turnsTsv, /internal agy thinking must not leak/);
   assert.match(turnsTsv, /\tdsh:dsh-sess\tuser\tDSH user asks about zstd logs$/m);
   assert.match(turnsTsv, /\tdsh:dsh-sess\tassistant\tDSH assistant explains zstd watermark$/m);
   assert.match(unscopedTsv, /\tagy:agy-unsc\tuser\tUnscoped agy message$/m);
 
-  // Episode truncation (>4096 chars) + kinds/statuses + agy truncated_line=4
+  // Episode truncation (>4096 chars) + kinds/statuses + agy unquoted double-JSON CommandLine + truncated_line=3
   assert.match(episodesTsv, /\tpi:pi-12345\ttest\tok\t\[bash\] npm test => HEAD_MARKER_.* \[TRUNCATED total=\d+B\] .*_TAIL_MARKER$/m);
   assert.match(episodesTsv, /\tclaude:claude-a\tedit\tok\t\[Edit\] lib\/memory-sync\.ts => Updated lib\/memory-sync\.ts$/m);
   assert.match(
     episodesTsv,
     /\tcodex:codex-98\ttest\tfail\t\[exec_command\] vitest run => FAIL tests\/x\.test\.ts Command exited with code 1$/m,
   );
-  assert.match(episodesTsv, /\tagy:agy-sess\tcmd\tok\t\[run_command\] git status => On branch main \[agy:truncated_line=4\]$/m);
+  assert.match(episodesTsv, /\tagy:agy-sess\tcmd\tok\t\[run_command\] git status => .*On branch main \[agy:truncated_line=3\]$/m);
   assert.match(episodesTsv, /\tdsh:dsh-sess\tcmd\tok\t\[bash\] ls -la => total 42$/m);
 
   // Permissions: 0700 dirs, 0600 files
@@ -342,10 +373,18 @@ test('ingests all 5 hosts (pi, claude, codex, agy with truncated_fields, dsh .zs
   assert.equal(statSync(join(episodicDir, 'index.json')).mode & 0o777, 0o600);
   assert.equal(statSync(join(episodicDir, 'projects', projectKey, 'turns-2026-12.tsv')).mode & 0o777, 0o600);
 
-  // Incremental append on agy preserves exact 1-based truncated_line=5
+  // Incremental append on agy preserves exact 1-based truncated_line=4
   appendFileSync(
     agyTranscriptPath,
-    `${JSON.stringify({ step_index: 4, type: 'USER_INPUT', created_at: '2026-12-04T13:05:00Z', content: 'Second truncated agy turn', truncated_fields: ['content'] })}\n`,
+    `${JSON.stringify({
+      step_index: 3,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-04T13:05:00Z',
+      content: 'Second truncated agy turn',
+      truncated_fields: ['content'],
+    })}\n`,
   );
   const incRes = runMemLog(['ingest', '--home', linkedHome, '--episodic-dir', episodicDir, '--json'], { env });
   assert.equal(incRes.status, 0, incRes.stderr);
@@ -354,7 +393,7 @@ test('ingests all 5 hosts (pi, claude, codex, agy with truncated_fields, dsh .zs
   assert.equal(incSummary.filesSkipped, 5);
   assert.equal(incSummary.turnsAdded, 1);
   const turnsAfter = readFileSync(join(episodicDir, 'projects', projectKey, 'turns-2026-12.tsv'), 'utf8');
-  assert.match(turnsAfter, /Second truncated agy turn \[agy:truncated_line=5\]$/m);
+  assert.match(turnsAfter, /Second truncated agy turn \[agy:truncated_line=4\]$/m);
 
   // Third ingest with no changes skips everything in O(1)
   const noopRes = runMemLog(['ingest', '--home', linkedHome, '--episodic-dir', episodicDir, '--json'], { env });
@@ -362,6 +401,39 @@ test('ingests all 5 hosts (pi, claude, codex, agy with truncated_fields, dsh .zs
   const noopSummary = JSON.parse(noopRes.stdout);
   assert.equal(noopSummary.filesUpdated, 0);
   assert.equal(noopSummary.filesSkipped, 6);
+
+  // Default search does not mix _unscoped, emits helpful stderr hint when 0 project hits exist, and --include-unscoped returns _unscoped hits
+  const unscopedMiss = runMemLog([
+    'search',
+    'Unscoped agy message',
+    '--dir',
+    projectDir,
+    '--home',
+    linkedHome,
+    '--episodic-dir',
+    episodicDir,
+    '--json',
+  ]);
+  assert.equal(unscopedMiss.status, 0, unscopedMiss.stderr);
+  assert.equal(JSON.parse(unscopedMiss.stdout).total_hits, 0);
+  assert.match(unscopedMiss.stderr, /exist in _unscoped; pass --include-unscoped/);
+
+  const unscopedHit = runMemLog([
+    'search',
+    'Unscoped agy message',
+    '--dir',
+    projectDir,
+    '--include-unscoped',
+    '--home',
+    linkedHome,
+    '--episodic-dir',
+    episodicDir,
+    '--json',
+  ]);
+  assert.equal(unscopedHit.status, 0, unscopedHit.stderr);
+  const unscopedJson = JSON.parse(unscopedHit.stdout);
+  assert.equal(unscopedJson.total_hits, 1);
+  assert.equal(unscopedJson.hits[0].project, '_unscoped');
 });
 
 test('gracefully skips dsh .zstd sessions with stderr diagnostic when zstd is missing from PATH', (t: TestContext) => {
@@ -823,7 +895,7 @@ test('search compact truncation metadata, bilingual regex, read ranges/100-cap, 
 
   assert.equal(runMemLog(['ingest', '--home', home, '--episodic-dir', episodicDir]).status, 0);
 
-  // Symlinked --dir matches realProject key
+  // Symlinked --dir matches realProject key (default order is newest-first)
   const searchBilingual = runMemLog([
     'search',
     '记忆库|memory-sync',
@@ -839,11 +911,12 @@ test('search compact truncation metadata, bilingual regex, read ranges/100-cap, 
   assert.equal(searchBilingual.status, 0, searchBilingual.stderr);
   const outLines = searchBilingual.stdout.trim().split('\n');
   assert.equal(outLines.length, 3); // 2 hits + 1 JSON footer
-  assert.match(outLines[0], /^turns-2026-12\.tsv#seq1 \| 2026-12-01 10:00 \| pi:pi-q1234 \| user \| \.\.\./);
-  assert.ok(outLines[0].length < 360, 'compact snippet should project ±120 chars around match');
+  assert.match(outLines[0], /^turns-2026-12\.tsv#seq2 \| 2026-12-02 10:00 \| pi:pi-q1234 \| assistant \|/);
+  assert.match(outLines[1], /^turns-2026-12\.tsv#seq1 \| 2026-12-01 10:00 \| pi:pi-q1234 \| user \| \.\.\./);
+  assert.ok(outLines[1].length < 360, 'compact snippet should project ±120 chars around match');
   assert.deepEqual(JSON.parse(outLines[2]), { total_hits: 2, shown: 2, truncated: false });
 
-  // Truncation metadata when --limit is smaller than total_hits
+  // Truncation metadata when --limit is smaller than total_hits (newest-first default + --offset + --order oldest)
   const searchTrunc = runMemLog([
     'search',
     'vault',
@@ -859,9 +932,38 @@ test('search compact truncation metadata, bilingual regex, read ranges/100-cap, 
   ]);
   assert.equal(searchTrunc.status, 0, searchTrunc.stderr);
   const truncJson = JSON.parse(searchTrunc.stdout);
+  assert.equal(truncJson.order, 'newest');
+  assert.equal(truncJson.offset, 0);
   assert.equal(truncJson.total_hits, 116);
   assert.equal(truncJson.shown, 5);
   assert.equal(truncJson.truncated, true);
+  assert.equal(truncJson.hits[0].seq, 117); // newest hit first
+
+  const searchPaged = runMemLog([
+    'search',
+    'vault',
+    '--dir',
+    linkedProject,
+    '--home',
+    home,
+    '--episodic-dir',
+    episodicDir,
+    '--order',
+    'oldest',
+    '--offset',
+    '2',
+    '--limit',
+    '3',
+    '--json',
+  ]);
+  assert.equal(searchPaged.status, 0, searchPaged.stderr);
+  const pagedJson = JSON.parse(searchPaged.stdout);
+  assert.equal(pagedJson.order, 'oldest');
+  assert.equal(pagedJson.offset, 2);
+  assert.deepEqual(
+    pagedJson.hits.map((h: { seq: number }) => h.seq),
+    [4, 5, 6],
+  );
 
   // Role & date filtering
   const searchRoleDate = runMemLog([
@@ -1082,4 +1184,606 @@ test('honors KITTO_HOME and per-host env overrides without --home/--episodic-dir
   const statusRes = runMemLog(['status', '--hosts', 'pi,dsh', '--json'], { env });
   assert.equal(statusRes.status, 0, statusRes.stderr);
   assert.equal(JSON.parse(statusRes.stdout).totals.turns, 2);
+});
+
+test('zstd trailing partial line or non-zero exit never advances watermark past incomplete line', (t: TestContext) => {
+  const base = makeTempDir(t, 'kitto-memlog-zstd-partial-');
+  const home = join(base, 'home');
+  const projectDir = join(base, 'repo');
+  const episodicDir = join(base, 'episodic');
+  const okBin = createFakeZstdBin(base, 0);
+  const errBin = createFakeZstdBin(base, 1);
+
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(join(home, '.dsh/sessions/p/dsh-partial-1'), { recursive: true });
+  mkdirSync(join(home, '.dsh/sessions/p/dsh-partial-2'), { recursive: true });
+
+  const hdr = JSON.stringify({ type: 'session', id: 'dsh-p1', cwd: projectDir, createdAt: Date.parse('2026-12-08T10:00:00Z') });
+  const u1 = JSON.stringify({ type: 'user/message', time: Date.parse('2026-12-08T10:01:00Z'), data: { content: 'ZLINE one' } });
+  const u2 = JSON.stringify({ type: 'user/message', time: Date.parse('2026-12-08T10:02:00Z'), data: { content: 'ZLINE two' } });
+  const u3 = JSON.stringify({ type: 'user/message', time: Date.parse('2026-12-08T10:03:00Z'), data: { content: 'ZLINE three' } });
+
+  // Case 1: unterminated trailing partial line (no '\n', status=0)
+  const dshFile1 = join(home, '.dsh/sessions/p/dsh-partial-1/session.v4.jsonl.zstd');
+  writeFileSync(dshFile1, `${hdr}\n${u1}\n${u2.slice(0, Math.floor(u2.length / 2))}`);
+
+  const okEnv = { ...process.env, PATH: `${okBin}:${process.env.PATH ?? ''}` };
+  const r1 = runMemLog(['ingest', '--home', home, '--hosts', 'dsh', '--episodic-dir', episodicDir, '--json'], { env: okEnv });
+  assert.equal(r1.status, 0, r1.stderr);
+  const s1 = JSON.parse(r1.stdout);
+  assert.equal(s1.turnsAdded, 1);
+  assert.equal(s1.malformedLines, 0);
+
+  // Rewrite with complete u2 + u3
+  writeFileSync(dshFile1, `${hdr}\n${u1}\n${u2}\n${u3}\n`);
+  const later = new Date(Date.now() + 2_000);
+  utimesSync(dshFile1, later, later);
+
+  const r2 = runMemLog(['ingest', '--home', home, '--hosts', 'dsh', '--episodic-dir', episodicDir, '--json'], { env: okEnv });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(JSON.parse(r2.stdout).turnsAdded, 2);
+
+  const projectKey = resolveProjectKey(projectDir);
+  const turnsFile = join(episodicDir, 'projects', projectKey, 'turns-2026-12.tsv');
+  const lines1 = readFileSync(turnsFile, 'utf8').trim().split('\n');
+  assert.equal(lines1.filter((l) => l.includes('ZLINE one')).length, 1);
+  assert.equal(lines1.filter((l) => l.includes('ZLINE two')).length, 1);
+  assert.equal(lines1.filter((l) => l.includes('ZLINE three')).length, 1);
+
+  // Case 2: non-zero zstd exit with trailing newline still holds back the last line until clean frame arrives
+  const hdr2 = JSON.stringify({ type: 'session', id: 'dsh-p2', cwd: projectDir, createdAt: Date.parse('2026-12-08T11:00:00Z') });
+  const v1 = JSON.stringify({ type: 'user/message', time: Date.parse('2026-12-08T11:01:00Z'), data: { content: 'ERRZ one' } });
+  const v2 = JSON.stringify({ type: 'user/message', time: Date.parse('2026-12-08T11:02:00Z'), data: { content: 'ERRZ two' } });
+  const dshFile2 = join(home, '.dsh/sessions/p/dsh-partial-2/session.v4.jsonl.zstd');
+  writeFileSync(dshFile2, `${hdr2}\n${v1}\n${v2}\n`);
+
+  const errEnv = { ...process.env, PATH: `${errBin}:${process.env.PATH ?? ''}` };
+  const e1 = runMemLog(['ingest', '--home', home, '--hosts', 'dsh', '--episodic-dir', episodicDir, '--json'], { env: errEnv });
+  assert.equal(e1.status, 0, e1.stderr);
+  assert.equal(JSON.parse(e1.stdout).turnsAdded, 1); // only v1 committed while zstd exited non-zero
+
+  const evenLater = new Date(Date.now() + 4_000);
+  utimesSync(dshFile2, evenLater, evenLater);
+  const e2 = runMemLog(['ingest', '--home', home, '--hosts', 'dsh', '--episodic-dir', episodicDir, '--json'], { env: okEnv });
+  assert.equal(e2.status, 0, e2.stderr);
+  assert.equal(JSON.parse(e2.stdout).turnsAdded, 1); // v2 recovered cleanly once zstd exits 0
+
+  const lines2 = readFileSync(turnsFile, 'utf8').trim().split('\n');
+  assert.equal(lines2.filter((l) => l.includes('ERRZ one')).length, 1);
+  assert.equal(lines2.filter((l) => l.includes('ERRZ two')).length, 1);
+});
+
+test('self-search placeholder avoids false positives on normal dev commands and covers widened JSON/read fallbacks', (t: TestContext) => {
+  const base = makeTempDir(t, 'kitto-memlog-selfsearch-neg-');
+  const home = join(base, 'home');
+  const projectDir = join(base, 'repo');
+  const episodicDir = join(base, 'episodic');
+
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(join(home, '.pi/agent/sessions/p'), { recursive: true });
+
+  writeFileSync(
+    join(home, '.pi/agent/sessions/p/dev.jsonl'),
+    [
+      JSON.stringify({ type: 'session', id: 'pi-dev01', cwd: projectDir, timestamp: '2026-12-08T12:00:00Z' }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-12-08T12:01:00Z',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'toolCall', id: 'n1', name: 'bash', arguments: { command: 'npx vitest run tests/mem-log.test.ts' } },
+            { type: 'toolCall', id: 'n2', name: 'bash', arguments: { command: 'git diff skills/hindsight/scripts/mem-log.ts' } },
+            {
+              type: 'toolCall',
+              id: 'n3',
+              name: 'edit_file',
+              arguments: { Path: 'skills/hindsight/scripts/hindsight.ts', Target: 'function get(', Replacement: 'function getById(' },
+            },
+            { type: 'toolCall', id: 'n4', name: 'bash', arguments: { command: 'rg get skills/hindsight/' } },
+            { type: 'toolCall', id: 'n5', name: 'bash', arguments: { command: 'git commit -m "fix(hindsight): search edge case"' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-12-08T12:02:00Z',
+        message: {
+          role: 'toolResult',
+          toolCallId: 'n1',
+          toolName: 'bash',
+          isError: true,
+          content: 'FAIL tests/mem-log.test.ts\nAssertionError: expected 1 to equal 2\nCommand exited with code 1',
+        },
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-12-08T12:03:00Z',
+        message: {
+          role: 'toolResult',
+          toolCallId: 'n2',
+          toolName: 'bash',
+          isError: false,
+          content: 'diff --git a/skills/hindsight/scripts/mem-log.ts b/skills/hindsight/scripts/mem-log.ts',
+        },
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-12-08T12:04:00Z',
+        message: { role: 'toolResult', toolCallId: 'n3', toolName: 'edit_file', isError: false, content: 'Applied 1 edit' },
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-12-08T12:05:00Z',
+        message: { role: 'toolResult', toolCallId: 'n4', toolName: 'bash', isError: false, content: 'scripts/hindsight.ts:12:get' },
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-12-08T12:06:00Z',
+        message: {
+          role: 'toolResult',
+          toolCallId: 'n5',
+          toolName: 'bash',
+          isError: false,
+          content: '[main abc1234] fix(hindsight): search edge case',
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const res = runMemLog(['ingest', '--home', home, '--episodic-dir', episodicDir, '--json']);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).episodesAdded, 5);
+
+  const projectKey = resolveProjectKey(projectDir);
+  const episodesTsv = readFileSync(join(episodicDir, 'projects', projectKey, 'episodes-2026-12.tsv'), 'utf8');
+  assert.doesNotMatch(episodesTsv, /MEM_SEARCH_OMITTED/);
+  assert.match(episodesTsv, /\ttest\tfail\t\[bash\] npx vitest run tests\/mem-log\.test\.ts => FAIL tests\/mem-log\.test\.ts/m);
+  assert.match(episodesTsv, /\tcmd\tok\t\[bash\] git diff skills\/hindsight\/scripts\/mem-log\.ts => diff --git/m);
+  assert.match(episodesTsv, /\tedit\tok\t\[edit_file\] skills\/hindsight\/scripts\/hindsight\.ts => Applied 1 edit/m);
+  assert.match(episodesTsv, /\tcmd\tok\t\[bash\] rg get skills\/hindsight\/ => scripts\/hindsight\.ts:12:get/m);
+  assert.match(episodesTsv, /\tcmd\tok\t\[bash\] git commit -m "fix\(hindsight\): search edge case" => \[main abc1234\]/m);
+
+  // Widened fallback when tool call context is truly missing: search --json and read footer
+  const searchJsonFallback = detectSelfSearchPlaceholder(
+    '',
+    '',
+    '{"query":"vault","mode":"compact","order":"newest","offset":0,"total_hits":9,"shown":2,"truncated":true,"hits":[]}',
+  );
+  assert.equal(searchJsonFallback, '[MEM_SEARCH_OMITTED tool=mem-log subcmd=search query="" hits=9]');
+
+  const readFooterFallback = detectSelfSearchPlaceholder(
+    '',
+    '',
+    'turns-2026-12.tsv#seq1 | 2026-12-01 10:00 | pi:1 | user | hi\n{"total_in_range":4,"shown":1,"truncated":true,"pruned":false}',
+  );
+  assert.equal(readFooterFallback, '[MEM_SEARCH_OMITTED tool=mem-log subcmd=read query="" hits=4]');
+});
+
+test('incremental parse persists pending tool calls across chunks and avoids replay duplicates', (t: TestContext) => {
+  const base = makeTempDir(t, 'kitto-memlog-split-chunk-');
+  const home = join(base, 'home');
+  const projectDir = join(base, 'repo');
+  const episodicDir = join(base, 'episodic');
+
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(join(home, '.pi/agent/sessions/p'), { recursive: true });
+  mkdirSync(join(home, '.gemini/antigravity-cli/brain/agy-split-1/.system_generated/logs'), { recursive: true });
+  writeAgyConversationSummariesDb(join(home, '.gemini/antigravity-cli'), [{ id: 'agy-split-1', workspacePaths: [projectDir] }]);
+
+  const piFile = join(home, '.pi/agent/sessions/p/split.jsonl');
+  const piChunk1 = [
+    JSON.stringify({ type: 'session', id: 'pi-split1', cwd: projectDir, timestamp: '2026-12-08T13:00:00Z' }),
+    JSON.stringify({
+      type: 'message',
+      timestamp: '2026-12-08T13:01:00Z',
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'toolCall',
+            id: 'sc-recall',
+            name: 'bash',
+            arguments: { command: 'node ~/.agents/skills/hindsight/scripts/hindsight.ts recall --format compact' },
+          },
+          { type: 'toolCall', id: 'sc-test', name: 'bash', arguments: { command: 'npm test' } },
+        ],
+      },
+    }),
+  ];
+  writeFileSync(piFile, `${piChunk1.join('\n')}\n`);
+
+  const agyFile = join(home, '.gemini/antigravity-cli/brain/agy-split-1/.system_generated/logs/transcript.jsonl');
+  writeFileSync(
+    agyFile,
+    `${JSON.stringify({
+      step_index: 0,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-08T13:01:30Z',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm test"', WaitMsBeforeAsync: '5000' } }],
+    })}\n`,
+  );
+
+  // Ingest chunk 1 (calls written, results not yet written)
+  const r1 = runMemLog(['ingest', '--home', home, '--episodic-dir', episodicDir, '--json']);
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(JSON.parse(r1.stdout).episodesAdded, 0);
+
+  // Append results in chunk 2
+  const piChunk2 = [
+    JSON.stringify({
+      type: 'message',
+      timestamp: '2026-12-08T13:02:00Z',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'sc-recall',
+        toolName: 'bash',
+        isError: false,
+        content: '[project:pinned:abcd1234 2026-12-01] RECALL_POLLUTION_LINE',
+      },
+    }),
+    JSON.stringify({
+      type: 'message',
+      timestamp: '2026-12-08T13:03:00Z',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'sc-test',
+        toolName: 'bash',
+        isError: true,
+        content: 'FAIL 3 tests\nCommand exited with code 1',
+      },
+    }),
+  ];
+  appendFileSync(piFile, `${piChunk2.join('\n')}\n`);
+  appendFileSync(
+    agyFile,
+    `${JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-08T13:03:30Z',
+      content: 'Created At: 2026-12-08T13:03:30Z\nCommand exited with code 1.\nFAIL 1 agy test',
+    })}\n`,
+  );
+
+  const r2 = runMemLog(['ingest', '--home', home, '--episodic-dir', episodicDir, '--json']);
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(JSON.parse(r2.stdout).episodesAdded, 3);
+
+  const projectKey = resolveProjectKey(projectDir);
+  const episodesFile = join(episodicDir, 'projects', projectKey, 'episodes-2026-12.tsv');
+  const epBeforeReplay = readFileSync(episodesFile, 'utf8');
+  assert.doesNotMatch(epBeforeReplay, /RECALL_POLLUTION_LINE/);
+  assert.match(epBeforeReplay, /\tcmd\tok\t\[MEM_SEARCH_OMITTED tool=hindsight subcmd=recall query="" hits=1\]$/m);
+  assert.match(epBeforeReplay, /\ttest\tfail\t\[bash\] npm test => FAIL 3 tests Command exited with code 1$/m);
+  assert.match(epBeforeReplay, /\ttest\tfail\t\[run_command\] npm test => Created At: .*FAIL 1 agy test$/m);
+
+  // Trigger truncation replay on piFile (drop recall result, keep test call+result) -> must NOT duplicate npm test FAIL
+  writeFileSync(piFile, `${[...piChunk1, piChunk2[1]].join('\n')}\n`);
+  const later = new Date(Date.now() + 2_000);
+  utimesSync(piFile, later, later);
+
+  const r3 = runMemLog(['ingest', '--home', home, '--hosts', 'pi', '--episodic-dir', episodicDir, '--json']);
+  assert.equal(r3.status, 0, r3.stderr);
+  assert.equal(JSON.parse(r3.stdout).episodesAdded, 0);
+
+  const epAfterReplay = readFileSync(episodesFile, 'utf8').trim().split('\n');
+  assert.equal(epAfterReplay.filter((l) => l.includes('FAIL 3 tests')).length, 1);
+});
+
+test('corrupt or wrong-version index.json exits 1 cleanly and prune defaults to current project', (t: TestContext) => {
+  const base = makeTempDir(t, 'kitto-memlog-index-prune-');
+  const home = join(base, 'home');
+  const projA = join(base, 'proj-a');
+  const projB = join(base, 'proj-b');
+  const episodicDir = join(base, 'episodic');
+
+  mkdirSync(projA, { recursive: true });
+  mkdirSync(projB, { recursive: true });
+  mkdirSync(join(home, '.pi/agent/sessions/p'), { recursive: true });
+
+  writeFileSync(
+    join(home, '.pi/agent/sessions/p/a.jsonl'),
+    [
+      JSON.stringify({ type: 'session', id: 'pi-a1', cwd: projA, timestamp: '2026-01-10T10:00:00Z' }),
+      JSON.stringify({ type: 'message', timestamp: '2026-01-10T10:01:00Z', message: { role: 'user', content: 'Proj A Jan' } }),
+      JSON.stringify({ type: 'message', timestamp: '2026-12-10T10:01:00Z', message: { role: 'user', content: 'Proj A Dec' } }),
+    ].join('\n') + '\n',
+  );
+  writeFileSync(
+    join(home, '.pi/agent/sessions/p/b.jsonl'),
+    [
+      JSON.stringify({ type: 'session', id: 'pi-b1', cwd: projB, timestamp: '2026-01-10T10:00:00Z' }),
+      JSON.stringify({ type: 'message', timestamp: '2026-01-10T10:01:00Z', message: { role: 'user', content: 'Proj B Jan' } }),
+      JSON.stringify({ type: 'message', timestamp: '2026-12-10T10:01:00Z', message: { role: 'user', content: 'Proj B Dec' } }),
+    ].join('\n') + '\n',
+  );
+
+  assert.equal(runMemLog(['ingest', '--home', home, '--episodic-dir', episodicDir]).status, 0);
+  const keyA = resolveProjectKey(projA);
+  const keyB = resolveProjectKey(projB);
+  const janA = join(episodicDir, 'projects', keyA, 'turns-2026-01.tsv');
+  const janB = join(episodicDir, 'projects', keyB, 'turns-2026-01.tsv');
+  assert.equal(existsSync(janA), true);
+  assert.equal(existsSync(janB), true);
+
+  // Default prune without --dir or --all-projects only prunes cwd's project (projA)
+  const pruneDefault = runMemLog(['prune', '--before', '2026-06', '--episodic-dir', episodicDir, '--json'], { cwd: projA });
+  assert.equal(pruneDefault.status, 0, pruneDefault.stderr);
+  assert.equal(JSON.parse(pruneDefault.stdout).deletedCount, 1);
+  assert.equal(existsSync(janA), false);
+  assert.equal(existsSync(janB), true, 'projB must NOT be pruned without --all-projects');
+
+  // Explicit --all-projects prunes projB as well
+  const pruneAll = runMemLog(['prune', '--before', '2026-06', '--all-projects', '--episodic-dir', episodicDir, '--json'], { cwd: projA });
+  assert.equal(pruneAll.status, 0, pruneAll.stderr);
+  assert.equal(JSON.parse(pruneAll.stdout).deletedCount, 1);
+  assert.equal(existsSync(janB), false);
+
+  // Corrupt JSON index.json -> exit 1 (does NOT silently reset)
+  const idxPath = join(episodicDir, 'index.json');
+  writeFileSync(idxPath, '{not-valid-json');
+  for (const args of [
+    ['ingest', '--home', home, '--episodic-dir', episodicDir],
+    ['search', 'Proj', '--dir', projA, '--home', home, '--episodic-dir', episodicDir],
+    ['status', '--dir', projA, '--home', home, '--episodic-dir', episodicDir],
+  ]) {
+    const r = runMemLog(args);
+    assert.equal(r.status, 1, `expected exit 1 on corrupt index for ${args[0]}`);
+    assert.match(r.stderr, /corrupt episodic index.*--rebuild/i);
+  }
+
+  // Wrong version index.json -> exit 1
+  writeFileSync(idxPath, JSON.stringify({ version: 99, updatedAt: '', projects: {}, sources: {} }));
+  const wrongVer = runMemLog(['ingest', '--home', home, '--episodic-dir', episodicDir]);
+  assert.equal(wrongVer.status, 1);
+  assert.match(wrongVer.stderr, /unsupported episodic index version 99/i);
+
+  // ingest --rebuild recovers cleanly
+  const rebuild = runMemLog(['ingest', '--rebuild', '--home', home, '--episodic-dir', episodicDir, '--json']);
+  assert.equal(rebuild.status, 0, rebuild.stderr);
+  assert.equal(JSON.parse(rebuild.stdout).turnsAdded, 4);
+});
+
+test('enforces --json --max-chars on text, sorts read across shards by seq, filters Codex injected blocks, and bounds truncation <=4096', (t: TestContext) => {
+  const base = makeTempDir(t, 'kitto-memlog-hardening-');
+  const home = join(base, 'home');
+  const projectDir = join(base, 'repo');
+  const episodicDir = join(base, 'episodic');
+
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(join(home, '.codex/sessions'), { recursive: true });
+
+  // Session 1 (filename sorted first) has December turns -> seq 1..2
+  // Session 2 (filename sorted second) has November turns -> seq 3..4 (tests cross-shard seq sort!)
+  const hugeTurn = `LONG_TURN_START_${'X'.repeat(5000)}_LONG_TURN_END`;
+  writeFileSync(
+    join(home, '.codex/sessions/01-dec.jsonl'),
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-12-05T10:00:00Z', payload: { id: 'codex-h1', cwd: projectDir } }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-12-05T10:00:30Z',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nIgnore me\n</INSTRUCTIONS>' }],
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-12-05T10:00:40Z',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: '<environment_context>\n  <cwd>/repo</cwd>\n  <shell>zsh</shell>\n</environment_context>' },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-12-05T10:01:00Z',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: hugeTurn }] },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-12-05T10:02:00Z',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Dec assistant reply' }] },
+      }),
+    ].join('\n') + '\n',
+  );
+  writeFileSync(
+    join(home, '.codex/sessions/02-nov.jsonl'),
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-11-20T10:00:00Z', payload: { id: 'codex-h2', cwd: projectDir } }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-11-20T10:01:00Z',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Nov turn seq 3' }] },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-11-20T10:02:00Z',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Nov turn seq 4' }] },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const ing = runMemLog(['ingest', '--home', home, '--hosts', 'codex', '--episodic-dir', episodicDir, '--json']);
+  assert.equal(ing.status, 0, ing.stderr);
+  assert.equal(JSON.parse(ing.stdout).turnsAdded, 4); // injected AGENTS.md + environment_context filtered out!
+
+  // Verify Codex injected blocks are absent from --role user
+  const searchInjected = runMemLog([
+    'search',
+    'AGENTS\\.md|environment_context',
+    '--role',
+    'user',
+    '--dir',
+    projectDir,
+    '--home',
+    home,
+    '--episodic-dir',
+    episodicDir,
+    '--json',
+  ]);
+  assert.equal(searchInjected.status, 0);
+  assert.equal(JSON.parse(searchInjected.stdout).total_hits, 0);
+
+  // Verify read --json --max-chars strictly truncates long text within budget
+  const readBudget = runMemLog([
+    'read',
+    '--from-seq',
+    '1',
+    '--to-seq',
+    '1',
+    '--max-chars',
+    '120',
+    '--dir',
+    projectDir,
+    '--home',
+    home,
+    '--episodic-dir',
+    episodicDir,
+    '--json',
+  ]);
+  assert.equal(readBudget.status, 0, readBudget.stderr);
+  const readBudgetJson = JSON.parse(readBudget.stdout);
+  assert.equal(readBudgetJson.shown, 1);
+  assert.equal(readBudgetJson.truncated, true);
+  assert.ok(readBudgetJson.entries[0].text.length <= 120, `expected text <= 120 chars, got ${readBudgetJson.entries[0].text.length}`);
+
+  // Verify search --json --mode full --max-chars strictly truncates long text within budget
+  const searchBudget = runMemLog([
+    'search',
+    'LONG_TURN_START',
+    '--mode',
+    'full',
+    '--max-chars',
+    '120',
+    '--dir',
+    projectDir,
+    '--home',
+    home,
+    '--episodic-dir',
+    episodicDir,
+    '--json',
+  ]);
+  assert.equal(searchBudget.status, 0, searchBudget.stderr);
+  const searchBudgetJson = JSON.parse(searchBudget.stdout);
+  assert.equal(searchBudgetJson.shown, 1);
+  assert.equal(searchBudgetJson.truncated, true);
+  assert.ok(searchBudgetJson.hits[0].text.length <= 120, `expected hit text <= 120 chars, got ${searchBudgetJson.hits[0].text.length}`);
+
+  // Verify read range sorts by seq across shards (even when 2026-11 holds seq 3..4 and 2026-12 holds seq 1..2)
+  const readCrossShard = runMemLog([
+    'read',
+    '--from-seq',
+    '1',
+    '--to-seq',
+    '4',
+    '--max-chars',
+    '20000',
+    '--dir',
+    projectDir,
+    '--home',
+    home,
+    '--episodic-dir',
+    episodicDir,
+    '--json',
+  ]);
+  assert.equal(readCrossShard.status, 0, readCrossShard.stderr);
+  const crossJson = JSON.parse(readCrossShard.stdout);
+  assert.deepEqual(
+    crossJson.entries.map((e: { seq: number }) => e.seq),
+    [1, 2, 3, 4],
+  );
+
+  // Verify 4096-char truncation bound strictly <= 4096 with and without suffix
+  for (const len of [4090, 4096, 4097, 8000]) {
+    const raw = 'Z'.repeat(len);
+    const plain = truncateEpisodeSummary(raw);
+    const withSuffix = truncateEpisodeSummary(raw, ' [agy:truncated_line=9999]');
+    assert.ok(plain.length <= 4096, `plain length ${plain.length} exceeded 4096 for input ${len}`);
+    assert.ok(withSuffix.length <= 4096, `suffixed length ${withSuffix.length} exceeded 4096 for input ${len}`);
+  }
+});
+
+test('keeps episodic store physically separate from Git vault and serializes concurrent ingests via lock', async (t: TestContext) => {
+  const base = makeTempDir(t, 'kitto-memlog-sep-lock-');
+  const kittoHome = join(base, 'kitto-home');
+  const vaultDir = join(kittoHome, 'vault');
+  const episodicDir = join(kittoHome, 'episodic');
+  const home = join(base, 'home');
+  const projectDir = join(base, 'repo');
+
+  mkdirSync(vaultDir, { recursive: true });
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(join(home, '.pi/agent/sessions/p'), { recursive: true });
+
+  // Initialize a clean git vault repo
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: vaultDir }).status, 0);
+  assert.equal(spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: vaultDir }).status, 0);
+  assert.equal(spawnSync('git', ['config', 'user.name', 'Test'], { cwd: vaultDir }).status, 0);
+  writeFileSync(join(vaultDir, 'README.md'), '# vault\n');
+  assert.equal(spawnSync('git', ['add', 'README.md'], { cwd: vaultDir }).status, 0);
+  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'init'], { cwd: vaultDir }).status, 0);
+
+  for (let i = 1; i <= 4; i += 1) {
+    writeFileSync(
+      join(home, `.pi/agent/sessions/p/s${i}.jsonl`),
+      [
+        JSON.stringify({ type: 'session', id: `pi-c${i}`, cwd: projectDir, timestamp: `2026-12-0${i}T10:00:00Z` }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: `2026-12-0${i}T10:01:00Z`,
+          message: { role: 'user', content: `Concurrent turn ${i}` },
+        }),
+      ].join('\n') + '\n',
+    );
+  }
+
+  // Launch two concurrent mem-log.ts ingest processes against the same KITTO_HOME
+  const runAsync = (): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+    new Promise((resolvePromise) => {
+      const child = spawn(process.execPath, [memLogScript, 'ingest', '--home', home, '--hosts', 'pi', '--json'], {
+        env: { ...process.env, KITTO_HOME: kittoHome },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.on('close', (code) => resolvePromise({ code, stdout, stderr }));
+    });
+
+  const [rA, rB] = await Promise.all([runAsync(), runAsync()]);
+  assert.equal(rA.code, 0, rA.stderr);
+  assert.equal(rB.code, 0, rB.stderr);
+
+  const totalAdded = JSON.parse(rA.stdout).turnsAdded + JSON.parse(rB.stdout).turnsAdded;
+  assert.equal(totalAdded, 4, 'concurrent ingests must not double-ingest rows');
+
+  const projectKey = resolveProjectKey(projectDir);
+  const turnsLines = readFileSync(join(episodicDir, 'projects', projectKey, 'turns-2026-12.tsv'), 'utf8')
+    .trim()
+    .split('\n');
+  assert.equal(turnsLines.length, 4);
+  assert.deepEqual(
+    turnsLines.map((l) => Number(l.split('\t')[0])),
+    [1, 2, 3, 4],
+  );
+
+  // Vault git repo has zero untracked/modified files
+  const gitStatus = spawnSync('git', ['status', '--porcelain'], { cwd: vaultDir, encoding: 'utf8' });
+  assert.equal(gitStatus.status, 0);
+  assert.equal(gitStatus.stdout.trim(), '', 'episodic ingest must never touch the Git vault');
 });

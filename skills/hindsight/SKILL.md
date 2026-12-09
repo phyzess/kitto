@@ -12,7 +12,7 @@ Kitto separates memory into two physical tiers:
   - L2 active handoffs: `<vault>/projects/<project-key>/handoffs/<ticket-or-branch>.md` (via `context-budget/scripts/handoff.ts --vault`)
   - L3 private docs: `<vault>/{global,projects/<project-key>}/{adrs,notes}/`
 - **Layer A — Local Episodic & Procedural Log** (`$KITTO_HOME/episodic/`, strictly local and never inside the Git Vault, `0700` dirs / `0600` files):
-  - Monthly sharded append-only TSV logs normalized from 5 hosts (`pi`, `claude`, `codex`, `agy`, `dsh`) under `projects/<project-key>/` (or `_unscoped/` when `cwd` is absent):
+  - Monthly sharded append-only TSV logs normalized from 5 hosts (`pi`, `claude`, `codex`, `agy`, `dsh`) under `projects/<project-key>/` (or `_unscoped/` when a session has no `cwd`, e.g., `agy` sessions whose `conversation_id` is absent from `<agyHome>/conversation_summaries.db`):
     - `turns-YYYY-MM.tsv`: verbatim bilateral `user` & `assistant` turns (`seq\tYYYY-MM-DD HH:MM\thost:sid8\trole\tcontent`)
     - `episodes-YYYY-MM.tsv`: procedural `cmd|edit|test|error|note` traces with `ok|fail|info` status, 4,096-char head/tail truncation, pre-disk secret redaction, and `[MEM_SEARCH_OMITTED ...]` self-search isolation.
 
@@ -52,34 +52,39 @@ Because Layer A preserves verbatim details and troubleshooting traces locally, k
 
 ## Layer A — Episodic Log (`mem-log.ts`) & Deep Recall
 
-### Read/Write Decoupling
+### Read/Write Decoupling & Durability Notes
 
-- **Write commands (lock-protected)**: `ingest` and `prune` are the only commands that write `$KITTO_HOME/episodic/` (acquiring `.locks/episodic.lock`). `prune --before <YYYY-MM>` deletes only whole monthly shards strictly older than `<YYYY-MM>` without rewriting remaining shards or renumbering logical `seq` (and never touches host source logs).
+- **Write commands (global lock)**: `ingest` and `prune` are the only commands that write `$KITTO_HOME/episodic/`. They acquire a single global `.locks/episodic.lock` (shared across projects because `index.json` stores global watermarks and counters).
+  - **Append-then-index crash window**: `ingest` appends TSV rows before atomically renaming `index.json`. A hard crash between TSV append and index rename can leave uncommitted trailing rows; `ingest --rebuild` resets derived TSVs cleanly from current host logs (note: host logs already rotated away cannot be re-derived, and previously pruned months still present on disk will be re-ingested).
+  - **Corrupt / wrong-version `index.json`**: commands exit `1` with an actionable error instead of silently resetting counters and duplicating rows.
+  - **Safe `prune` default**: `prune --before <YYYY-MM>` defaults to the current working directory's project (matching `search`/`read`); pass `--all-projects` to prune every project. It deletes only whole monthly shards strictly older than `<YYYY-MM>` without rewriting remaining shards, renumbering logical `seq`, or touching host source logs.
 - **Read commands (zero-write, lock-free by default)**: `search`, `read`, `stats`, `date`, and `status` perform zero writes and take no locks, making them safe for concurrent read-only subagents. When host logs have uningested updates, they print a 1-line `stderr` staleness hint. Pass `--refresh` from a parent session to run incremental `ingest` before querying.
+- **`agy` workspace scoping & `_unscoped/`**: `agy` transcripts store workspace paths in `<agyHome>/conversation_summaries.db` (`workspace_uris`), which `ingest` reads read-only. Any session without a resolvable `cwd` lands in `_unscoped/`; pass `--include-unscoped` (or `--all-projects`) on `search`/`stats` to include it alongside the current project.
 
 ```bash
 # 1. Explicit incremental ingest (parent session, zero-LLM)
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts ingest --incremental
 
-# 2. Compact regex search (default ±120 char snippet + {total_hits, shown, truncated} footer)
+# 2. Compact regex search (newest-first by default, ±120 char snippet + {total_hits, shown, truncated} footer)
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts search 'vault|记忆库|memory-sync' \
   [--file turns|episodes|all] [--role user|assistant] [--since YYYY-MM-DD] [--until YYYY-MM-DD] \
-  [--limit 30] [--max-chars 16000] [--mode compact|full] [--all-projects]
+  [--order newest|oldest] [--offset 0] [--limit 30] [--max-chars 16000] [--mode compact|full] \
+  [--include-unscoped] [--all-projects]
 
-# 3. Read verbatim context by logical seq (hard cap 100 entries / 20K chars; [PRUNED_SHARD] if pruned)
+# 3. Read verbatim context by logical seq (sorted by seq across shards; hard cap 100 entries / 20K chars; [PRUNED_SHARD] if pruned)
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts read \
   --file turns --shard 2026-12 --around-seq 42 --radius 15
 
 # 4. Aggregate counts before reading (native sort | uniq -c replacement)
-~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts stats 'vitest|lint' --by day|session|role|status
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts stats 'vitest|lint' --by day|session|role|status [--include-unscoped]
 
 # 5. Deterministic cross-platform UTC date arithmetic
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts date window --ref 2026-12-09 --offset -14d
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts date diff 2026-10-03 2026-12-09
 
-# 6. Inspect indexed coverage or prune old monthly shards
+# 6. Inspect indexed coverage or prune old monthly shards (current project by default; pass --all-projects for all)
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts status
-~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts prune --before 2026-06
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts prune --before 2026-06 [--all-projects]
 ```
 
 ### Deep Recall Triggers

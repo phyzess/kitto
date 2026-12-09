@@ -3,6 +3,8 @@ import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from
 import type { Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { canonicalLocation, sha256 } from './project-key.ts';
 import { redactSecrets } from './secrets.ts';
 
@@ -36,6 +38,17 @@ export type ParsedEpisode = {
 
 export type ParsedEvent = ParsedTurn | ParsedEpisode;
 
+export type PersistedPendingCall = {
+  callId: string;
+  toolName: string;
+  argsText: string;
+};
+
+export type PersistedPendingAgyCall = {
+  toolName: string;
+  argsText: string;
+};
+
 export type JsonlWatermark = {
   kind: 'jsonl';
   host: HostKind;
@@ -47,6 +60,8 @@ export type JsonlWatermark = {
   byteOffset: number;
   lineCount: number;
   fingerprints: string[];
+  pendingCalls?: PersistedPendingCall[];
+  pendingAgyCalls?: PersistedPendingAgyCall[];
 };
 
 export type ZstdWatermark = {
@@ -59,6 +74,7 @@ export type ZstdWatermark = {
   size: number;
   processedLines: number;
   fingerprints: string[];
+  pendingCalls?: PersistedPendingCall[];
 };
 
 export type SourceWatermark = JsonlWatermark | ZstdWatermark;
@@ -80,6 +96,7 @@ export type DiscoveryOptions = {
 export type ParseSessionOptions = {
   watermark?: SourceWatermark;
   episodicDir?: string;
+  agyWorkspaceCache?: Map<string, Map<string, string>>;
   resolveProjectKeyForCwd: (cwd: string | null) => string;
 };
 
@@ -106,6 +123,7 @@ type PendingCall = {
 const MAX_EPISODE_CHARS = 4_096;
 const EPISODE_HEAD_CHARS = 1_800;
 const EPISODE_TAIL_CHARS = 1_800;
+const MAX_PERSISTED_PENDING_CALLS = 64;
 const ZSTD_MAX_BUFFER = 64 * 1024 * 1024;
 const EDIT_TOOL_NAMES = new Set([
   'edit',
@@ -121,6 +139,34 @@ const EDIT_TOOL_NAMES = new Set([
   'patch',
 ]);
 const CMD_TOOL_NAMES = new Set(['bash', 'shell', 'run_command', 'exec_command', 'terminal', 'cmd', 'exec', 'shell_command']);
+const READ_TOOL_NAMES = new Set(['read', 'read_file', 'view_file', 'grep', 'grep_search', 'rg', 'search_files', 'find_by_name']);
+const JS_LAUNCHERS = new Set(['node', 'kitto-node', 'tsx', 'ts-node', 'bun', 'deno']);
+const MEM_LOG_READ_SUBCMDS = new Set(['search', 'read', 'stats', 'status', 'date']);
+const HINDSIGHT_READ_SUBCMDS = new Set(['recall', 'search', 'get']);
+const EPISODIC_READ_BINS = new Set([
+  'rg',
+  'grep',
+  'ag',
+  'ack',
+  'cat',
+  'head',
+  'tail',
+  'less',
+  'more',
+  'sed',
+  'awk',
+  'wc',
+  'cut',
+  'sort',
+  'uniq',
+  'nl',
+  'bat',
+  'view',
+  'jq',
+  'python3',
+  'python',
+  'node',
+]);
 const TEST_COMMAND_RE =
   /\b(?:vitest|jest|pytest|unittest|mocha|ava|tap|cargo\s+test|go\s+test|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|bun\s+test|vp\s+test|node\s+--test)\b/iu;
 
@@ -146,10 +192,17 @@ export function formatUtcTimestamp(iso: string): { shard: string; display: strin
   };
 }
 
-export function truncateEpisodeSummary(summary: string): string {
-  if (summary.length <= MAX_EPISODE_CHARS) return summary;
+export function truncateEpisodeSummary(summary: string, suffix = ''): string {
+  const maxBody = Math.max(0, MAX_EPISODE_CHARS - suffix.length);
+  if (summary.length <= maxBody) return `${summary}${suffix}`;
   const totalBytes = Buffer.byteLength(summary, 'utf8');
-  return `${summary.slice(0, EPISODE_HEAD_CHARS)} [TRUNCATED total=${totalBytes}B] ${summary.slice(-EPISODE_TAIL_CHARS)}`;
+  const marker = ` [TRUNCATED total=${totalBytes}B] `;
+  const avail = Math.max(0, maxBody - marker.length);
+  const headLen = Math.min(EPISODE_HEAD_CHARS, Math.floor(avail / 2));
+  const tailLen = Math.min(EPISODE_TAIL_CHARS, avail - headLen);
+  const head = headLen > 0 ? summary.slice(0, headLen) : '';
+  const tail = tailLen > 0 ? summary.slice(-tailLen) : '';
+  return `${head}${marker}${tail}${suffix}`.slice(0, MAX_EPISODE_CHARS);
 }
 
 function toIso(value: unknown): string | null {
@@ -169,6 +222,81 @@ function agySessionId(file: string): string {
     return basename(dirname(sysDir));
   }
   return basename(file, '.jsonl');
+}
+
+function agyHomeFromTranscript(file: string): string | null {
+  const logsDir = dirname(file);
+  const sysDir = dirname(logsDir);
+  const convDir = dirname(sysDir);
+  const brainDir = dirname(convDir);
+  if (basename(logsDir) === 'logs' && basename(sysDir) === '.system_generated' && basename(brainDir) === 'brain') {
+    return dirname(brainDir);
+  }
+  return null;
+}
+
+function parseFirstWorkspaceUriPath(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    for (const item of parsed) {
+      if (typeof item !== 'string' || !item.trim()) continue;
+      const trimmed = item.trim();
+      if (trimmed.startsWith('file://')) {
+        try {
+          return fileURLToPath(trimmed);
+        } catch {
+          continue;
+        }
+      }
+      return trimmed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function loadAgyWorkspaceMap(dbPath: string, cache?: Map<string, Map<string, string>>): Map<string, string> {
+  const canonicalDb = canonicalLocation(dbPath);
+  const cached = cache?.get(canonicalDb);
+  if (cached !== undefined) return cached;
+
+  const map = new Map<string, string>();
+  if (existsSync(dbPath)) {
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const rows = db.prepare('SELECT conversation_id, workspace_uris FROM conversation_summaries').all() as Array<{
+        conversation_id?: unknown;
+        workspace_uris?: unknown;
+      }>;
+      for (const row of rows) {
+        if (typeof row.conversation_id !== 'string' || !row.conversation_id) continue;
+        const cwd = parseFirstWorkspaceUriPath(row.workspace_uris);
+        if (cwd) map.set(row.conversation_id, cwd);
+      }
+    } catch {
+      // Missing table, unreadable DB, or incompatible agy schema: degrade gracefully to _unscoped
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  cache?.set(canonicalDb, map);
+  return map;
+}
+
+function lookupAgyWorkspaceCwd(transcriptFile: string, sessionId: string, cache?: Map<string, Map<string, string>>): string | null {
+  const agyHome = agyHomeFromTranscript(transcriptFile);
+  if (!agyHome) return null;
+  const dbPath = join(agyHome, 'conversation_summaries.db');
+  return loadAgyWorkspaceMap(dbPath, cache).get(sessionId) ?? null;
 }
 
 function defaultSessionId(host: HostKind, file: string): string {
@@ -355,6 +483,80 @@ function extractToolOutputText(content: unknown): string {
   return '';
 }
 
+function isCodexInjectedUserBlock(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (/^# AGENTS\.md instructions\b/u.test(trimmed)) return true;
+  if (/^<environment_context>(?:[\s\S]*<\/environment_context>)?$/u.test(trimmed)) return true;
+  return false;
+}
+
+function extractCodexUserText(content: unknown): string {
+  if (typeof content === 'string') {
+    return isCodexInjectedUserBlock(content) ? '' : content;
+  }
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const item of content) {
+    if (typeof item === 'string') {
+      if (item.trim().length > 0 && !isCodexInjectedUserBlock(item)) parts.push(item);
+      continue;
+    }
+    if (!isPlainRecord(item)) continue;
+    const blockType = typeof item.type === 'string' ? item.type : '';
+    if (
+      blockType === 'thinking' ||
+      blockType === 'reasoning' ||
+      blockType === 'redacted_thinking' ||
+      blockType === 'tool_use' ||
+      blockType === 'toolCall' ||
+      blockType === 'tool_result'
+    ) {
+      continue;
+    }
+    const candidate = typeof item.text === 'string' ? item.text : typeof item.content === 'string' ? item.content : '';
+    if (candidate.trim().length > 0 && !isCodexInjectedUserBlock(candidate)) {
+      parts.push(candidate);
+    }
+  }
+  return parts.join('\n');
+}
+
+function unwrapJsonEncodedValue(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+function normalizeAgyArgs(rawArgs: unknown): unknown {
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (isPlainRecord(parsed)) return normalizeAgyArgs(parsed);
+      } catch {
+        return rawArgs;
+      }
+    }
+    return unwrapJsonEncodedValue(rawArgs);
+  }
+  if (!isPlainRecord(rawArgs)) return rawArgs;
+  const normalized: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(rawArgs)) {
+    normalized[key] = unwrapJsonEncodedValue(val);
+  }
+  return normalized;
+}
+
 function stringifyArgs(args: unknown): string {
   if (typeof args === 'string') return args;
   if (args === null || args === undefined) return '';
@@ -401,6 +603,8 @@ function sanitizePlaceholderQuery(raw: string): string {
 function estimateHitCount(outputText: string): number {
   const jsonTotalMatch = /"total_hits"\s*:\s*(\d+)/u.exec(outputText);
   if (jsonTotalMatch) return Number(jsonTotalMatch[1]);
+  const jsonRangeMatch = /"total_in_range"\s*:\s*(\d+)/u.exec(outputText);
+  if (jsonRangeMatch) return Number(jsonRangeMatch[1]);
   const textTotalMatch = /\btotal_hits[=:]\s*(\d+)/u.exec(outputText);
   if (textTotalMatch) return Number(textTotalMatch[1]);
   const seqMatches = outputText.match(/#seq\d+/gu);
@@ -420,18 +624,104 @@ function estimateHitCount(outputText: string): number {
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter(
-      (line) => line.length > 0 && !line.startsWith('{"total_hits":') && !line.startsWith('hindsight:') && !line.startsWith('mem-log:'),
+      (line) =>
+        line.length > 0 &&
+        !line.startsWith('{"total_hits":') &&
+        !line.startsWith('{"total_in_range":') &&
+        !line.startsWith('hindsight:') &&
+        !line.startsWith('mem-log:'),
     );
   return lines.length;
 }
 
-function tokenizeShellArgs(command: string): string[] {
-  const tokens: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/gu;
-  for (const match of command.matchAll(re)) {
-    tokens.push(match[1] ?? match[2] ?? match[3] ?? '');
+function splitShellSegments(command: string): string[][] {
+  const segments: string[][] = [];
+  let currentSegment: string[] = [];
+  let currentToken = '';
+  let hasToken = false;
+  let quote: '"' | "'" | null = null;
+
+  const pushToken = (): void => {
+    if (hasToken) {
+      currentSegment.push(currentToken);
+      currentToken = '';
+      hasToken = false;
+    }
+  };
+
+  const pushSegment = (): void => {
+    pushToken();
+    if (currentSegment.length > 0) {
+      segments.push(currentSegment);
+      currentSegment = [];
+    }
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else currentToken += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < command.length) {
+        const next = command[i + 1];
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          currentToken += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === '"') quote = null;
+      else currentToken += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      currentToken += command[i + 1];
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      pushSegment();
+      continue;
+    }
+    if (ch === '&' && command[i + 1] === '&') {
+      pushSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      pushSegment();
+      if (command[i + 1] === '|') i += 1;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      pushToken();
+      continue;
+    }
+    currentToken += ch;
+    hasToken = true;
   }
-  return tokens;
+  pushSegment();
+  return segments;
+}
+
+function isCommandToolName(lowerTool: string): boolean {
+  return (
+    lowerTool === '' ||
+    lowerTool === 'tool' ||
+    CMD_TOOL_NAMES.has(lowerTool) ||
+    lowerTool.includes('bash') ||
+    lowerTool.includes('command') ||
+    lowerTool.includes('shell')
+  );
 }
 
 function extractPositionalAfter(tokens: readonly string[], startIndex: number): string {
@@ -445,6 +735,8 @@ function extractPositionalAfter(tokens: readonly string[], startIndex: number): 
         token === '--until' ||
         token === '--dir' ||
         token === '--limit' ||
+        token === '--offset' ||
+        token === '--order' ||
         token === '--max-chars' ||
         token === '--mode' ||
         token === '--by' ||
@@ -459,7 +751,8 @@ function extractPositionalAfter(tokens: readonly string[], startIndex: number): 
         token === '--format' ||
         token === '--episodic-dir' ||
         token === '--home' ||
-        token === '--hosts'
+        token === '--hosts' ||
+        token === '--project'
       ) {
         i += 1;
       }
@@ -471,68 +764,209 @@ function extractPositionalAfter(tokens: readonly string[], startIndex: number): 
   return '';
 }
 
-export function detectSelfSearchPlaceholder(toolName: string, argsText: string, outputText: string, episodicDir?: string): string | null {
-  const cmd = extractCommandText(argsText);
-  const combined = `${cmd} ${argsText}`.trim();
-  const hits = estimateHitCount(outputText);
-
-  if (/\bmem-log(?:\.ts)?\b/u.test(combined)) {
-    const tokens = tokenizeShellArgs(cmd || argsText);
-    const scriptIdx = tokens.findIndex((token) => /(?:^|\/)mem-log(?:\.ts)?$/u.test(token));
-    const subcmd = scriptIdx >= 0 && tokens[scriptIdx + 1] ? tokens[scriptIdx + 1] : 'unknown';
-    let query = scriptIdx >= 0 ? extractPositionalAfter(tokens, scriptIdx + 2) : '';
-    if (!query && subcmd === 'read') {
-      const shardIdx = tokens.indexOf('--shard');
-      const seqIdx = tokens.indexOf('--around-seq') >= 0 ? tokens.indexOf('--around-seq') : tokens.indexOf('--from-seq');
-      const parts: string[] = [];
-      if (shardIdx >= 0 && tokens[shardIdx + 1]) parts.push(`shard=${tokens[shardIdx + 1]}`);
-      if (seqIdx >= 0 && tokens[seqIdx + 1]) parts.push(`seq=${tokens[seqIdx + 1]}`);
-      query = parts.join(' ');
+function skipCommandWrappers(tokens: readonly string[]): number {
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(tok)) {
+      i += 1;
+      continue;
     }
-    return `[MEM_SEARCH_OMITTED tool=mem-log subcmd=${sanitizePlaceholderQuery(subcmd) || 'unknown'} query="${sanitizePlaceholderQuery(query)}" hits=${hits}]`;
+    const bin = basename(tok);
+    if (bin === 'env') {
+      i += 1;
+      while (i < tokens.length && (tokens[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/u.test(tokens[i]))) {
+        if (tokens[i] === '-u' || tokens[i] === '-C') i += 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (bin === 'timeout') {
+      i += 1;
+      while (i < tokens.length && tokens[i].startsWith('-')) {
+        if (tokens[i] === '-s' || tokens[i] === '-k' || tokens[i] === '--signal' || tokens[i] === '--kill-after') i += 1;
+        i += 1;
+      }
+      if (i < tokens.length) i += 1;
+      continue;
+    }
+    if (bin === 'command' || bin === 'exec' || bin === 'nohup' || bin === 'time' || bin === 'nice' || bin === 'sudo') {
+      i += 1;
+      while (i < tokens.length && tokens[i].startsWith('-')) i += 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function findMemoryScriptInvocation(
+  tokens: readonly string[],
+): { tool: 'mem-log' | 'hindsight'; subcmd: string; scriptIdx: number } | null {
+  const start = skipCommandWrappers(tokens);
+  if (start >= tokens.length) return null;
+
+  const firstBin = basename(tokens[start]);
+  let scriptIdx = -1;
+  if (firstBin === 'mem-log' || firstBin === 'mem-log.ts' || firstBin === 'hindsight' || firstBin === 'hindsight.ts') {
+    scriptIdx = start;
+  } else {
+    let launcherIdx = -1;
+    if (JS_LAUNCHERS.has(firstBin)) {
+      launcherIdx = start;
+    } else if (firstBin === 'npx' && start + 1 < tokens.length) {
+      const nextBin = basename(tokens[start + 1]);
+      if (nextBin === 'tsx' || nextBin === 'ts-node') launcherIdx = start + 1;
+    }
+    if (launcherIdx >= 0) {
+      let j = launcherIdx + 1;
+      while (j < tokens.length && tokens[j].startsWith('-')) {
+        const flag = tokens[j];
+        if (flag === '-e' || flag === '--eval' || flag === '-p' || flag === '--print') {
+          return null;
+        }
+        if (
+          flag === '-r' ||
+          flag === '--require' ||
+          flag === '--import' ||
+          flag === '--loader' ||
+          flag === '--conditions' ||
+          flag === '-C'
+        ) {
+          j += 1;
+        }
+        j += 1;
+      }
+      if (j < tokens.length) {
+        const candidateBin = basename(tokens[j]);
+        if (
+          candidateBin === 'mem-log' ||
+          candidateBin === 'mem-log.ts' ||
+          candidateBin === 'hindsight' ||
+          candidateBin === 'hindsight.ts'
+        ) {
+          scriptIdx = j;
+        }
+      }
+    }
   }
 
-  const hindsightMatch = /\bhindsight(?:\.ts)?\b.*\b(recall|search|get)\b/u.exec(combined);
-  if (hindsightMatch) {
-    const subcmd = hindsightMatch[1];
-    const tokens = tokenizeShellArgs(cmd || argsText);
-    const subIdx = tokens.findIndex((token) => token === subcmd);
-    const query = subIdx >= 0 && (subcmd === 'search' || subcmd === 'get') ? extractPositionalAfter(tokens, subIdx + 1) : '';
-    return `[MEM_SEARCH_OMITTED tool=hindsight subcmd=${subcmd} query="${sanitizePlaceholderQuery(query)}" hits=${hits}]`;
+  if (scriptIdx < 0) return null;
+  const scriptBin = basename(tokens[scriptIdx]);
+  const subcmd = tokens[scriptIdx + 1] ?? '';
+  if (scriptBin === 'mem-log' || scriptBin === 'mem-log.ts') {
+    if (!MEM_LOG_READ_SUBCMDS.has(subcmd)) return null;
+    return { tool: 'mem-log', subcmd, scriptIdx };
   }
+  if (scriptBin === 'hindsight' || scriptBin === 'hindsight.ts') {
+    if (!HINDSIGHT_READ_SUBCMDS.has(subcmd)) return null;
+    return { tool: 'hindsight', subcmd, scriptIdx };
+  }
+  return null;
+}
 
+function tokenTouchesEpisodicPath(
+  token: string,
+  normalizedEpisodic: string | null,
+  lexicalEpisodic: string | null,
+  allowBareShardFile: boolean,
+): boolean {
+  if (!token) return false;
+  if (normalizedEpisodic !== null && token.includes(normalizedEpisodic)) return true;
+  if (lexicalEpisodic !== null && token.includes(lexicalEpisodic)) return true;
+  if (/\$KITTO_HOME\/episodic\b|\$\{KITTO_HOME\}\/episodic\b/u.test(token)) return true;
+  if (/(?:^|[\s/"'=])episodic\/(?:projects\/|_unscoped\/)/u.test(token)) return true;
+  if (allowBareShardFile && /^(?:turns|episodes)-\d{4}-\d{2}\.tsv$/u.test(token)) return true;
+  if (/\/(?:turns|episodes)-\d{4}-\d{2}\.tsv$/u.test(token)) return true;
+  return false;
+}
+
+export function detectSelfSearchPlaceholder(toolName: string, argsText: string, outputText: string, episodicDir?: string): string | null {
+  const lowerTool = toolName.toLowerCase();
+  if (EDIT_TOOL_NAMES.has(lowerTool)) return null;
+
+  const cmd = extractCommandText(argsText);
+  const hits = estimateHitCount(outputText);
   const normalizedEpisodic = episodicDir ? canonicalLocation(episodicDir) : null;
   const lexicalEpisodic = episodicDir ? resolve(episodicDir) : null;
-  const touchesEpisodic =
-    (normalizedEpisodic !== null && combined.includes(normalizedEpisodic)) ||
-    (lexicalEpisodic !== null && combined.includes(lexicalEpisodic)) ||
-    /\$KITTO_HOME\/episodic\b/u.test(combined) ||
-    /(?:^|[\s/"'=])episodic\/(?:projects\/|_unscoped\/)/u.test(combined) ||
-    /\b(?:turns|episodes)-\d{4}-\d{2}\.tsv\b/u.test(combined);
 
-  if (touchesEpisodic) {
-    const lowerTool = toolName.toLowerCase();
-    const tokens = tokenizeShellArgs(cmd || argsText);
-    const firstBin = tokens[0] ? basename(tokens[0]) : lowerTool || 'tool';
-    const isSearchBin = firstBin === 'rg' || firstBin === 'grep' || firstBin === 'ag' || firstBin === 'ack';
-    const labelTool = isSearchBin ? firstBin : lowerTool || firstBin;
-    const subcmd = isSearchBin || /\b(?:rg|grep)\b/u.test(cmd) ? 'search' : 'read';
-    let query = '';
-    if (isSearchBin) {
-      query = extractPositionalAfter(tokens, 1);
-    } else if (subcmd === 'search') {
-      const binIdx = tokens.findIndex((token) => token === 'rg' || token === 'grep');
-      query = binIdx >= 0 ? extractPositionalAfter(tokens, binIdx + 1) : '';
-    } else {
-      const fileMatch = /(?:turns|episodes)-\d{4}-\d{2}\.tsv/u.exec(combined);
-      query = fileMatch ? fileMatch[0] : basename(cmd);
+  if (cmd) {
+    if (isCommandToolName(lowerTool)) {
+      const segments = splitShellSegments(cmd);
+      for (const tokens of segments) {
+        const inv = findMemoryScriptInvocation(tokens);
+        if (!inv) continue;
+        if (inv.tool === 'mem-log') {
+          let query = extractPositionalAfter(tokens, inv.scriptIdx + 2);
+          if (!query && inv.subcmd === 'read') {
+            const shardIdx = tokens.indexOf('--shard', inv.scriptIdx + 2);
+            const aroundIdx = tokens.indexOf('--around-seq', inv.scriptIdx + 2);
+            const fromIdx = tokens.indexOf('--from-seq', inv.scriptIdx + 2);
+            const seqIdx = aroundIdx >= 0 ? aroundIdx : fromIdx;
+            const parts: string[] = [];
+            if (shardIdx >= 0 && tokens[shardIdx + 1]) parts.push(`shard=${tokens[shardIdx + 1]}`);
+            if (seqIdx >= 0 && tokens[seqIdx + 1]) parts.push(`seq=${tokens[seqIdx + 1]}`);
+            query = parts.join(' ');
+          }
+          return `[MEM_SEARCH_OMITTED tool=mem-log subcmd=${sanitizePlaceholderQuery(inv.subcmd)} query="${sanitizePlaceholderQuery(query)}" hits=${hits}]`;
+        }
+        const query = inv.subcmd === 'search' || inv.subcmd === 'get' ? extractPositionalAfter(tokens, inv.scriptIdx + 2) : '';
+        return `[MEM_SEARCH_OMITTED tool=hindsight subcmd=${inv.subcmd} query="${sanitizePlaceholderQuery(query)}" hits=${hits}]`;
+      }
+
+      // Direct shell reads/searches targeting $KITTO_HOME/episodic/
+      for (const tokens of segments) {
+        const start = skipCommandWrappers(tokens);
+        if (start >= tokens.length) continue;
+        const firstBin = basename(tokens[start]);
+        if (!EPISODIC_READ_BINS.has(firstBin)) continue;
+        const isSearchBin = firstBin === 'rg' || firstBin === 'grep' || firstBin === 'ag' || firstBin === 'ack';
+        const argTokens = tokens.slice(start + 1);
+        const touchedToken = argTokens.find((tok) => tokenTouchesEpisodicPath(tok, normalizedEpisodic, lexicalEpisodic, !isSearchBin));
+        if (!touchedToken) continue;
+        const subcmd = isSearchBin ? 'search' : 'read';
+        let query = '';
+        if (isSearchBin) {
+          query = extractPositionalAfter(tokens, start + 1);
+        } else {
+          const fileMatch = /(?:turns|episodes)-\d{4}-\d{2}\.tsv/u.exec(touchedToken);
+          query = fileMatch ? fileMatch[0] : basename(touchedToken);
+        }
+        return `[MEM_SEARCH_OMITTED tool=${sanitizePlaceholderQuery(firstBin) || 'tool'} subcmd=${subcmd} query="${sanitizePlaceholderQuery(query)}" hits=${hits}]`;
+      }
+    } else if (READ_TOOL_NAMES.has(lowerTool) || lowerTool.includes('read') || lowerTool.includes('grep') || lowerTool.includes('search')) {
+      if (tokenTouchesEpisodicPath(cmd, normalizedEpisodic, lexicalEpisodic, true)) {
+        const isSearchTool = lowerTool.includes('grep') || lowerTool.includes('search') || lowerTool === 'rg';
+        const subcmd = isSearchTool ? 'search' : 'read';
+        const fileMatch = /(?:turns|episodes)-\d{4}-\d{2}\.tsv/u.exec(cmd);
+        const query = fileMatch ? fileMatch[0] : basename(cmd);
+        return `[MEM_SEARCH_OMITTED tool=${sanitizePlaceholderQuery(lowerTool) || 'tool'} subcmd=${subcmd} query="${sanitizePlaceholderQuery(query)}" hits=${hits}]`;
+      }
     }
-    return `[MEM_SEARCH_OMITTED tool=${sanitizePlaceholderQuery(labelTool) || 'tool'} subcmd=${subcmd} query="${sanitizePlaceholderQuery(query)}" hits=${hits}]`;
+    return null;
   }
 
-  // Fallback for split-chunk tool observations where the tool_call was in an earlier chunk
-  if (!combined && /\{"total_hits":\d+,"shown":\d+,"truncated":(?:true|false)\}/u.test(outputText)) {
+  // Fallback for orphaned tool observations where tool_call context is absent
+  if (
+    /"total_hits"\s*:\s*\d+/u.test(outputText) &&
+    /"shown"\s*:\s*\d+/u.test(outputText) &&
+    /"truncated"\s*:\s*(?:true|false)/u.test(outputText)
+  ) {
     return `[MEM_SEARCH_OMITTED tool=mem-log subcmd=search query="" hits=${hits}]`;
+  }
+  if (
+    /"total_in_range"\s*:\s*\d+/u.test(outputText) &&
+    /"shown"\s*:\s*\d+/u.test(outputText) &&
+    /"truncated"\s*:\s*(?:true|false)/u.test(outputText)
+  ) {
+    return `[MEM_SEARCH_OMITTED tool=mem-log subcmd=read query="" hits=${hits}]`;
+  }
+  if (
+    /"by"\s*:\s*"(?:day|session|role|status)"/u.test(outputText) &&
+    /"total_hits"\s*:\s*\d+/u.test(outputText) &&
+    /"groups"\s*:\s*\[/u.test(outputText)
+  ) {
+    return `[MEM_SEARCH_OMITTED tool=mem-log subcmd=stats query="" hits=${hits}]`;
   }
 
   return null;
@@ -585,8 +1019,8 @@ function buildEpisodeSummary(
   const normalizedOut = normalizeTsvText(outputText);
   if (normalizedOut) rawParts.push(`=> ${normalizedOut}`);
   const normalized = normalizeTsvText(redactSecrets(rawParts.join(' ')));
-  const truncated = truncateEpisodeSummary(normalized);
-  return { summary: suffix ? `${truncated}${suffix}` : truncated, isSelfSearch: false };
+  const truncated = truncateEpisodeSummary(normalized, suffix);
+  return { summary: truncated, isSelfSearch: false };
 }
 
 type ParserContext = {
@@ -754,7 +1188,7 @@ function parseCodexRow(row: Record<string, unknown>, ctx: ParserContext): void {
   if (row.type === 'response_item') {
     if (payload.type === 'message') {
       if (payload.role === 'user') {
-        pushTurn(ctx, iso, 'user', extractTextContent(payload.content));
+        pushTurn(ctx, iso, 'user', extractCodexUserText(payload.content));
       } else if (payload.role === 'assistant') {
         pushTurn(ctx, iso, 'assistant', extractTextContent(payload.content));
       }
@@ -800,10 +1234,6 @@ function parseAgyRow(row: Record<string, unknown>, lineNumber: number, ctx: Pars
   const iso = toIso(row.created_at ?? row.timestamp);
   if (iso) ctx.lastIso = iso;
   if (typeof row.cwd === 'string' && row.cwd && !ctx.cwd) ctx.cwd = row.cwd;
-  if (!ctx.cwd && typeof row.content === 'string') {
-    const workspaceMatch = /Active Workspaces:\r?\n-\s+([^\r\n]+)/u.exec(row.content);
-    if (workspaceMatch?.[1]?.trim()) ctx.cwd = workspaceMatch[1].trim();
-  }
 
   const hasTruncated = Array.isArray(row.truncated_fields) && row.truncated_fields.length > 0;
   const truncSuffix = hasTruncated ? ` [agy:truncated_line=${lineNumber}]` : '';
@@ -818,7 +1248,7 @@ function parseAgyRow(row: Record<string, unknown>, lineNumber: number, ctx: Pars
       for (const tc of row.tool_calls) {
         if (!isPlainRecord(tc)) continue;
         const toolName = typeof tc.name === 'string' ? tc.name : 'tool';
-        const argsText = stringifyArgs(tc.args ?? tc.arguments ?? tc.input);
+        const argsText = stringifyArgs(normalizeAgyArgs(tc.args ?? tc.arguments ?? tc.input));
         ctx.pendingAgyCalls.push({ toolName, argsText });
       }
     }
@@ -829,7 +1259,7 @@ function parseAgyRow(row: Record<string, unknown>, lineNumber: number, ctx: Pars
   if (row.type === 'GENERIC' || row.type === 'TOOL_RESULT' || row.type === 'COMMAND_OUTPUT') {
     const pending = ctx.pendingAgyCalls.shift();
     const toolName = (typeof row.tool_name === 'string' && row.tool_name) || pending?.toolName || 'tool';
-    const argsText = pending?.argsText ?? stringifyArgs(row.args);
+    const argsText = pending?.argsText ?? stringifyArgs(normalizeAgyArgs(row.args));
     const contentText = extractToolOutputText(row.content);
     const errorText = typeof row.error === 'string' ? row.error : isPlainRecord(row.error) ? JSON.stringify(row.error) : '';
     const outputText = errorText ? `${contentText}\n${errorText}`.trim() : contentText;
@@ -922,6 +1352,53 @@ function readBytesRange(file: string, startOffset: number, endOffset: number): B
   }
 }
 
+function compactPendingArgs(argsText: string): string {
+  const cmd = extractCommandText(argsText);
+  if (!cmd) return '';
+  const redacted = redactSecrets(cmd);
+  const bounded = redacted.length > MAX_EPISODE_CHARS ? redacted.slice(0, MAX_EPISODE_CHARS) : redacted;
+  return bounded.startsWith('{') ? JSON.stringify({ cmd: bounded }) : bounded;
+}
+
+function hydratePendingCalls(entries: readonly PersistedPendingCall[] | undefined): Map<string, PendingCall> {
+  const map = new Map<string, PendingCall>();
+  if (!Array.isArray(entries)) return map;
+  for (const entry of entries) {
+    if (entry && typeof entry.callId === 'string' && typeof entry.toolName === 'string' && typeof entry.argsText === 'string') {
+      map.set(entry.callId, { toolName: entry.toolName, argsText: entry.argsText });
+    }
+  }
+  return map;
+}
+
+function hydratePendingAgyCalls(entries: readonly PersistedPendingAgyCall[] | undefined): PendingCall[] {
+  const queue: PendingCall[] = [];
+  if (!Array.isArray(entries)) return queue;
+  for (const entry of entries) {
+    if (entry && typeof entry.toolName === 'string' && typeof entry.argsText === 'string') {
+      queue.push({ toolName: entry.toolName, argsText: entry.argsText });
+    }
+  }
+  return queue;
+}
+
+function serializePendingCalls(map: ReadonlyMap<string, PendingCall>): PersistedPendingCall[] | undefined {
+  if (map.size === 0) return undefined;
+  return [...map.entries()].slice(-MAX_PERSISTED_PENDING_CALLS).map(([callId, call]) => ({
+    callId,
+    toolName: call.toolName,
+    argsText: compactPendingArgs(call.argsText),
+  }));
+}
+
+function serializePendingAgyCalls(queue: readonly PendingCall[]): PersistedPendingAgyCall[] | undefined {
+  if (queue.length === 0) return undefined;
+  return queue.slice(-MAX_PERSISTED_PENDING_CALLS).map((call) => ({
+    toolName: call.toolName,
+    argsText: compactPendingArgs(call.argsText),
+  }));
+}
+
 function parseJsonlSource(source: DiscoveredSource, options: ParseSessionOptions): ParseSessionResult {
   let st: ReturnType<typeof statSync>;
   try {
@@ -965,32 +1442,39 @@ function parseJsonlSource(source: DiscoveredSource, options: ParseSessionOptions
   const startOffset = replayed ? 0 : (wm?.byteOffset ?? 0);
   const startLine = replayed ? 0 : (wm?.lineCount ?? 0);
   const knownFingerprints = new Set<string>(wm?.fingerprints ?? []);
+  const initialSessionId = replayed
+    ? defaultSessionId(source.host, source.file)
+    : (wm?.sessionId ?? defaultSessionId(source.host, source.file));
+  let initialCwd = replayed ? null : (wm?.cwd ?? null);
+  if (source.host === 'agy' && initialCwd === null) {
+    initialCwd = lookupAgyWorkspaceCwd(source.file, initialSessionId, options.agyWorkspaceCache);
+  }
 
   const chunk = readBytesRange(source.file, startOffset, st.size);
   const lastNewline = chunk.lastIndexOf(0x0a);
   if (lastNewline === -1) {
-    const sessionId = wm?.sessionId ?? defaultSessionId(source.host, source.file);
-    const cwd = wm?.cwd ?? null;
-    const projectKey = wm?.projectKey ?? options.resolveProjectKeyForCwd(cwd);
+    const projectKey = initialCwd !== null ? options.resolveProjectKeyForCwd(initialCwd) : (wm?.projectKey ?? '_unscoped');
     const nextWm: JsonlWatermark = {
       kind: 'jsonl',
       host: source.host,
-      sessionId,
-      cwd,
+      sessionId: initialSessionId,
+      cwd: initialCwd,
       projectKey,
       mtimeMs: st.mtimeMs,
       size: st.size,
       byteOffset: startOffset,
       lineCount: startLine,
       fingerprints: [...knownFingerprints],
+      ...(wm?.pendingCalls ? { pendingCalls: wm.pendingCalls } : {}),
+      ...(wm?.pendingAgyCalls ? { pendingAgyCalls: wm.pendingAgyCalls } : {}),
     };
     return {
       status: 'partial',
       host: source.host,
       file: source.file,
       canonicalFile: source.canonicalFile,
-      sessionId,
-      cwd,
+      sessionId: initialSessionId,
+      cwd: initialCwd,
       projectKey,
       events: [],
       watermark: nextWm,
@@ -1007,12 +1491,12 @@ function parseJsonlSource(source: DiscoveredSource, options: ParseSessionOptions
 
   const ctx: ParserContext = {
     host: source.host,
-    sessionId: replayed ? defaultSessionId(source.host, source.file) : (wm?.sessionId ?? defaultSessionId(source.host, source.file)),
-    cwd: replayed ? null : (wm?.cwd ?? null),
+    sessionId: initialSessionId,
+    cwd: initialCwd,
     lastIso: new Date(st.mtimeMs).toISOString(),
     episodicDir: options.episodicDir,
-    pendingCalls: new Map(),
-    pendingAgyCalls: [],
+    pendingCalls: replayed ? new Map() : hydratePendingCalls(wm?.pendingCalls),
+    pendingAgyCalls: replayed ? [] : hydratePendingAgyCalls(wm?.pendingAgyCalls),
     occurrenceCounts: new Map(),
     events: [],
   };
@@ -1043,6 +1527,8 @@ function parseJsonlSource(source: DiscoveredSource, options: ParseSessionOptions
   }
 
   const projectKey = ctx.cwd !== null ? options.resolveProjectKeyForCwd(ctx.cwd) : (wm?.projectKey ?? '_unscoped');
+  const pendingCalls = serializePendingCalls(ctx.pendingCalls);
+  const pendingAgyCalls = serializePendingAgyCalls(ctx.pendingAgyCalls);
   const nextWm: JsonlWatermark = {
     kind: 'jsonl',
     host: source.host,
@@ -1054,6 +1540,8 @@ function parseJsonlSource(source: DiscoveredSource, options: ParseSessionOptions
     byteOffset: nextByteOffset,
     lineCount: startLine + rawLines.length,
     fingerprints: [...knownFingerprints],
+    ...(pendingCalls ? { pendingCalls } : {}),
+    ...(pendingAgyCalls ? { pendingAgyCalls } : {}),
   };
 
   return {
@@ -1130,17 +1618,25 @@ function parseZstdSource(source: DiscoveredSource, options: ParseSessionOptions)
   }
 
   const diagnostics: string[] = [];
-  if (res.error || res.status !== 0 || res.signal) {
+  const decompFailed = Boolean(res.error || res.status !== 0 || res.signal);
+  if (decompFailed) {
     diagnostics.push(`dsh session ${defaultSessionId(source.host, source.file)} decompression error (recovered partial output)`);
   }
 
   const stdout = res.stdout instanceof Buffer ? res.stdout.toString('utf8') : String(res.stdout ?? '');
-  const rawLines = stdout.split('\n');
-  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  const endsWithNewline = stdout.endsWith('\n');
+  const rawLines = stdout.length === 0 ? [] : stdout.split('\n');
+  if (endsWithNewline && rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+    rawLines.pop();
+  }
+  // Never advance processedLines across a trailing partial/unterminated line or failed zstd stream
+  if (rawLines.length > 0 && (!endsWithNewline || decompFailed)) {
+    rawLines.pop();
+  }
 
   const totalLines = rawLines.length;
   const prevProcessed = wm?.processedLines ?? 0;
-  const replayed = wm !== undefined && totalLines < prevProcessed;
+  const replayed = !decompFailed && wm !== undefined && totalLines < prevProcessed;
   const startIndex = replayed ? 0 : prevProcessed;
   const knownFingerprints = new Set<string>(wm?.fingerprints ?? []);
 
@@ -1150,7 +1646,7 @@ function parseZstdSource(source: DiscoveredSource, options: ParseSessionOptions)
     cwd: replayed ? null : (wm?.cwd ?? null),
     lastIso: new Date(st.mtimeMs).toISOString(),
     episodicDir: options.episodicDir,
-    pendingCalls: new Map(),
+    pendingCalls: replayed ? new Map() : hydratePendingCalls(wm?.pendingCalls),
     pendingAgyCalls: [],
     occurrenceCounts: new Map(),
     events: [],
@@ -1200,6 +1696,8 @@ function parseZstdSource(source: DiscoveredSource, options: ParseSessionOptions)
   }
 
   const projectKey = ctx.cwd !== null ? options.resolveProjectKeyForCwd(ctx.cwd) : (wm?.projectKey ?? '_unscoped');
+  const nextProcessedLines = decompFailed ? Math.max(prevProcessed, totalLines) : totalLines;
+  const pendingCalls = serializePendingCalls(ctx.pendingCalls);
   const nextWm: ZstdWatermark = {
     kind: 'zstd',
     host: source.host,
@@ -1208,8 +1706,9 @@ function parseZstdSource(source: DiscoveredSource, options: ParseSessionOptions)
     projectKey,
     mtimeMs: st.mtimeMs,
     size: st.size,
-    processedLines: totalLines,
+    processedLines: nextProcessedLines,
     fingerprints: [...knownFingerprints],
+    ...(pendingCalls ? { pendingCalls } : {}),
   };
 
   return {
