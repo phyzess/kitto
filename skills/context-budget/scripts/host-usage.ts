@@ -21,6 +21,38 @@ export interface ModelRate {
   cacheWrite?: number | null;
 }
 
+export interface MemoryRetrievalBreakdown {
+  hindsightRecall: number;
+  hindsightSearch: number;
+  hindsightGet: number;
+  memLogSearch: number;
+  memLogRead: number;
+  memLogStats: number;
+  memLogOther: number;
+}
+
+export interface MemoryStatsRow {
+  sessionsScanned: number;
+  sessionsWithMemoryCalls: number;
+  totalToolCalls: number;
+  memoryRetrievalCalls: number;
+  retrievalCallShare: number;
+  breakdown: MemoryRetrievalBreakdown;
+}
+
+export interface MemoryStatsSummary {
+  totals: MemoryStatsRow;
+  byHost: Partial<Record<HostKind, MemoryStatsRow>>;
+}
+
+type MemoryBreakdownKey = keyof MemoryRetrievalBreakdown;
+
+interface SessionMemoryStats {
+  totalToolCalls: number;
+  memoryRetrievalCalls: number;
+  breakdown: MemoryRetrievalBreakdown;
+}
+
 interface ParsedOptions {
   home: string;
   explicitHome: boolean;
@@ -29,6 +61,7 @@ interface ParsedOptions {
   days: number | null;
   limit: number;
   json: boolean;
+  memoryStats: boolean;
   prices: Record<string, ModelRate>;
 }
 
@@ -48,6 +81,7 @@ interface SessionSummary {
   calls: number;
   byDayModel: Record<string, Record<string, DayModelBucket>>;
   sessionActualUsd: number | null;
+  memory: SessionMemoryStats;
 }
 
 interface RawCounters {
@@ -91,7 +125,7 @@ const DEFAULT_RATES_PER_MILLION: Record<string, ModelRate> = {
   'grok-4.7': { input: 2, cacheRead: 0.5, output: 6, cacheWrite: null },
 };
 
-const USAGE = `Usage: host-usage.ts [--home DIR] [--hosts pi,claude,codex,agy,dsh] [--project PREFIX] [--days N] [--limit N] [--json] [--price MODEL=in,cache,out[,write]]
+const USAGE = `Usage: host-usage.ts [--home DIR] [--hosts pi,claude,codex,agy,dsh] [--project PREFIX] [--days N] [--limit N] [--json] [--memory-stats] [--price MODEL=in,cache,out[,write]]
 
   --home DIR      Home directory containing .pi/, .claude/, .codex/, .gemini/, .dsh/ (default ~/)
   --hosts LIST    Comma-separated hosts to scan: pi,claude,codex,agy,dsh (default all)
@@ -99,6 +133,7 @@ const USAGE = `Usage: host-usage.ts [--home DIR] [--hosts pi,claude,codex,agy,ds
   --days N        Keep usage from the last N local days (default 7; 0 for all)
   --limit N       Max rows in the top-sessions table (default 10)
   --price SPEC    Override/add USD per 1M tokens: MODEL=input,cacheRead,output[,cacheWrite]
+  --memory-stats  Count memory-retrieval CLI invocations (hindsight.ts / mem-log.ts) across scanned hosts
   --json          Print structured JSON instead of tables
   -h, --help      Show this help
 
@@ -139,6 +174,7 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
   let days: number | null = 7;
   let limit = 10;
   let json = false;
+  let memoryStats = false;
   const prices: Record<string, ModelRate> = { ...DEFAULT_RATES_PER_MILLION };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -176,6 +212,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       limit = parsed;
     } else if (arg === '--json') {
       json = true;
+    } else if (arg === '--memory-stats') {
+      memoryStats = true;
     } else if (arg === '--price') {
       const [model, rate] = parsePriceSpec(next());
       prices[model] = rate;
@@ -183,7 +221,7 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       fail(`unknown argument ${arg}`);
     }
   }
-  return { home, explicitHome, hosts, project, days, limit, json, prices };
+  return { home, explicitHome, hosts, project, days, limit, json, memoryStats, prices };
 }
 
 function num(value: unknown): number {
@@ -211,6 +249,362 @@ function dayKey(iso: string | null): string | null {
 
 function emptyUsage(): TokenUsage {
   return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+}
+
+function emptyMemoryBreakdown(): MemoryRetrievalBreakdown {
+  return {
+    hindsightRecall: 0,
+    hindsightSearch: 0,
+    hindsightGet: 0,
+    memLogSearch: 0,
+    memLogRead: 0,
+    memLogStats: 0,
+    memLogOther: 0,
+  };
+}
+
+function emptySessionMemory(): SessionMemoryStats {
+  return {
+    totalToolCalls: 0,
+    memoryRetrievalCalls: 0,
+    breakdown: emptyMemoryBreakdown(),
+  };
+}
+
+function emptyMemoryStatsRow(): MemoryStatsRow {
+  return {
+    sessionsScanned: 0,
+    sessionsWithMemoryCalls: 0,
+    totalToolCalls: 0,
+    memoryRetrievalCalls: 0,
+    retrievalCallShare: 0,
+    breakdown: emptyMemoryBreakdown(),
+  };
+}
+
+function addMemoryToRow(row: MemoryStatsRow, sessionMemory: SessionMemoryStats): void {
+  row.sessionsScanned += 1;
+  if (sessionMemory.memoryRetrievalCalls > 0) row.sessionsWithMemoryCalls += 1;
+  row.totalToolCalls += sessionMemory.totalToolCalls;
+  row.memoryRetrievalCalls += sessionMemory.memoryRetrievalCalls;
+  row.breakdown.hindsightRecall += sessionMemory.breakdown.hindsightRecall;
+  row.breakdown.hindsightSearch += sessionMemory.breakdown.hindsightSearch;
+  row.breakdown.hindsightGet += sessionMemory.breakdown.hindsightGet;
+  row.breakdown.memLogSearch += sessionMemory.breakdown.memLogSearch;
+  row.breakdown.memLogRead += sessionMemory.breakdown.memLogRead;
+  row.breakdown.memLogStats += sessionMemory.breakdown.memLogStats;
+  row.breakdown.memLogOther += sessionMemory.breakdown.memLogOther;
+  row.retrievalCallShare = row.totalToolCalls === 0 ? 0 : row.memoryRetrievalCalls / row.totalToolCalls;
+}
+
+const CMD_TOOL_NAMES = new Set(['bash', 'shell', 'run_command', 'exec_command', 'terminal', 'cmd', 'exec', 'shell_command']);
+const EDIT_TOOL_NAMES = new Set([
+  'edit',
+  'write',
+  'edit_file',
+  'write_file',
+  'apply_patch',
+  'multi_edit',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'notebookedit',
+  'strreplace',
+  'patch',
+]);
+const JS_LAUNCHERS = new Set(['node', 'kitto-node', 'tsx', 'ts-node', 'bun', 'deno']);
+const SHELL_WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+const MEM_LOG_OTHER_SUBCMDS = new Set(['date', 'status', 'distill-prompt', 'micro-skills']);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function withinWindow(sinceMs: number | null, iso: string | null): boolean {
+  if (sinceMs === null || !iso) return true;
+  const ts = Date.parse(iso);
+  return Number.isNaN(ts) || ts >= sinceMs;
+}
+
+function isCommandToolName(toolName: string): boolean {
+  const lower = toolName.toLowerCase();
+  if (!lower || EDIT_TOOL_NAMES.has(lower)) return false;
+  return CMD_TOOL_NAMES.has(lower) || lower.includes('bash') || lower.includes('command') || lower.includes('shell');
+}
+
+function unwrapJsonString(value: unknown, maxDepth = 3): unknown {
+  let current = value;
+  for (let depth = 0; depth < maxDepth && typeof current === 'string'; depth += 1) {
+    const trimmed = current.trim();
+    if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+      try {
+        current = JSON.parse(trimmed) as unknown;
+        continue;
+      } catch {
+        break;
+      }
+    }
+    break;
+  }
+  return current;
+}
+
+function normalizeAgyArgs(rawArgs: unknown): unknown {
+  const unwrapped = unwrapJsonString(rawArgs);
+  if (!isPlainRecord(unwrapped)) return unwrapped;
+  const normalized: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(unwrapped)) {
+    normalized[key] = unwrapJsonString(val);
+  }
+  return normalized;
+}
+
+function splitShellSegments(command: string): string[][] {
+  const segments: string[][] = [];
+  let currentSegment: string[] = [];
+  let currentToken = '';
+  let hasToken = false;
+  let quote: '"' | "'" | null = null;
+
+  const pushToken = (): void => {
+    if (hasToken) {
+      currentSegment.push(currentToken);
+      currentToken = '';
+      hasToken = false;
+    }
+  };
+
+  const pushSegment = (): void => {
+    pushToken();
+    if (currentSegment.length > 0) {
+      segments.push(currentSegment);
+      currentSegment = [];
+    }
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else currentToken += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < command.length) {
+        const next = command[i + 1];
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          currentToken += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === '"') quote = null;
+      else currentToken += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      currentToken += command[i + 1];
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      pushSegment();
+      continue;
+    }
+    if (ch === '&' && command[i + 1] === '&') {
+      pushSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      pushSegment();
+      if (command[i + 1] === '|') i += 1;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      pushToken();
+      continue;
+    }
+    currentToken += ch;
+    hasToken = true;
+  }
+  pushSegment();
+  return segments;
+}
+
+function skipCommandWrappers(tokens: readonly string[]): number {
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(tok)) {
+      i += 1;
+      continue;
+    }
+    const bin = basename(tok);
+    if (bin === 'env') {
+      i += 1;
+      while (i < tokens.length && (tokens[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/u.test(tokens[i]))) {
+        if (tokens[i] === '-u' || tokens[i] === '-C') i += 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (bin === 'timeout') {
+      i += 1;
+      while (i < tokens.length && tokens[i].startsWith('-')) {
+        if (tokens[i] === '-s' || tokens[i] === '-k' || tokens[i] === '--signal' || tokens[i] === '--kill-after') i += 1;
+        i += 1;
+      }
+      if (i < tokens.length) i += 1;
+      continue;
+    }
+    if (bin === 'command' || bin === 'exec' || bin === 'nohup' || bin === 'time' || bin === 'nice' || bin === 'sudo') {
+      i += 1;
+      while (i < tokens.length && tokens[i].startsWith('-')) i += 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function classifyShellTokens(tokens: readonly string[], depth = 0): MemoryBreakdownKey | null {
+  const start = skipCommandWrappers(tokens);
+  if (start >= tokens.length) return null;
+
+  const firstBin = basename(tokens[start]);
+
+  // Unwrap sub-shell invocations such as `bash -lc "..."` or `sh -c '...'`
+  if (depth < 2 && SHELL_WRAPPERS.has(firstBin)) {
+    let j = start + 1;
+    let hasCmdFlag = false;
+    while (j < tokens.length && tokens[j].startsWith('-')) {
+      const flag = tokens[j];
+      if (flag === '--') {
+        j += 1;
+        break;
+      }
+      if (/^-[^-]*c[^-]*$/u.test(flag)) hasCmdFlag = true;
+      j += 1;
+    }
+    if (hasCmdFlag && j < tokens.length) {
+      return classifyShellCommand(tokens[j], depth + 1);
+    }
+    return null;
+  }
+
+  let scriptIdx = -1;
+  if (firstBin === 'mem-log' || firstBin === 'mem-log.ts' || firstBin === 'hindsight' || firstBin === 'hindsight.ts') {
+    scriptIdx = start;
+  } else {
+    let launcherIdx = -1;
+    if (JS_LAUNCHERS.has(firstBin)) {
+      launcherIdx = start;
+    } else if (firstBin === 'npx') {
+      let k = start + 1;
+      while (k < tokens.length && tokens[k].startsWith('-')) {
+        if (tokens[k] === '-p' || tokens[k] === '--package') k += 1;
+        k += 1;
+      }
+      if (k < tokens.length) {
+        const nextBin = basename(tokens[k]);
+        if (nextBin === 'tsx' || nextBin === 'ts-node') launcherIdx = k;
+      }
+    }
+    if (launcherIdx >= 0) {
+      let j = launcherIdx + 1;
+      while (j < tokens.length && tokens[j].startsWith('-')) {
+        const flag = tokens[j];
+        if (flag === '-e' || flag === '--eval' || flag === '-p' || flag === '--print') {
+          return null;
+        }
+        if (
+          flag === '-r' ||
+          flag === '--require' ||
+          flag === '--import' ||
+          flag === '--loader' ||
+          flag === '--conditions' ||
+          flag === '-C'
+        ) {
+          j += 1;
+        }
+        j += 1;
+      }
+      if (j < tokens.length) {
+        const candidateBin = basename(tokens[j]);
+        if (
+          candidateBin === 'mem-log' ||
+          candidateBin === 'mem-log.ts' ||
+          candidateBin === 'hindsight' ||
+          candidateBin === 'hindsight.ts'
+        ) {
+          scriptIdx = j;
+        }
+      }
+    }
+  }
+
+  if (scriptIdx < 0) return null;
+  const scriptBin = basename(tokens[scriptIdx]);
+  const subcmd = tokens[scriptIdx + 1] ?? '';
+  if (scriptBin === 'hindsight' || scriptBin === 'hindsight.ts') {
+    if (subcmd === 'recall') return 'hindsightRecall';
+    if (subcmd === 'search') return 'hindsightSearch';
+    if (subcmd === 'get') return 'hindsightGet';
+    return null;
+  }
+  if (scriptBin === 'mem-log' || scriptBin === 'mem-log.ts') {
+    if (subcmd === 'search') return 'memLogSearch';
+    if (subcmd === 'read') return 'memLogRead';
+    if (subcmd === 'stats') return 'memLogStats';
+    if (MEM_LOG_OTHER_SUBCMDS.has(subcmd)) return 'memLogOther';
+    return null;
+  }
+  return null;
+}
+
+function classifyShellCommand(command: string, depth = 0): MemoryBreakdownKey | null {
+  for (const tokens of splitShellSegments(command)) {
+    const matched = classifyShellTokens(tokens, depth);
+    if (matched) return matched;
+  }
+  return null;
+}
+
+function extractCommandInput(rawArgs: unknown): string | string[] | null {
+  const unwrapped = unwrapJsonString(rawArgs);
+  if (typeof unwrapped === 'string') {
+    const trimmed = unwrapped.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (isPlainRecord(unwrapped)) {
+    for (const key of ['CommandLine', 'command', 'cmd', 'script']) {
+      const value = unwrapJsonString(unwrapped[key]);
+      if (typeof value === 'string' && value.trim().length > 0) {
+        return value.trim();
+      }
+      if (Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string')) {
+        return value as string[];
+      }
+    }
+  }
+  return null;
+}
+
+function recordToolCall(memory: SessionMemoryStats, toolName: string, rawArgs: unknown): void {
+  memory.totalToolCalls += 1;
+  if (!isCommandToolName(toolName)) return;
+  const commandInput = extractCommandInput(rawArgs);
+  if (!commandInput) return;
+  const matched = Array.isArray(commandInput) ? classifyShellTokens(commandInput) : classifyShellCommand(commandInput);
+  if (!matched) return;
+  memory.memoryRetrievalCalls += 1;
+  memory.breakdown[matched] += 1;
 }
 
 function addUsage(target: TokenUsage, delta: Partial<TokenUsage>): void {
@@ -264,7 +658,7 @@ function recordBucket(
   return true;
 }
 
-function parsePiSession(file: string, sinceMs: number | null): SessionSummary {
+function parsePiSession(file: string, sinceMs: number | null, collectMemoryStats: boolean): SessionSummary {
   const stem = basename(file, '.jsonl');
   const summary: SessionSummary = {
     host: 'pi',
@@ -276,6 +670,7 @@ function parsePiSession(file: string, sinceMs: number | null): SessionSummary {
     calls: 0,
     byDayModel: {},
     sessionActualUsd: null,
+    memory: emptySessionMemory(),
   };
   let actualTotal = 0;
   let hasActual = false;
@@ -293,6 +688,13 @@ function parsePiSession(file: string, sinceMs: number | null): SessionSummary {
     if (row.type === 'message') {
       const msg = (row.message ?? {}) as Record<string, unknown>;
       if (msg.role !== 'assistant') continue;
+      if (collectMemoryStats && Array.isArray(msg.content) && withinWindow(sinceMs, iso ?? toIso(msg.timestamp) ?? summary.lastActivity)) {
+        for (const block of msg.content) {
+          if (!isPlainRecord(block) || (block.type !== 'toolCall' && block.type !== 'tool_use')) continue;
+          const toolName = typeof block.name === 'string' ? block.name : 'tool';
+          recordToolCall(summary.memory, toolName, block.arguments ?? block.input);
+        }
+      }
       const usage = msg.usage as Record<string, unknown> | undefined;
       if (!usage) continue;
       const costObj = usage.cost as Record<string, unknown> | undefined;
@@ -321,7 +723,7 @@ function parsePiSession(file: string, sinceMs: number | null): SessionSummary {
   return summary;
 }
 
-function parseClaudeSession(file: string, sinceMs: number | null): SessionSummary {
+function parseClaudeSession(file: string, sinceMs: number | null, collectMemoryStats: boolean): SessionSummary {
   const stem = basename(file, '.jsonl');
   const summary: SessionSummary = {
     host: 'claude',
@@ -333,6 +735,7 @@ function parseClaudeSession(file: string, sinceMs: number | null): SessionSummar
     calls: 0,
     byDayModel: {},
     sessionActualUsd: null,
+    memory: emptySessionMemory(),
   };
   for (const row of readJsonl(file)) {
     const iso = toIso(row.timestamp);
@@ -344,6 +747,16 @@ function parseClaudeSession(file: string, sinceMs: number | null): SessionSummar
     if (typeof row.cwd === 'string' && row.cwd) summary.cwd = row.cwd;
     if (row.type === 'assistant') {
       const msg = (row.message ?? {}) as Record<string, unknown>;
+      if (collectMemoryStats && withinWindow(sinceMs, iso ?? summary.lastActivity)) {
+        const content = Array.isArray(msg.content) ? msg.content : Array.isArray(row.content) ? row.content : null;
+        if (content) {
+          for (const block of content) {
+            if (!isPlainRecord(block) || (block.type !== 'tool_use' && block.type !== 'toolCall')) continue;
+            const toolName = typeof block.name === 'string' ? block.name : 'tool';
+            recordToolCall(summary.memory, toolName, block.input ?? block.arguments);
+          }
+        }
+      }
       const usage = msg.usage as Record<string, unknown> | undefined;
       if (!usage) continue;
       const recorded = recordBucket(summary.byDayModel, sinceMs, iso, typeof msg.model === 'string' ? msg.model : null, {
@@ -388,7 +801,7 @@ function countersToUsage(delta: RawCounters): TokenUsage {
   };
 }
 
-function parseCodexSession(file: string, sinceMs: number | null): SessionSummary {
+function parseCodexSession(file: string, sinceMs: number | null, collectMemoryStats: boolean): SessionSummary {
   const stem = basename(file, '.jsonl');
   const summary: SessionSummary = {
     host: 'codex',
@@ -400,6 +813,7 @@ function parseCodexSession(file: string, sinceMs: number | null): SessionSummary
     calls: 0,
     byDayModel: {},
     sessionActualUsd: null,
+    memory: emptySessionMemory(),
   };
   let model: string | null = null;
   let forked = false;
@@ -439,6 +853,14 @@ function parseCodexSession(file: string, sinceMs: number | null): SessionSummary
       const delta = countersToUsage(subtractRaw(now, prevRaw));
       prevRaw = now;
       if (recordBucket(eventsCube, sinceMs, iso, model, delta)) eventCalls += 1;
+    } else if (
+      collectMemoryStats &&
+      row.type === 'response_item' &&
+      (payload.type === 'function_call' || payload.type === 'custom_tool_call') &&
+      withinWindow(sinceMs, iso ?? summary.lastActivity)
+    ) {
+      const toolName = typeof payload.name === 'string' ? payload.name : 'tool';
+      recordToolCall(summary.memory, toolName, payload.arguments ?? payload.input);
     }
   }
   const useEvents = eventCalls > 0;
@@ -456,7 +878,7 @@ function agySessionId(file: string): string {
   return basename(file, '.jsonl');
 }
 
-function parseAgySession(file: string, sinceMs: number | null): SessionSummary {
+function parseAgySession(file: string, sinceMs: number | null, collectMemoryStats: boolean): SessionSummary {
   const summary: SessionSummary = {
     host: 'agy',
     sessionId: agySessionId(file),
@@ -467,6 +889,7 @@ function parseAgySession(file: string, sinceMs: number | null): SessionSummary {
     calls: 0,
     byDayModel: {},
     sessionActualUsd: null,
+    memory: emptySessionMemory(),
   };
   for (const row of readJsonl(file)) {
     const iso = toIso(row.created_at ?? row.timestamp);
@@ -480,6 +903,13 @@ function parseAgySession(file: string, sinceMs: number | null): SessionSummary {
       if (workspaceMatch?.[1]?.trim()) summary.cwd = workspaceMatch[1].trim();
     }
     if (row.type === 'PLANNER_RESPONSE') {
+      if (collectMemoryStats && Array.isArray(row.tool_calls) && withinWindow(sinceMs, iso ?? summary.lastActivity)) {
+        for (const tc of row.tool_calls) {
+          if (!isPlainRecord(tc)) continue;
+          const toolName = typeof tc.name === 'string' ? tc.name : 'tool';
+          recordToolCall(summary.memory, toolName, normalizeAgyArgs(tc.args ?? tc.arguments ?? tc.input));
+        }
+      }
       const input = num(row.input_tokens);
       const cacheRead = num(row.cache_read_tokens);
       const cacheWrite = num(row.cache_write_tokens);
@@ -537,7 +967,7 @@ function* walkDshSessions(sessionsRoot: string): Generator<string> {
   }
 }
 
-function parseDshSession(file: string, sinceMs: number | null, diagnostics: string[]): SessionSummary {
+function parseDshSession(file: string, sinceMs: number | null, diagnostics: string[], collectMemoryStats: boolean): SessionSummary {
   const summary: SessionSummary = {
     host: 'dsh',
     sessionId: basename(dirname(file)),
@@ -548,6 +978,7 @@ function parseDshSession(file: string, sinceMs: number | null, diagnostics: stri
     calls: 0,
     byDayModel: {},
     sessionActualUsd: null,
+    memory: emptySessionMemory(),
   };
   const res = spawnSync('zstd', ['-dc', file], { maxBuffer: 64 * 1024 * 1024 });
   if (res.error && (res.error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -574,6 +1005,19 @@ function parseDshSession(file: string, sinceMs: number | null, diagnostics: stri
       if (typeof row.cwd === 'string' && row.cwd) summary.cwd = row.cwd;
       const created = toIso(row.createdAt);
       if (created && !summary.startedAt) summary.startedAt = created;
+      continue;
+    }
+    if (collectMemoryStats && row.type === 'tool/call') {
+      const data = isPlainRecord(row.data) ? row.data : {};
+      const iso = toIso(row.time ?? row.createdAt ?? row.timestamp);
+      if (iso) {
+        if (!summary.startedAt) summary.startedAt = iso;
+        summary.lastActivity = iso;
+      }
+      if (withinWindow(sinceMs, iso ?? summary.lastActivity)) {
+        const toolName = typeof data.name === 'string' ? data.name : 'tool';
+        recordToolCall(summary.memory, toolName, data.arguments ?? data.input);
+      }
       continue;
     }
     if (row.type === 'assistant/message') {
@@ -749,14 +1193,14 @@ function main(): void {
       if (sinceMs !== null && mtimeMsOf(file) < sinceMs) continue;
       const parsed =
         host === 'pi'
-          ? parsePiSession(file, sinceMs)
+          ? parsePiSession(file, sinceMs, options.memoryStats)
           : host === 'claude'
-            ? parseClaudeSession(file, sinceMs)
+            ? parseClaudeSession(file, sinceMs, options.memoryStats)
             : host === 'codex'
-              ? parseCodexSession(file, sinceMs)
+              ? parseCodexSession(file, sinceMs, options.memoryStats)
               : host === 'dsh'
-                ? parseDshSession(file, sinceMs, diagnostics)
-                : parseAgySession(file, sinceMs);
+                ? parseDshSession(file, sinceMs, diagnostics, options.memoryStats)
+                : parseAgySession(file, sinceMs, options.memoryStats);
       if (parsed.calls === 0) continue;
       if (options.project !== null && (!parsed.cwd || !resolve(parsed.cwd).startsWith(options.project))) {
         if (host === 'agy' && !parsed.cwd) agyOmittedWithoutCwd += 1;
@@ -776,6 +1220,7 @@ function main(): void {
   const byDay: Record<string, AggregatedRow> = {};
   const byModel: Record<string, AggregatedRow> = {};
   const unpricedModels = new Set<string>();
+  const memoryStats: MemoryStatsSummary | null = options.memoryStats ? { totals: emptyMemoryStatsRow(), byHost: {} } : null;
   const sessionRows: Array<{
     host: HostKind;
     sessionId: string;
@@ -790,6 +1235,11 @@ function main(): void {
     totals.sessions += 1;
     const hostRow = (byHost[session.host] ??= emptyRow());
     hostRow.sessions += 1;
+    if (memoryStats) {
+      addMemoryToRow(memoryStats.totals, session.memory);
+      const hostMemoryRow = (memoryStats.byHost[session.host] ??= emptyMemoryStatsRow());
+      addMemoryToRow(hostMemoryRow, session.memory);
+    }
 
     let sessionTokens = 0;
     for (const models of Object.values(session.byDayModel)) {
@@ -867,6 +1317,7 @@ function main(): void {
           unpricedModels: [...unpricedModels].sort(),
           ...(diagnostics.length ? { diagnostics } : {}),
           topSessions,
+          ...(memoryStats ? { memoryStats } : {}),
         },
         null,
         2,
@@ -906,6 +1357,23 @@ function main(): void {
       lines.push(
         `  [${item.host}] ${item.sessionId.slice(0, 16).padEnd(16)}  calls=${String(item.calls).padStart(4)}  tokens=${formatTokens(item.tokens).padStart(8)}  cost=${formatUsd(item.totalUsd)} (${item.provenance})  ${item.cwd}`,
       );
+    }
+  }
+  if (memoryStats) {
+    const formatMemoryRow = (label: string, row: MemoryStatsRow): string => {
+      const pct = `${(row.retrievalCallShare * 100).toFixed(1)}%`;
+      const b = row.breakdown;
+      return `  ${label.padEnd(8)} sessions=${row.sessionsWithMemoryCalls}/${row.sessionsScanned}  tools=${String(row.totalToolCalls).padStart(5)}  memory=${String(row.memoryRetrievalCalls).padStart(4)} (${pct.padStart(5)})  hindsight[recall=${b.hindsightRecall} search=${b.hindsightSearch} get=${b.hindsightGet}]  mem-log[search=${b.memLogSearch} read=${b.memLogRead} stats=${b.memLogStats} other=${b.memLogOther}]`;
+    };
+    lines.push('', 'Memory Retrieval:');
+    lines.push(formatMemoryRow('total', memoryStats.totals));
+    const hostEntries = Object.entries(memoryStats.byHost) as Array<[HostKind, MemoryStatsRow]>;
+    hostEntries.sort(
+      (a, b) =>
+        b[1].memoryRetrievalCalls - a[1].memoryRetrievalCalls || b[1].totalToolCalls - a[1].totalToolCalls || a[0].localeCompare(b[0]),
+    );
+    for (const [host, row] of hostEntries) {
+      lines.push(formatMemoryRow(host, row));
     }
   }
   process.stdout.write(`${lines.join('\n')}\n`);
