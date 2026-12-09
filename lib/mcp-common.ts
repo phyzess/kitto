@@ -1,0 +1,96 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { literalSecretsIn, unresolvedPlaceholdersIn } from './mcp-credentials.ts';
+import { platformOverlay } from './platform.ts';
+
+export type ConfigObject = Record<string, unknown>;
+
+export const isObject = (value: unknown): value is ConfigObject => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const hasOwn = (value: object, key: string): boolean => Object.prototype.hasOwnProperty.call(value, key);
+
+export function deepMerge(base: unknown, over: unknown): any {
+  if (!isObject(base) || !isObject(over)) return over;
+  const merged: ConfigObject = { ...base };
+  for (const [key, value] of Object.entries(over)) {
+    merged[key] = hasOwn(merged, key) ? deepMerge(merged[key], value) : value;
+  }
+  return merged;
+}
+
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (isObject(value)) {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function canonicalHash(value: unknown): string {
+  return createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+export function scanLiteralCredentials(entry: unknown): string | null {
+  const [secret] = literalSecretsIn(entry);
+  if (secret) return `contains a literal secret (${secret.label}) at ${secret.path}`;
+  const [placeholder] = unresolvedPlaceholdersIn(entry);
+  if (placeholder) return `still contains an unresolved YOUR_* placeholder at ${placeholder.path}`;
+  return null;
+}
+
+async function optionalJson(path: string): Promise<any> {
+  let text;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new Error(`Cannot read ${path}: ${(error as Error).message}`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(`Invalid JSON in ${path}: ${(error as Error).message}`);
+  }
+}
+
+export async function loadMergedPiMcpServers(
+  source: string,
+  platform: string = process.platform,
+  {
+    includePrivate = false,
+    requireBase = false,
+    missingBaseMessage,
+  }: { includePrivate?: boolean; requireBase?: boolean; missingBaseMessage?: string } = {},
+): Promise<Map<string, ConfigObject>> {
+  const basePath = join(source, 'config/pi/mcp.json');
+  const base = await optionalJson(basePath);
+  if (requireBase && base === null) {
+    throw new Error(missingBaseMessage ?? `MCP sync needs ${basePath}, but the Pi MCP source is missing.`);
+  }
+  const paths: Array<[string, any]> = [[basePath, base]];
+  const overlayName = platformOverlay(platform);
+  if (overlayName) {
+    const overlayPath = join(source, `config/pi/platform/${overlayName}/mcp.json`);
+    paths.push([overlayPath, await optionalJson(overlayPath)]);
+  }
+  if (includePrivate) {
+    for (const path of [join(source, 'config/pi/local/mcp.json'), join(source, 'config/pi/mcp.private.json')]) {
+      paths.push([path, await optionalJson(path)]);
+    }
+  }
+  const merged = new Map<string, ConfigObject>();
+  for (const [label, config] of paths) {
+    if (config == null) continue;
+    if (!isObject(config) || (config.mcpServers !== undefined && !isObject(config.mcpServers))) {
+      throw new Error(`Invalid MCP configuration in ${label}: mcpServers must be an object.`);
+    }
+    for (const [name, entry] of Object.entries(config.mcpServers ?? {})) {
+      if (name.startsWith('_') || !isObject(entry)) continue;
+      merged.set(name, deepMerge(merged.get(name) ?? {}, entry));
+    }
+  }
+  return merged;
+}

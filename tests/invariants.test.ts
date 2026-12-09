@@ -7,7 +7,7 @@ import { test } from 'vitest';
 import { fileURLToPath } from 'node:url';
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
-const script = join(repo, 'scripts', 'check-invariants.ts');
+const astGrep = join(repo, 'node_modules', '.bin', process.platform === 'win32' ? 'ast-grep.cmd' : 'ast-grep');
 
 function fixture(files: Record<string, string>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'kitto-invariants-')));
@@ -19,11 +19,11 @@ function fixture(files: Record<string, string>) {
 }
 
 function scan(root: string) {
-  return spawnSync(process.execPath, [script, '--root', root], { encoding: 'utf8', timeout: 60_000 });
+  return spawnSync(astGrep, ['scan', '--config', 'sgconfig.yml'], { cwd: root, encoding: 'utf8', timeout: 60_000 });
 }
 
 test('the repository tree satisfies the invariant rules', () => {
-  const result = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: 60_000 });
+  const result = scan(repo);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 

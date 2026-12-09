@@ -59,12 +59,6 @@ const jsonOrNull = (path: string): any => {
   }
 };
 const jsonSame = (a: string, b: string) => isDeepStrictEqual(jsonOrNull(a), jsonOrNull(b));
-const managedFiles = (directory: string, suffix: string): string[] =>
-  existsSync(directory)
-    ? readdirSync(directory)
-        .filter((name) => name.endsWith(suffix))
-        .sort()
-    : [];
 
 function subdirectories(directory: string): string[] {
   if (!existsSync(directory)) return [];
@@ -205,8 +199,6 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     run(`cp -R ${src} ${dst}`, () => cpSync(src, dst, { recursive: true }));
   };
 
-  const extensionSkipped = (name: string) => platformKey === 'linux' && name === 'herdr-agent-state.ts';
-
   const composeSource = (out: string) => {
     try {
       composeAgents(commonAgents, piAgents, out);
@@ -272,17 +264,6 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     if (dry && existsSync(out)) showJsonDiff(out, target, 'mcp.json');
   };
 
-  const stepExtensions = () => {
-    info('extensions');
-    for (const name of managedFiles(join(root, 'config/pi/extensions'), '.ts')) {
-      if (extensionSkipped(name)) {
-        warn(`${name}（${platformKey} 不适用）`);
-        continue;
-      }
-      deployFile(join(root, 'config/pi/extensions', name), join(piHome, 'extensions', name), `~/.pi/agent/extensions/${name}`);
-    }
-  };
-
   const stepEnv = () => {
     info('环境变量');
     const envFile = join(home, '.pi-agent-env');
@@ -318,16 +299,14 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
 
   const pull = () => {
     console.log(`\n${tag('cyan', '==> pull', `  仓库 ${root} -> 本机 ${piHome} (platform: ${platformKey})`)}\n`);
-    run(`mkdir -p ${local} ${join(piHome, 'extensions')}`, () => {
+    run(`mkdir -p ${local}`, () => {
       mkdirSync(local, { recursive: true });
-      mkdirSync(join(piHome, 'extensions'), { recursive: true });
     });
     stepPackages();
     stepSettings();
     stepMcp();
     deployFile(composeSource(join(temp, 'AGENTS.md')), join(piHome, 'AGENTS.md'), '~/.pi/agent/AGENTS.md');
     deployFile(join(root, 'config/pi/i-have-adhd-always'), join(piHome, '.i-have-adhd-always'), '~/.pi/agent/.i-have-adhd-always');
-    stepExtensions();
     stepEnv();
     console.log('');
     if (dry) ok('dry-run 结束，未落盘');
@@ -372,18 +351,6 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
       ))
         console.log(line);
       if (dry) showJsonDiff(repoMcp, mcpTarget, 'config/pi/mcp.json');
-    }
-    for (const name of managedFiles(join(piHome, 'extensions'), '.ts')) {
-      if (!statSync(join(piHome, 'extensions', name)).isFile()) continue;
-      if (!existsSync(join(root, 'config/pi/extensions', name))) {
-        warn(`${name}（未托管，跳过）`);
-        continue;
-      }
-      if (name === 'herdr-agent-state.ts') {
-        warn(`${name}（herdr 托管，不入库）`);
-        continue;
-      }
-      deployFile(join(piHome, 'extensions', name), join(root, 'config/pi/extensions', name), `config/pi/extensions/${name}`);
     }
     for (const name of subdirectories(join(agentsHome, 'skills'))) {
       const dir = join(agentsHome, 'skills', name);
@@ -437,12 +404,6 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     else row('red', 'differs', 'AGENTS.md（pull 会更新）');
     if (!existsSync(join(home, '.pi-agent-env'))) row('yellow', 'missing', '~/.pi-agent-env');
     else row('dim', 'local', '~/.pi-agent-env（保留本机内容）');
-    for (const name of managedFiles(join(root, 'config/pi/extensions'), '.ts')) {
-      if (extensionSkipped(name)) continue;
-      const deployed = join(piHome, 'extensions', name);
-      if (!existsSync(deployed)) row('yellow', 'missing', `extensions/${name}`);
-      else if (!sameFileBytes(join(root, 'config/pi/extensions', name), deployed)) row('red', 'differs', `extensions/${name}`);
-    }
     for (const name of subdirectories(join(root, 'skills'))) {
       const deployed = join(agentsHome, 'skills', name);
       if (!existsSync(deployed)) row('yellow', 'missing', `skills/${name}`);

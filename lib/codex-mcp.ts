@@ -1,15 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bearerCredentialReference, literalSecretsIn, transportCredentialProblem, unresolvedPlaceholdersIn } from './mcp-credentials.ts';
+import { bearerCredentialReference, transportCredentialProblem } from './mcp-credentials.ts';
+import { canonicalHash, hasOwn, isObject, loadMergedPiMcpServers, scanLiteralCredentials, type ConfigObject } from './mcp-common.ts';
 import { forgetPending as forgetPendingEntry, get, list as ledgerList, markPending, promote, recordedHash, release } from './ownership.ts';
-import { platformOverlay } from './platform.ts';
 import type { State } from '../types/kitto.d.ts';
-
-type ConfigObject = Record<string, unknown>;
 
 export type Transport = { type: 'stdio'; command: string; args: string[] } | { type: 'http'; url: string; bearerTokenEnvVar?: string };
 
@@ -67,8 +64,6 @@ interface PlanContext {
 }
 const acceptedName = /^[A-Za-z0-9_:@/.-]+$/;
 
-const isObject = (value: unknown): value is ConfigObject => value !== null && typeof value === 'object' && !Array.isArray(value);
-const hasOwn = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
 const confirmedOf = (state: State): Record<string, string> =>
   Object.fromEntries(
     ledgerList(state, 'mcp', 'codex').flatMap((entry): Array<[string, string]> => {
@@ -88,26 +83,6 @@ const empty = (value: unknown) =>
   (isObject(value) && Object.keys(value).length === 0) ||
   (Array.isArray(value) && value.length === 0);
 
-function deepMerge(base: unknown, over: unknown): any {
-  if (!isObject(base) || !isObject(over)) return over;
-  const merged: ConfigObject = { ...base };
-  for (const [key, value] of Object.entries(over)) {
-    merged[key] = hasOwn(merged, key) ? deepMerge(merged[key], value) : value;
-  }
-  return merged;
-}
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${(value as unknown[]).map(canonicalJson).join(',')}]`;
-  if (isObject(value)) {
-    return `{${Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
-      .join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
-
 function hasTemplate(value: unknown): boolean {
   if (typeof value === 'string') return value.includes('${');
   if (Array.isArray(value)) return value.some(hasTemplate);
@@ -115,16 +90,12 @@ function hasTemplate(value: unknown): boolean {
   return false;
 }
 
-export function transportHash(transport: Transport): string {
-  return createHash('sha256').update(canonicalJson(transport)).digest('hex');
-}
+export const transportHash = (transport: Transport): string => canonicalHash(transport);
 
 export function sourceTransport(entry: unknown): { skip: string } | { skip?: undefined; transport: Transport } {
   if (!isObject(entry)) return { skip: 'server definition is not an object' };
-  const [secret] = literalSecretsIn(entry);
-  if (secret) return { skip: `contains a literal secret (${secret.label}) at ${secret.path}` };
-  const [placeholder] = unresolvedPlaceholdersIn(entry);
-  if (placeholder) return { skip: `still contains an unresolved YOUR_* placeholder at ${placeholder.path}` };
+  const literal = scanLiteralCredentials(entry);
+  if (literal) return { skip: literal };
   const transportProblem = transportCredentialProblem(entry);
   if (transportProblem) return { skip: `${transportProblem}; only reference credentials are synced` };
   for (const field of [
@@ -183,53 +154,16 @@ export function sourceTransport(entry: unknown): { skip: string } | { skip?: und
   return { transport: { type: 'stdio', command, args } };
 }
 
-async function optionalJson(path: string): Promise<any> {
-  let text;
-  try {
-    text = await readFile(path, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw new Error(`Cannot read ${path}: ${(error as Error).message}`);
-  }
-  try {
-    return JSON.parse(text);
-  } catch (error) {
-    throw new Error(`Invalid JSON in ${path}: ${(error as Error).message}`);
-  }
-}
-
 export async function sourceServers(
   source: string,
   platform: string = process.platform,
   { includePrivate = false }: { includePrivate?: boolean } = {},
 ): Promise<SourceServer[]> {
-  const basePath = join(source, 'config/pi/mcp.json');
-  const base = await optionalJson(basePath);
-  if (base === null) {
-    throw new Error(`Codex MCP sync needs ${basePath}, but the Pi MCP source is missing.`);
-  }
-  const platformName = platformOverlay(platform);
-  const sources: Array<[string, any]> = [[basePath, base]];
-  if (platformName) {
-    const overlayPath = join(source, `config/pi/platform/${platformName}/mcp.json`);
-    sources.push([overlayPath, await optionalJson(overlayPath)]);
-  }
-  if (includePrivate) {
-    for (const path of [join(source, 'config/pi/local/mcp.json'), join(source, 'config/pi/mcp.private.json')]) {
-      sources.push([path, await optionalJson(path)]);
-    }
-  }
-  const merged = new Map<string, ConfigObject>();
-  for (const [label, config] of sources) {
-    if (config == null) continue;
-    if (!isObject(config) || (config.mcpServers !== undefined && !isObject(config.mcpServers))) {
-      throw new Error(`Invalid MCP configuration in ${label}: mcpServers must be an object.`);
-    }
-    for (const [name, entry] of Object.entries(config.mcpServers ?? {})) {
-      if (name.startsWith('_') || !isObject(entry)) continue;
-      merged.set(name, deepMerge(merged.get(name) ?? {}, entry));
-    }
-  }
+  const merged = await loadMergedPiMcpServers(source, platform, {
+    includePrivate,
+    requireBase: true,
+    missingBaseMessage: `Codex MCP sync needs ${join(source, 'config/pi/mcp.json')}, but the Pi MCP source is missing.`,
+  });
   const servers: SourceServer[] = [];
   for (const [name, entry] of merged) {
     if (entry.enabled === false) continue;

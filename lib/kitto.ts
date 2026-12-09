@@ -16,8 +16,8 @@ import { hostsCommand } from './hosts.ts';
 import { kittoHome, packageRoot } from './kitto-home.ts';
 import { meetsBaseline } from './version-order.ts';
 import { setRoutingBoundary } from './routing-policy.ts';
-import { CURRENT_SCHEMA, MANAGED_PACKAGES_FILE, downgradeState, rollbackState } from './state-schema.ts';
-import { loadKittoState, saveKittoState, stateFile } from './state-io.ts';
+import { CURRENT_SCHEMA } from './state-schema.ts';
+import { loadKittoState, saveKittoState } from './state-io.ts';
 import { atomicJson, present, readJson, replaceDirectory, treeHash } from './fs-atomic.ts';
 import { allowStaleLockBreak, locked } from './locks.ts';
 import { available, GIT_NETWORK_TIMEOUT_MS, git, run } from './process.ts';
@@ -44,16 +44,12 @@ export interface KittoOptions {
   'install-agents'?: boolean;
   recover?: boolean;
   'require-baseline'?: boolean;
-  global?: boolean;
   'include-private'?: boolean;
   'no-include-private'?: boolean;
   agents?: HostName[];
   source?: string;
   ref?: string;
   'dsh-profile'?: string;
-  workspace?: string;
-  'workspace-parent'?: string;
-  'dsh-service'?: string;
   'routing-boundary'?: string;
   'routing-routes'?: string;
   serviceSetup?: boolean;
@@ -83,30 +79,10 @@ export function parseOptions(args: string[]): KittoOptions {
   const options: Record<string, any> = {};
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (
-      [
-        '--dry-run',
-        '--install-agents',
-        '--recover',
-        '--require-baseline',
-        '--global',
-        '--include-private',
-        '--no-include-private',
-      ].includes(arg)
-    )
+    if (['--dry-run', '--install-agents', '--recover', '--require-baseline', '--include-private', '--no-include-private'].includes(arg))
       options[arg.slice(2)] = true;
     else if (
-      [
-        '--agents',
-        '--source',
-        '--ref',
-        '--dsh-profile',
-        '--workspace',
-        '--workspace-parent',
-        '--dsh-service',
-        '--routing-boundary',
-        '--routing-routes',
-      ].includes(arg) &&
+      ['--agents', '--source', '--ref', '--dsh-profile', '--routing-boundary', '--routing-routes'].includes(arg) &&
       args[i + 1] &&
       !args[i + 1].startsWith('-')
     ) {
@@ -648,15 +624,6 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
   const boundary = options['routing-boundary'],
     routingRoutes = options['routing-routes'];
   if (routingRoutes !== undefined && boundary === undefined) throw new Error('--routing-routes requires --routing-boundary custom.');
-  if (options.global || Object.hasOwn(options, 'workspace') || Object.hasOwn(options, 'workspace-parent')) {
-    if (boundary !== undefined) throw new Error('Routing boundary requires full local Kitto setup, not scoped setup.');
-    if (options['include-private'] || options['no-include-private']) {
-      throw new Error('--include-private and --no-include-private apply to global setup/update; scoped setup does not sync MCP servers.');
-    }
-    const { setupScope } = await import('./scope-setup.ts');
-    return setupScope(options);
-  }
-  if (options['dsh-service']) throw new Error('--dsh-service requires --workspace PATH.');
   const home = kittoHome(),
     statePath = join(home, 'state.json');
   if (options.recover) {
@@ -857,31 +824,6 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
   );
 }
 
-async function stateRollback(home: string, apply: boolean): Promise<void> {
-  const path = stateFile(home);
-  const text = await readFile(path, 'utf8');
-  const current = JSON.parse(text);
-  if ((current.schema ?? 1) === 1) {
-    console.log('Kitto state is already schema 1; nothing to roll back.');
-    return;
-  }
-  const target = downgradeState(current);
-  const packages = Object.values(current.owned?.['pi-package']?.pi ?? {}).map((entry: any) => entry.spec);
-  const packagesFile =
-    packages.length && current.source ? join(current.source, HOST_SPECS.pi.configDir, 'local', MANAGED_PACKAGES_FILE) : undefined;
-  console.log(`Roll back ${path} from schema ${current.schema} to schema ${target.schema} so an older Kitto can read it.`);
-  if (packagesFile) console.log(`Restore the Pi managed package list: ${packagesFile}`);
-  if (!apply) {
-    console.log('Preview only: nothing written. Rerun with --apply, then install the older Kitto package.');
-    return;
-  }
-  await locked(home, async () => {
-    if (packagesFile) await atomicJson(packagesFile, packages);
-    await rollbackState(path);
-  });
-  console.log('State rolled back. Install the older Kitto package now.');
-}
-
 export async function maintain(args: string[]): Promise<void> {
   const [operation = 'status', ...flags] = args;
   if (operation === 'hosts') return hostsCommand(flags);
@@ -894,14 +836,12 @@ export async function maintain(args: string[]): Promise<void> {
     deps: ['--apply'],
     recover: ['--apply'],
     remove: ['--apply'],
-    'state-rollback': ['--apply'],
   };
   if (!allowed[operation] || flags.some((flag: string) => !allowed[operation].includes(flag)))
     throw new Error('Unsupported maintenance operation or flag. Read the Kitto skill.');
   if (operation === 'update') return update(flags);
   const home = kittoHome();
   const apply = flags.includes('--apply');
-  if (operation === 'state-rollback') return stateRollback(home, apply);
   const state = await loadKittoState(home, { dryRun: true });
   const migrateThen = (work: () => Promise<void>) => async () => {
     await loadKittoState(home);

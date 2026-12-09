@@ -218,26 +218,7 @@ function scriptInvocationIndex(words: string[], pattern: RegExp): number {
   return words.findIndex((word, index) => index > 0 && pattern.test(word));
 }
 
-function checkSameFamilySegment(
-  words: string[],
-  envVars: Record<string, string>,
-  sessionFamily: string,
-  processEnv: Record<string, string | undefined>,
-): PreToolUseDecision | null {
-  const agyAskIndex = scriptInvocationIndex(words, /(?:^|\/)agy-ask\.ts$/u);
-  if (agyAskIndex >= 0) {
-    const rest = words.slice(agyAskIndex + 1);
-    if (rest.some((word) => word === '--selftest' || word === '-h' || word === '--help')) return null;
-    const requestedModel = flagValue(rest, ['-m', '--model']) ?? envVars.AGY_ASK_MODEL ?? processEnv.AGY_ASK_MODEL ?? 'gemini-4-neon-high';
-    const targetFamily = inferFamily(requestedModel);
-    if (targetFamily && targetFamily === sessionFamily) {
-      return {
-        decision: 'deny',
-        reason: `Kitto policy guard: blocked same-family agy-consult self-invocation (${sessionFamily}). Pass an explicit cross-family -m model (for example claude-opus-5-5-high) or delegate via run-worker.ts --host codex|pi.`,
-      };
-    }
-  }
-
+function checkSameFamilySegment(words: string[], sessionFamily: string): PreToolUseDecision | null {
   const runWorkerIndex = scriptInvocationIndex(words, /(?:^|\/)run-worker\.ts$/u);
   if (runWorkerIndex >= 0) {
     const rest = words.slice(runWorkerIndex + 1);
@@ -338,6 +319,7 @@ function checkDestructiveSegment(words: string[]): PreToolUseDecision | null {
 }
 
 export function evaluatePreToolUse(payload: PreToolUseInput, options: PreToolUseOptions = {}): PreToolUseDecision {
+  void options;
   const toolName = typeof payload.toolCall?.name === 'string' ? payload.toolCall.name : '';
   if (toolName !== 'run_command') return { decision: 'allow' };
   const args = payload.toolCall?.args;
@@ -346,15 +328,14 @@ export function evaluatePreToolUse(payload: PreToolUseInput, options: PreToolUse
 
   const sessionModel = typeof payload.modelName === 'string' ? payload.modelName : '';
   const sessionFamily = inferFamily(sessionModel);
-  const env = options.env ?? process.env;
 
   let destructiveDecision: PreToolUseDecision | null = null;
   for (const segment of splitSegments(command)) {
     const tokens = tokenize(segment);
     if (!tokens.length) continue;
-    const { envVars, words } = unwrapSegment(tokens);
+    const { words } = unwrapSegment(tokens);
     if (sessionFamily) {
-      const blocked = checkSameFamilySegment(words, envVars, sessionFamily, env);
+      const blocked = checkSameFamilySegment(words, sessionFamily);
       if (blocked) return blocked;
     }
     if (!destructiveDecision) {

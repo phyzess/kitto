@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { test } from 'vitest';
@@ -17,8 +17,7 @@ async function fixture(t: TestContext) {
         '--input-type=module',
         '-e',
         `
-    import { dshExecutable, loadDshYaml } from './integration/scoped-dsh/native.ts';
-    import { installDshScope } from './lib/scope-dsh.ts';
+    import { dshExecutable, loadDshYaml } from './lib/dsh-native.ts';
     ${code}`,
       ],
       { env: { ...env, ...extra }, encoding: 'utf8', timeout: 15000 },
@@ -36,19 +35,6 @@ async function fixture(t: TestContext) {
 }
 
 const yamlProbe = 'console.log((await loadDshYaml()).origin)';
-
-test('a missing DSH gives a deferred scoped setup preview and never writes a patch', async (t) => {
-  const { home, env, run } = await fixture(t);
-  const setup = (dryRun: boolean) => run(`await installDshScope(${JSON.stringify({ home, dryRun })});`);
-  const preview = setup(true);
-  assert.equal(preview.status, 0, preview.stderr);
-  assert.match(preview.stdout, /would register after DSH is installed/);
-  assert(preview.stdout.includes(join(env.DSH_HOME, 'profiles/web/cordis.patch.yml')));
-  const apply = setup(false);
-  assert.notEqual(apply.status, 0);
-  assert.match(apply.stderr, /DSH must be installed/);
-  await assert.rejects(readFile(join(env.DSH_HOME, 'profiles/web/cordis.patch.yml')), { code: 'ENOENT' });
-});
 
 test('direct DSH symlink resolves modules from the selected package, including hoisted dependencies', async (t) => {
   const { home, env, install, file, run } = await fixture(t);

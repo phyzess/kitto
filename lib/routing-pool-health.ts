@@ -15,9 +15,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { timestamp } from './go-allowance.ts';
 import { isSupportedUpstream } from './routing-catalog.ts';
-import { routeId } from './routing-policy.ts';
+import { routeId, timestamp } from './routing-policy.ts';
 import type { UpstreamId } from './routing-catalog.ts';
 
 export type PoolHealthStatus = 'healthy' | 'tight' | 'held-quota' | 'held-outage' | 'auth-broken' | 'needs-reprobe';

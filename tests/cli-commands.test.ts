@@ -38,13 +38,11 @@ test('kitto --help documents top-level maintenance and adaptive routing commands
     'kitto export [--apply]',
     'kitto remove [--apply]',
     'kitto recover [--apply]',
-    'kitto state-rollback [--apply]',
     'kitto maintain <operation> [flags]',
     'kitto route probe',
     'kitto route resolve',
     'kitto route report-failure',
     'kitto route clear-pool',
-    'kitto worktree start|finish|apply',
   ]) {
     assert.ok(result.stdout.includes(snippet), `missing ${snippet} in --help`);
   }
@@ -63,7 +61,6 @@ test('top-level commands including setup and maintain subcommands accept --help'
     ['export', '--help'],
     ['remove', '--help'],
     ['recover', '--help'],
-    ['state-rollback', '--help'],
     ['maintain', '--help'],
     ['maintain', 'sync', '--help'],
   ]) {

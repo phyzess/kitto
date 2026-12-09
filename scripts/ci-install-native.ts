@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, symlinkSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { hosts, pnpmVersion } from '../lib/host-pins.ts';
 
@@ -9,34 +9,25 @@ if (!runner || !isAbsolute(runner) || !statSync(runner, { throwIfNoEntry: false 
 }
 
 const platform = `${process.platform}-${process.arch}`;
-const signatures = new Map([
-  ['linux-x64', '7f454c4602010100'],
-  ['darwin-arm64', 'cffaedfe0c000001'],
-  ['darwin-x64', 'cffaedfe07000001'],
-]);
-const signature = signatures.get(platform);
-if (!signature) throw new Error(`Unsupported native pnpm platform: ${platform}.`);
-const report: unknown = process.report.getReport();
-const header = typeof report === 'object' && report !== null && 'header' in report ? report.header : undefined;
-const glibc = typeof header === 'object' && header !== null && 'glibcVersionRuntime' in header && header.glibcVersionRuntime;
-if (platform === 'linux-x64' && !glibc) {
+const supported = new Set(['linux-x64', 'darwin-arm64', 'darwin-x64']);
+if (!supported.has(platform)) throw new Error(`Unsupported native pnpm platform: ${platform}.`);
+const report = process.report.getReport() as { header?: { glibcVersionRuntime?: unknown } };
+if (platform === 'linux-x64' && !report?.header?.glibcVersionRuntime) {
   throw new Error('The Linux native pnpm package requires glibc.');
 }
 
 const verifyOnly = process.argv.includes('--verify-only');
 const prefix = join(realpathSync(runner), 'kitto-hosts');
+const pnpmPackage = `@pnpm/exe.${platform}`;
 if (!verifyOnly) {
   try {
     mkdirSync(prefix);
   } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'EEXIST')
+    if (error instanceof Error && 'code' in error && error.code === 'EEXIST') {
       throw new Error(`Native host prefix already exists: ${prefix}.`);
+    }
     throw error;
   }
-}
-
-const pnpmPackage = `@pnpm/exe.${platform}`;
-if (!verifyOnly)
   execFileSync(
     'npm',
     [
@@ -53,11 +44,12 @@ if (!verifyOnly)
     ],
     { stdio: 'inherit' },
   );
+}
 
 const modules = join(prefix, 'node_modules');
 const bin = join(modules, '.bin');
 const packageDir = join(modules, pnpmPackage);
-const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as { name?: string; version?: string };
 if (manifest.name !== pnpmPackage || manifest.version !== pnpmVersion) {
   throw new Error(`Unexpected native package; expected ${pnpmPackage}@${pnpmVersion}.`);
 }
@@ -67,22 +59,9 @@ const info = lstatSync(native);
 if (!info.isFile() || !(info.mode & 0o111) || realpathSync(native) !== native) {
   throw new Error('Expected a regular executable pnpm file in the platform package.');
 }
-const fd = openSync(native, 'r');
-try {
-  const header = Buffer.alloc(20);
-  if (
-    readSync(fd, header, 0, header.length, 0) !== header.length ||
-    header.subarray(0, 8).toString('hex') !== signature ||
-    (platform === 'linux-x64' && header.readUInt16LE(18) !== 62)
-  ) {
-    throw new Error(`Expected a native pnpm executable for ${platform}.`);
-  }
-} finally {
-  closeSync(fd);
-}
-
 if (realpathSync(bin) !== bin) throw new Error('Unexpected native host .bin directory.');
 if (!verifyOnly) symlinkSync(relative(bin, native), join(bin, 'pnpm'));
+
 for (const [name, expected] of Object.entries({
   pnpm: pnpmVersion,
   pi: hosts.pi.version,

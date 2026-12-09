@@ -1,50 +1,62 @@
-import { lstat, readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
-import { sameLocation } from './paths.ts';
+import { readFile } from 'node:fs/promises';
 import { HOST_NAMES, isHostName } from './hosts/registry.ts';
 import { kittoHome } from './kitto-home.ts';
-import { createRoutingStore } from './routing-state.ts';
 import { createPoolHealthStore, readProbeCache } from './routing-pool-health.ts';
 import { BUILTIN_ROUTE_CANONICAL, CANONICAL_MODELS, isSupportedUpstream, loadLocalRoutingOverrides } from './routing-catalog.ts';
-import { routeId } from './routing-policy.ts';
-import { routeQuestions } from './task-route-questions.ts';
-import { timestamp } from './go-allowance.ts';
-import type { PoolReleaseRequest, QuotaFailureEvidence } from './routing-state.ts';
+import { routeId, timestamp } from './routing-policy.ts';
 import type { FailureKind, QuotaWindowKind } from './routing-pool-health.ts';
 import type { ProbePoolTarget, ProbeSnapshot } from './routing-probe.ts';
-import type { ResolvePlanInput, RoutingPolicyMode } from './routing-resolver.ts';
-import type { HostName, HostRoute } from '../types/kitto.d.ts';
+import type { PlanChoice, PlanQuestion, ResolvePlanInput, RoutingPolicyMode } from './routing-resolver.ts';
+import type { HostName, HostRoute, RouteRef } from '../types/kitto.d.ts';
 
-interface CommandInput extends Record<string, unknown> {
-  host?: {
-    kind?: string;
-    surface?: string;
-    session?: string;
-    profile?: string;
-    native?: { sessionId?: string; model?: string; thinkingLevel?: string };
-  };
-  approval?: unknown;
+interface RouteQuestionOption {
+  label: string;
+  description: string;
+  choice: RouteRef | 'defer';
 }
 
-interface CommandOutput {
-  status?: unknown;
-  independent?: unknown;
-  reason?: unknown;
-  advisory?: unknown;
+interface RouteQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options: RouteQuestionOption[];
 }
 
-const help = `Usage: kitto route plan|check|resolve --input FILE
-       kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]
+function choiceLabel(option: PlanChoice): string {
+  const route = `${option.provider}/${option.model}`;
+  const charge =
+    option.billing === 'metered'
+      ? option.estimateUsd === undefined
+        ? 'metered · estimate required'
+        : `metered · estimated $${option.estimateUsd}`
+      : option.billing;
+  return [route, charge, option.status !== 'ready' && option.reason].filter(Boolean).join(' · ');
+}
+
+export function routeQuestions(plan: { questions?: PlanQuestion[] } | null | undefined): RouteQuestion[] {
+  return (plan?.questions ?? []).map(({ id, reason, options }) => ({
+    id,
+    header: id.slice(0, 16),
+    question: `Choose a route for ${id} (${reason}), or defer it.`,
+    options: [
+      ...(options ?? [])
+        .filter((option) => option.status !== 'unavailable')
+        .map((option) => ({
+          label: choiceLabel(option),
+          description: `Upstream: ${option.upstream ?? 'unverified'}. Selection does not authorize dispatch.`,
+          choice: { provider: option.provider, model: option.model },
+        })),
+      { label: 'Defer', description: 'Leave the role and its dependants pending.', choice: 'defer' as const },
+    ],
+  }));
+}
+
+const help = `Usage: kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]
        kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh|agy [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]
-       kitto route go-metadata --input FILE --allow-network
-       kitto route permit|record-quota|release-pool --input FILE --operator
        kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--now ISO] [--no-cache] [--json]
        kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--model ID] [--window WINDOW] [--resets-at ISO] [--reason TEXT] [--now ISO]
        kitto route clear-pool --pool POOL --upstream UPSTREAM [--model ID] [--reason TEXT] [--now ISO]
-       kitto route migrate --home DIRECTORY
-Supply sanitized JSON without prompts or credentials. Only go-metadata and probe --allow-network can access the network.`;
-const operatorCommands = ['permit', 'record-quota', 'release-pool'];
+Supply sanitized JSON without prompts or credentials. Only probe --allow-network can access the network.`;
 const probeUsage = 'Usage: kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--now ISO] [--no-cache] [--json]';
 const failureUsage =
   'Usage: kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--model ID] [--window WINDOW] [--resets-at ISO] [--reason TEXT] [--now ISO]';
@@ -177,13 +189,6 @@ function clearPoolOperation(args: string[]): void {
     model,
   );
   console.log(JSON.stringify({ status: 'cleared', record }, null, 2));
-}
-
-function matchesMetadataHome(savedHome: unknown, explicitHome: string | undefined): boolean {
-  const absolute = (path: unknown): path is string => typeof path === 'string' && isAbsolute(path) && !/[\x00-\x1f\x7f]/.test(path);
-  if (!absolute(savedHome)) return false;
-  const effective = explicitHome?.trim() ? explicitHome : join(homedir(), '.dsh');
-  return absolute(effective) && sameLocation(effective, savedHome);
 }
 
 async function readJsonFile(path: string, message: string): Promise<Record<string, unknown>> {
@@ -343,86 +348,5 @@ export async function routeCommand(args: string[]): Promise<void> {
   if (args[0] === 'resolve') return resolveOperation(args.slice(1));
   if (args[0] === 'report-failure') return reportFailureOperation(args.slice(1));
   if (args[0] === 'clear-pool') return clearPoolOperation(args.slice(1));
-  const [operation, flag, path] = args;
-  const local = kittoHome();
-  const getState = () =>
-    readFile(join(local, 'state.json'), 'utf8')
-      .then(JSON.parse)
-      .catch((): null => null);
-  if (operation === 'migrate' && flag === '--home' && path && args.length === 3) {
-    const { migrateRouting } = await import('./routing-migration.ts');
-    const state = await getState();
-    console.log(JSON.stringify(migrateRouting({ home: path, mode: 'preview', activeHomes: [state?.dshHome] }), null, 2));
-    return;
-  }
-  const optedIn = operation === 'go-metadata' && args.length === 4 && args[3] === '--allow-network';
-  const operator = operatorCommands.includes(operation) && args.length === 4 && args[3] === '--operator';
-  if ((!optedIn && !operator && (args.length !== 3 || !['plan', 'check'].includes(operation))) || flag !== '--input' || !path)
-    throw new Error(help);
-  let request: CommandInput;
-  try {
-    if (operator) {
-      const stats = await lstat(path);
-      if (!stats.isFile() || (stats.mode & 0o077) !== 0 || stats.size > 1_000_000 || (process.getuid && stats.uid !== process.getuid()))
-        throw new Error('Private operator file required.');
-    }
-    request = JSON.parse(await readFile(path, 'utf8'));
-  } catch {
-    throw new Error('Cannot read routing input as JSON.');
-  }
-  if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Routing input must be a JSON object.');
-  let output: CommandOutput;
-  if (operation === 'plan' || operation === 'check') {
-    const input = { ...request };
-    if (operation !== 'check') delete input.approval;
-    else if (!Object.hasOwn(input, 'approval')) input.approval = null;
-    if (input.host?.kind === 'codex') {
-      const { evaluateCodexTaskRoutes } = await import('../integration/codex-task-routing.ts');
-      output = evaluateCodexTaskRoutes(input);
-    } else if (input.host?.kind === 'agy') {
-      const { evaluateAgyTaskRoutes } = await import('../integration/agy-task-routing.ts');
-      output = evaluateAgyTaskRoutes(input);
-    } else if (input.host?.kind === 'dsh') {
-      const { evaluateDshTaskRoutes } = await import('../integration/dsh-task-routing.ts');
-      const nativeSession = process.env.DSH_SESSION_ID;
-      output = evaluateDshTaskRoutes(input, operation === 'check' ? nativeSession : nativeSession || input.host.session);
-    } else if (input.host?.kind === 'pi' && input.host.surface === 'current' && !input.host.native) {
-      output = { status: 'unavailable', reason: 'pi-native-state-unverified' };
-    } else if (input.host?.kind === 'pi' && input.host.native) {
-      const { evaluatePiTaskRoutes } = await import('../integration/pi-task-routing.ts');
-      const { sessionId, model, thinkingLevel } = input.host.native;
-      output = evaluatePiTaskRoutes(input, { session: sessionId, current: model, effort: thinkingLevel });
-    } else {
-      const { planTaskRoutes, checkTaskRouteApproval } = await import('./task-route-plan.ts');
-      output = operation === 'check' ? checkTaskRouteApproval(input, input.approval) : planTaskRoutes(input);
-    }
-  } else {
-    const state = await getState();
-    const profile = operator ? (request.host?.profile ?? 'web') : request.host?.profile;
-    const profileMismatch = process.env.DSH_PROFILE && process.env.DSH_PROFILE !== profile;
-    const explicitHome = process.env.DSH_HOME;
-    const homeMismatch =
-      optedIn || operator
-        ? !matchesMetadataHome(state?.dshHome, explicitHome)
-        : explicitHome && (typeof state?.dshHome !== 'string' || !sameLocation(explicitHome, state.dshHome));
-    if (profileMismatch || homeMismatch) output = { advisory: true, status: 'stop', reason: 'session-configuration-mismatch' };
-    else if (operator) {
-      const { boundRoutingPolicy, issueRoutePermit } = await import('../integration/dsh-routing.ts');
-      const home = explicitHome?.trim() ? explicitHome : join(homedir(), '.dsh');
-      if (!boundRoutingPolicy(state, home, profile)) throw new Error('A verified local Web boundary is required.');
-      const store = createRoutingStore(local);
-      if (operation === 'permit') output = issueRoutePermit({ state, home, request, store });
-      else {
-        if (operation === 'record-quota') store.recordQuota(request as unknown as QuotaFailureEvidence);
-        else store.releasePool(request as unknown as PoolReleaseRequest);
-        output = { status: operation === 'record-quota' ? 'pool-held' : 'pool-released' };
-      }
-    } else {
-      const { collectGoMetadata } = await import('./go-metadata.ts');
-      output = await collectGoMetadata({ state, request, optedIn });
-    }
-  }
-  console.log(JSON.stringify(output, null, 2));
-  const stopped = typeof output.status === 'string' && ['stop', 'invalid', 'pending', 'unavailable'].includes(output.status);
-  if (stopped || output.independent === false) process.exitCode = 2;
+  throw new Error(help);
 }

@@ -10,7 +10,7 @@ Portable personal configuration, rules, skills, and CLI (`kitto`) for Pi, Codex,
 ./setup.sh --agents pi,codex,dsh,agy
 ```
 
-Use `kitto --help` and `kitto <subcommand> --help` for live CLI usage (`status`, `sync`, `update`, `hosts`, `memory`, `worktree`, `route`, `scope`, `remove`).
+Use `kitto --help` and `kitto <subcommand> --help` for live CLI usage (`status`, `sync`, `update`, `hosts`, `memory`, `route`, `remove`).
 
 ## Development
 
@@ -20,4 +20,4 @@ npm run fmt
 npm run preflight
 ```
 
-Repository invariants and threat boundaries live in [AGENTS.md](AGENTS.md), [ADR 007](docs/adr/007-threat-model.md), and [docs/comment-policy.md](docs/comment-policy.md).
+Repository invariants and threat boundaries live in [AGENTS.md](AGENTS.md) and [ADR 007](docs/adr/007-threat-model.md).

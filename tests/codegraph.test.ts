@@ -17,30 +17,6 @@ function repo(path: string) {
   return path;
 }
 
-function scopes(home: string, value: Record<string, unknown>) {
-  mkdirSync(home, { recursive: true });
-  writeFileSync(join(home, 'scopes.json'), JSON.stringify({ version: 1, global: false, workspaces: [], ...value }));
-}
-
-test('codegraphTargets follows registered workspaces and workspace parents', async (t) => {
-  const directory = temp(t);
-  const home = join(directory, 'kitto');
-  const workspace = repo(join(directory, 'repo-a'));
-  const parent = join(directory, 'workspaces');
-  mkdirSync(parent);
-  const child = repo(join(parent, 'repo-b'));
-  mkdirSync(join(parent, 'not-a-repo'));
-  scopes(home, { workspaces: [workspace], workspaceParents: [parent] });
-  const targets = await codegraphTargets({
-    home,
-    source: join(directory, 'source'),
-    dshHome: join(directory, 'dsh'),
-    agentsHome: join(directory, 'agents'),
-    cwd: directory,
-  });
-  assert.deepEqual(targets, [workspace, child].sort());
-});
-
 test('codegraphTargets falls back to the current workspace and excludes Kitto source', async (t) => {
   const directory = temp(t);
   const home = join(directory, 'kitto');

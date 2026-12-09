@@ -77,7 +77,7 @@ export async function planSourceRuntimeBuild(
   const codeHash = await sourceCodeHash(state.source);
   const lockHash = await hashFile(join(state.source, 'package-lock.json'));
   const hasVitePlus = existsSync(join(state.source, 'node_modules', 'vite-plus'));
-  const hasPrompts = existsSync(join(state.source, 'node_modules', '@clack', 'prompts'));
+  const hasYaml = existsSync(join(state.source, 'node_modules', 'yaml'));
   const distDir = join(state.source, 'dist');
   const distPresent = await present(join(distDir, 'bin', 'kitto.mjs'));
   const force = options.forceRebuild === true;
@@ -85,7 +85,7 @@ export async function planSourceRuntimeBuild(
   const needsRefresh = force || codeChanged;
   const needsBuild = needsRefresh && (force || !distPresent || state.sourceBuildHash !== codeHash);
   const needsInstall =
-    needsBuild && (!hasVitePlus || !hasPrompts || (state.sourceLockHash !== undefined && state.sourceLockHash !== lockHash));
+    needsBuild && (!hasVitePlus || !hasYaml || (state.sourceLockHash !== undefined && state.sourceLockHash !== lockHash));
   return {
     isKittoSource: true,
     sourceCodeHash: codeHash,
