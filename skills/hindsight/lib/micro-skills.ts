@@ -83,7 +83,7 @@ export function resolveEpisodicRoot(override?: string): string {
   return join(resolveKittoHome(), 'episodic');
 }
 
-export function resolveVaultDir(vaultFlag: string | undefined, warnPrefix = 'mem-log'): string {
+export function resolveVaultDir(vaultFlag: string | undefined, warnPrefix = 'mem-log', options?: { strict?: boolean }): string {
   if (vaultFlag !== undefined) return resolve(vaultFlag);
   const envVault = process.env.KITTO_VAULT_DIR;
   if (typeof envVault === 'string' && envVault.trim().length > 0) return resolve(envVault);
@@ -104,20 +104,31 @@ export function resolveVaultDir(vaultFlag: string | undefined, warnPrefix = 'mem
     throw error;
   }
 
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(rawState) as unknown;
-    if (
-      isPlainRecord(parsed) &&
-      isPlainRecord(parsed.memory) &&
-      typeof parsed.memory.dir === 'string' &&
-      parsed.memory.dir.trim().length > 0
-    ) {
-      return resolve(kittoHome, parsed.memory.dir);
+    parsed = JSON.parse(rawState) as unknown;
+  } catch (error) {
+    if (options?.strict) {
+      throw new Error(`failed to parse ${statePath}: ${(error as Error).message}`, { cause: error });
     }
-  } catch {
-    // Fall back to default vault path if state.json cannot be parsed.
+    const fallback = join(kittoHome, 'vault');
+    process.stderr.write(`${warnPrefix}: state.json is unparseable (${statePath}); falling back to ${fallback}\n`);
+    return fallback;
+  }
+
+  if (
+    isPlainRecord(parsed) &&
+    isPlainRecord(parsed.memory) &&
+    typeof parsed.memory.dir === 'string' &&
+    parsed.memory.dir.trim().length > 0
+  ) {
+    return resolve(kittoHome, parsed.memory.dir);
   }
   return join(kittoHome, 'vault');
+}
+
+export function hashMicroSkillRules(rules: readonly string[]): string {
+  return sha256(rules.join('\n')).slice(0, 16);
 }
 
 function canonicalPathForLock(target: string): string {
@@ -586,11 +597,15 @@ export function buildDistillPrompt(projectKey: string, existingRules: readonly s
       : null,
   }));
 
+  const rulesHash = hashMicroSkillRules(existingRules);
+  const flawedIds = pairs.map((pair) => pair.flawed.id).join(',');
+
   return [
     `# Project Micro-Skills Distillation (${projectKey})`,
     '',
     `Undistilled flawed traces: ${pairs.length} (recommended batch threshold: ${RECOMMENDED_FLAWED_THRESHOLD}).`,
     `Target file: <vault>/projects/${projectKey}/micro-skills.md (strictly project-bound; never auto-promote to global).`,
+    `Current rules_hash: ${rulesHash}`,
     '',
     '## Current Project Micro-Skills (1-based index)',
     rulesBlock,
@@ -618,7 +633,7 @@ export function buildDistillPrompt(projectKey: string, existingRules: readonly s
     '## Output Format',
     'Return ONLY a JSON array of operations, then review and apply with:',
     '```bash',
-    `~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts micro-skills apply --ops '<JSON_ARRAY>' --mark-distilled`,
+    `~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts micro-skills apply --ops '<JSON_ARRAY>' --expect-rules-hash ${rulesHash} --mark-distilled${flawedIds ? ` --distilled-ids '${flawedIds}'` : ''}`,
     '```',
   ].join('\n');
 }

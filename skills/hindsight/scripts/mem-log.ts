@@ -27,6 +27,7 @@ import { withDirLock } from '../lib/lock.ts';
 import {
   applyMicroSkillOps,
   buildDistillPrompt,
+  hashMicroSkillRules,
   isRecallSymptom,
   isRecallVerdict,
   MAX_MICRO_SKILL_RULES,
@@ -145,7 +146,9 @@ type ParsedOptions = {
   microSkillsFile: string | undefined;
   opsJson: string | undefined;
   opsFile: string | undefined;
+  expectRulesHash: string | undefined;
   markDistilled: boolean;
+  distilledIds: string[] | undefined;
 };
 
 const HARD_READ_ENTRY_CAP = 100;
@@ -169,7 +172,8 @@ Write commands (explicit opt-in; lock-protected):
                [--tool-calls <N>] [--truncated]
                [--symptom unsupported_claim|unhandled_truncation|premature_abstention|other]
                [--note <text>] [--dir <path>] [--episodic-dir <dir>] [--json]
-  micro-skills apply (--ops <json> | --ops-file <path>) [--mark-distilled] [--dir <path>] [--vault <dir>]
+  micro-skills apply (--ops <json> | --ops-file <path>) [--expect-rules-hash <hash>]
+                     [--mark-distilled [--distilled-ids <id1,id2,...>]] [--dir <path>] [--vault <dir>]
                      [--episodic-dir <dir>] [--json]
         (strictly project-bound to <vault>/projects/<project-key>/micro-skills.md; refuses --global/--promote)
 
@@ -342,7 +346,9 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
   let microSkillsFile: string | undefined;
   let opsJson: string | undefined;
   let opsFile: string | undefined;
+  let expectRulesHash: string | undefined;
   let markDistilled = false;
+  let distilledIds: string[] | undefined;
 
   const positionals: string[] = [];
 
@@ -585,6 +591,21 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
       const value = nextValue();
       if (!value.trim()) fail('--ops-file requires a non-empty path');
       opsFile = resolve(value);
+    } else if (arg === '--expect-rules-hash') {
+      if (first !== 'micro-skills') fail('--expect-rules-hash is only valid with micro-skills apply');
+      const value = nextValue().trim();
+      if (!/^[a-f0-9]{8,64}$/iu.test(value)) fail('--expect-rules-hash requires a hex hash from distill-prompt');
+      expectRulesHash = value.toLowerCase();
+    } else if (arg === '--distilled-ids') {
+      if (first !== 'micro-skills') fail('--distilled-ids is only valid with micro-skills apply');
+      const value = nextValue();
+      const ids = value
+        .split(',')
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0);
+      if (ids.length === 0) fail('--distilled-ids requires a comma-separated list of trace IDs');
+      distilledIds = [...(distilledIds ?? []), ...ids];
+      markDistilled = true;
     } else if (!arg.startsWith('-')) {
       positionals.push(arg);
     } else {
@@ -619,8 +640,8 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
     }
     microSkillsSubcommand = sub;
     if (sub === 'validate') {
-      if (opsJson !== undefined || opsFile !== undefined || markDistilled) {
-        fail('--ops, --ops-file, and --mark-distilled are only valid with micro-skills apply');
+      if (opsJson !== undefined || opsFile !== undefined || expectRulesHash !== undefined || markDistilled || distilledIds !== undefined) {
+        fail('--ops, --ops-file, --expect-rules-hash, --mark-distilled, and --distilled-ids are only valid with micro-skills apply');
       }
     } else {
       if (microSkillsFile !== undefined) {
@@ -693,7 +714,9 @@ function parseArguments(argv: readonly string[]): ParsedOptions | number {
     microSkillsFile,
     opsJson,
     opsFile,
+    expectRulesHash,
     markDistilled,
+    distilledIds,
   };
 }
 
@@ -1682,7 +1705,7 @@ function handleStatus(episodicDir: string, options: ParsedOptions): void {
 }
 
 function writeVaultFileAtomic(filePath: string, content: string): void {
-  mkdirSync(dirname(filePath), { recursive: true });
+  ensurePrivateDir(dirname(filePath));
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
   writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
   try {
@@ -1767,6 +1790,7 @@ function handleDistillPrompt(episodicDir: string, options: ParsedOptions): void 
   const pairs = pairFlawedWithGrounded(traceRead.traces);
   const undistilledFlawedCount = pairs.length;
   const ready = undistilledFlawedCount >= options.minFlawed;
+  const rulesHash = hashMicroSkillRules(existingRules);
   const prompt = ready ? buildDistillPrompt(projectKey, existingRules, pairs) : '';
 
   if (options.json) {
@@ -1775,6 +1799,7 @@ function handleDistillPrompt(episodicDir: string, options: ParsedOptions): void 
         projectKey,
         microSkillsPath: microSkillsFile,
         tracesPath: tracesFile,
+        rulesHash,
         existingRules,
         existingValid,
         existingErrors,
@@ -1849,9 +1874,10 @@ function handleMicroSkillsValidate(options: ParsedOptions): number {
   return 2;
 }
 
-function markFlawedTracesDistilled(episodicDir: string, projectKey: string): number {
+function markFlawedTracesDistilled(episodicDir: string, projectKey: string, targetIds?: readonly string[]): number {
   const targetFile = recallTracesPath(episodicDir, projectKey);
   if (!existsSync(targetFile)) return 0;
+  const idFilter = targetIds && targetIds.length > 0 ? new Set(targetIds) : null;
 
   return withEpisodicLock(episodicDir, () => {
     if (!existsSync(targetFile)) return 0;
@@ -1870,7 +1896,7 @@ function markFlawedTracesDistilled(episodicDir: string, projectKey: string): num
         continue;
       }
       const trace = parseRecallTraceRecord(parsed);
-      if (trace !== null && trace.verdict === 'flawed' && trace.distilled !== true) {
+      if (trace !== null && trace.verdict === 'flawed' && trace.distilled !== true && (!idFilter || idFilter.has(trace.id))) {
         marked += 1;
         nextLines.push(JSON.stringify({ ...trace, distilled: true }));
       } else {
@@ -1910,7 +1936,7 @@ function handleMicroSkillsApply(episodicDir: string, options: ParsedOptions): nu
   }
 
   const projectKey = resolveProjectKey(options.dir);
-  const vaultDir = resolveVaultDir(options.vault, 'mem-log');
+  const vaultDir = resolveVaultDir(options.vault, 'mem-log', { strict: true });
   const filePath = projectMicroSkillsPath(vaultDir, projectKey);
 
   const applyOutcome = withDirLock(vaultLockDir(vaultDir), () => {
@@ -1924,6 +1950,14 @@ function handleMicroSkillsApply(episodicDir: string, options: ParsedOptions): nu
         };
       }
       existingRules = existingValidation.rules;
+    }
+
+    const currentHash = hashMicroSkillRules(existingRules);
+    if (options.expectRulesHash !== undefined && currentHash !== options.expectRulesHash) {
+      return {
+        ok: false as const,
+        errors: [`rules_hash mismatch: expected ${options.expectRulesHash}, got ${currentHash} (re-run distill-prompt before applying)`],
+      };
     }
 
     const applied = applyMicroSkillOps(existingRules, parsedOps.ops);
@@ -1944,6 +1978,7 @@ function handleMicroSkillsApply(episodicDir: string, options: ParsedOptions): nu
       ok: true as const,
       appliedOps: applied.appliedCount,
       rules: applied.rules,
+      rulesHash: hashMicroSkillRules(applied.rules),
     };
   });
 
@@ -1955,7 +1990,9 @@ function handleMicroSkillsApply(episodicDir: string, options: ParsedOptions): nu
     return 2;
   }
 
-  const markedDistilled = options.markDistilled ? markFlawedTracesDistilled(episodicDir, projectKey) : 0;
+  // Only mark traces distilled when specific --distilled-ids were reviewed OR at least one mutating op was applied.
+  const shouldMark = options.markDistilled && (options.distilledIds !== undefined || applyOutcome.appliedOps > 0);
+  const markedDistilled = shouldMark ? markFlawedTracesDistilled(episodicDir, projectKey, options.distilledIds) : 0;
 
   if (options.json) {
     process.stdout.write(
@@ -1965,6 +2002,7 @@ function handleMicroSkillsApply(episodicDir: string, options: ParsedOptions): nu
         file: filePath,
         appliedOps: applyOutcome.appliedOps,
         ruleCount: applyOutcome.rules.length,
+        rulesHash: applyOutcome.rulesHash,
         rules: applyOutcome.rules,
         markedDistilled,
       })}\n`,

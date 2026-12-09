@@ -313,7 +313,7 @@ const EDIT_TOOL_NAMES = new Set([
 ]);
 const JS_LAUNCHERS = new Set(['node', 'kitto-node', 'tsx', 'ts-node', 'bun', 'deno']);
 const SHELL_WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
-const MEM_LOG_OTHER_SUBCMDS = new Set(['date', 'status', 'distill-prompt', 'micro-skills']);
+const MEM_LOG_OTHER_SUBCMDS = new Set(['date', 'status', 'distill-prompt']);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -563,6 +563,12 @@ function classifyShellTokens(tokens: readonly string[], depth = 0): MemoryBreakd
     if (subcmd === 'read') return 'memLogRead';
     if (subcmd === 'stats') return 'memLogStats';
     if (MEM_LOG_OTHER_SUBCMDS.has(subcmd)) return 'memLogOther';
+    if (subcmd === 'micro-skills') {
+      const rest = tokens.slice(scriptIdx + 2);
+      if (rest.includes('apply')) return null;
+      if (rest.includes('validate')) return 'memLogOther';
+      return null;
+    }
     return null;
   }
   return null;

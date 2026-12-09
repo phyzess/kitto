@@ -126,9 +126,11 @@ Layer C captures concise, project-specific retrieval strategies distilled from r
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts micro-skills validate [--file <path>] [--json]
 
 # 4. Explicit write: atomically apply <= 3 ops (ADD/EDIT/DELETE/NO_CHANGE) after review
+#    (rewrites micro-skills.md into canonical format; non-rule # comments are not preserved;
+#     pass --expect-rules-hash and --distilled-ids from distill-prompt to guard concurrent edits)
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts micro-skills apply \
   --ops '[{"op":"ADD","rule":"search truncated=true → narrow --since or run stats first"}]' \
-  --mark-distilled
+  --expect-rules-hash <hash> --mark-distilled --distilled-ids '<id1,id2>'
 ```
 
 ## Reflect

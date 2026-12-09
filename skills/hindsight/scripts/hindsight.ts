@@ -11,7 +11,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import type { Dirent } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { withDirLock } from '../lib/lock.ts';
 import {
@@ -21,7 +20,9 @@ import {
   recallTracesPath,
   RECOMMENDED_FLAWED_THRESHOLD,
   resolveEpisodicRoot,
+  resolveVaultDir as resolveSharedVaultDir,
   validateMicroSkills,
+  vaultLockDir,
 } from '../lib/micro-skills.ts';
 import { hasGitEntry, readGitRemote, resolveProjectIdentity, runGit, sha256 } from '../lib/project-key.ts';
 import { detectEntrySecret } from '../lib/secrets.ts';
@@ -452,45 +453,8 @@ function parseList(value: string): string[] {
     .filter((item) => item.length > 0);
 }
 
-function resolveKittoHome(): string {
-  const envHome = process.env.KITTO_HOME;
-  if (typeof envHome === 'string' && envHome.trim().length > 0) return resolve(envHome);
-  const envXdg = process.env.XDG_DATA_HOME;
-  const dataHome = typeof envXdg === 'string' && envXdg.trim().length > 0 ? resolve(envXdg) : join(homedir(), '.local', 'share');
-  return resolve(dataHome, 'kitto');
-}
-
 function resolveVaultDir(vaultFlag: string | undefined): string {
-  if (vaultFlag !== undefined) return vaultFlag;
-  const envVault = process.env.KITTO_VAULT_DIR;
-  if (typeof envVault === 'string' && envVault.trim().length > 0) return resolve(envVault);
-  const envLegacyVault = process.env.KITTO_MEMORY_DIR;
-  if (typeof envLegacyVault === 'string' && envLegacyVault.trim().length > 0) {
-    process.stderr.write('hindsight: KITTO_MEMORY_DIR is deprecated; use KITTO_VAULT_DIR instead\n');
-    return resolve(envLegacyVault);
-  }
-
-  const kittoHome = resolveKittoHome();
-  const statePath = join(kittoHome, 'state.json');
-  let rawState: string;
-  try {
-    rawState = readFileSync(statePath, 'utf8');
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return join(kittoHome, 'vault');
-    throw error;
-  }
-
-  const parsed = JSON.parse(rawState) as unknown;
-  if (
-    isPlainRecord(parsed) &&
-    isPlainRecord(parsed.memory) &&
-    typeof parsed.memory.dir === 'string' &&
-    parsed.memory.dir.trim().length > 0
-  ) {
-    return resolve(kittoHome, parsed.memory.dir);
-  }
-  return join(kittoHome, 'vault');
+  return resolveSharedVaultDir(vaultFlag, 'hindsight', { strict: true });
 }
 
 function projectStorePath(vaultDir: string, projectKey: string): string {
@@ -499,30 +463,6 @@ function projectStorePath(vaultDir: string, projectKey: string): string {
 
 function globalStorePath(vaultDir: string): string {
   return join(vaultDir, 'global', 'insights.jsonl');
-}
-
-function canonicalPathForLock(target: string): string {
-  const abs = resolve(target);
-  const parts: string[] = [];
-  let current = abs;
-  while (true) {
-    try {
-      const real = realpathSync(current);
-      return parts.length === 0 ? real : join(real, ...parts);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
-      const parent = dirname(current);
-      if (parent === current) return abs;
-      parts.unshift(basename(current));
-      current = parent;
-    }
-  }
-}
-
-function vaultLockDir(vaultDir: string): string {
-  const vaultHash = sha256(canonicalPathForLock(vaultDir)).slice(0, 16);
-  return join(resolveKittoHome(), 'locks', `hindsight-${vaultHash}.lock`);
 }
 
 function withVaultLock<T>(vaultDir: string, fn: () => T): T {

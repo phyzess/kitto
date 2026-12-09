@@ -2250,4 +2250,109 @@ test('mem-log.ts Phase 3 CLI: trace-record redaction & permissions, read-only di
   assert.equal(valBroken.status, 2);
   assert.equal(JSON.parse(valBroken.stdout).ok, false);
   assert.ok(JSON.parse(valBroken.stdout).errors.length > 0);
+
+  // 9. CRLF micro-skills.md validates cleanly; multi-DELETE batch (DELETE 1 + DELETE 3) has no index shift;
+  //    --expect-rules-hash guards stale indices; --distilled-ids marks only reviewed traces; NO_CHANGE never wipes backlog
+  const crlfRes = validateMicroSkills('# Project Micro-Skills\r\n\r\n- one → alpha\r\n- two → beta\r\n- three → gamma\r\n');
+  assert.equal(crlfRes.ok, true);
+  assert.deepEqual(crlfRes.rules, ['one → alpha', 'two → beta', 'three → gamma']);
+  const multiDel = applyMicroSkillOps(crlfRes.rules, [
+    { op: 'DELETE', index: 1 },
+    { op: 'DELETE', index: 3 },
+  ]);
+  assert.equal(multiDel.ok, true);
+  assert.deepEqual(multiDel.rules, ['two → beta']);
+
+  // Record two new flawed traces and check rulesHash + selective --distilled-ids + NO_CHANGE gating
+  const tA = JSON.parse(
+    runMemLog(['trace-record', '--query', 'flawed batch A', '--verdict', 'flawed', '--dir', projectDir, '--json'], { env }).stdout,
+  );
+  const tB = JSON.parse(
+    runMemLog(['trace-record', '--query', 'flawed batch B', '--verdict', 'flawed', '--dir', projectDir, '--json'], { env }).stdout,
+  );
+  const promptWithHash = JSON.parse(runMemLog(['distill-prompt', '--dir', projectDir, '--vault', vaultDir, '--json'], { env }).stdout);
+  assert.equal(typeof promptWithHash.rulesHash, 'string');
+  assert.equal(promptWithHash.rulesHash.length, 16);
+
+  // Stale --expect-rules-hash is rejected with exit 2 without modifying file
+  const staleHashRes = runMemLog(
+    [
+      'micro-skills',
+      'apply',
+      '--ops',
+      JSON.stringify([{ op: 'ADD', rule: 'stale → should fail' }]),
+      '--expect-rules-hash',
+      '0000000000000000',
+      '--dir',
+      projectDir,
+      '--vault',
+      vaultDir,
+      '--json',
+    ],
+    { env },
+  );
+  assert.equal(staleHashRes.status, 2);
+
+  // NO_CHANGE with bare --mark-distilled must NOT wipe undistilled flawed traces
+  const noChangeRes = runMemLog(
+    [
+      'micro-skills',
+      'apply',
+      '--ops',
+      JSON.stringify([{ op: 'NO_CHANGE' }]),
+      '--expect-rules-hash',
+      promptWithHash.rulesHash,
+      '--mark-distilled',
+      '--dir',
+      projectDir,
+      '--vault',
+      vaultDir,
+      '--json',
+    ],
+    { env },
+  );
+  assert.equal(noChangeRes.status, 0, noChangeRes.stderr);
+  assert.equal(JSON.parse(noChangeRes.stdout).markedDistilled, 0);
+
+  // --distilled-ids marks ONLY trace A, leaving trace B undistilled
+  const selectiveRes = runMemLog(
+    [
+      'micro-skills',
+      'apply',
+      '--ops',
+      JSON.stringify([{ op: 'ADD', rule: 'third rule → use stats before read' }]),
+      '--expect-rules-hash',
+      promptWithHash.rulesHash,
+      '--mark-distilled',
+      '--distilled-ids',
+      tA.trace.id,
+      '--dir',
+      projectDir,
+      '--vault',
+      vaultDir,
+      '--json',
+    ],
+    { env },
+  );
+  assert.equal(selectiveRes.status, 0, selectiveRes.stderr);
+  assert.equal(JSON.parse(selectiveRes.stdout).markedDistilled, 1);
+  const remainingPrompt = JSON.parse(runMemLog(['distill-prompt', '--dir', projectDir, '--vault', vaultDir, '--json'], { env }).stdout);
+  assert.equal(remainingPrompt.undistilledFlawedCount, 1);
+  assert.equal(remainingPrompt.pairs[0].flawed.id, tB.trace.id);
+
+  // 10. Corrupt state.json: read-only distill-prompt warns on stderr; write micro-skills apply fails strictly (exit 1)
+  const corruptHome = join(base, 'corrupt-home');
+  mkdirSync(corruptHome, { recursive: true });
+  writeFileSync(join(corruptHome, 'state.json'), '{not-valid-json', 'utf8');
+  const corruptEnv: NodeJS.ProcessEnv = { ...env, KITTO_HOME: corruptHome };
+  delete corruptEnv.KITTO_VAULT_DIR;
+  delete corruptEnv.KITTO_MEMORY_DIR;
+  const corruptRead = runMemLog(['distill-prompt', '--dir', projectDir, '--json'], { env: corruptEnv });
+  assert.equal(corruptRead.status, 0, corruptRead.stderr);
+  assert.match(corruptRead.stderr, /state\.json is unparseable/);
+  const corruptWrite = runMemLog(['micro-skills', 'apply', '--ops', JSON.stringify([{ op: 'NO_CHANGE' }]), '--dir', projectDir], {
+    env: corruptEnv,
+  });
+  assert.equal(corruptWrite.status, 1);
+  assert.match(corruptWrite.stderr, /failed to parse/);
 });

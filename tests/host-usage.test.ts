@@ -462,7 +462,15 @@ test('host-usage --memory-stats counts retrieval CLI calls across hosts, handles
             name: 'run_command',
             args: JSON.stringify({
               CommandLine: JSON.stringify(
-                '~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts micro-skills --dir /work/app',
+                '~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts micro-skills validate --dir /work/app',
+              ),
+            }),
+          },
+          {
+            name: 'run_command',
+            args: JSON.stringify({
+              CommandLine: JSON.stringify(
+                '~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts micro-skills apply --ops \'[{"op":"NO_CHANGE"}]\'',
               ),
             }),
           },
@@ -566,9 +574,9 @@ test('host-usage --memory-stats counts retrieval CLI calls across hosts, handles
   const { totals, byHost } = memJson.memoryStats;
   assert.equal(totals.sessionsScanned, 6);
   assert.equal(totals.sessionsWithMemoryCalls, 5);
-  assert.equal(totals.totalToolCalls, 23);
+  assert.equal(totals.totalToolCalls, 24);
   assert.equal(totals.memoryRetrievalCalls, 11);
-  assert.equal(Math.abs(totals.retrievalCallShare - 11 / 23) < 1e-9, true);
+  assert.equal(Math.abs(totals.retrievalCallShare - 11 / 24) < 1e-9, true);
   assert.deepEqual(totals.breakdown, {
     hindsightRecall: 2,
     hindsightSearch: 1,
@@ -633,9 +641,9 @@ test('host-usage --memory-stats counts retrieval CLI calls across hosts, handles
   assert.deepEqual(byHost.agy, {
     sessionsScanned: 1,
     sessionsWithMemoryCalls: 1,
-    totalToolCalls: 4,
+    totalToolCalls: 5,
     memoryRetrievalCalls: 2,
-    retrievalCallShare: 0.5,
+    retrievalCallShare: 0.4,
     breakdown: {
       hindsightRecall: 1,
       hindsightSearch: 0,
@@ -685,7 +693,7 @@ test('host-usage --memory-stats counts retrieval CLI calls across hosts, handles
   assert.match(memHumanRes.stdout, /Memory Retrieval:/);
   assert.match(
     memHumanRes.stdout,
-    /total\s+sessions=5\/6\s+tools=\s*23\s+memory=\s*11\s+\(47\.8%\)\s+hindsight\[recall=2 search=1 get=1\]\s+mem-log\[search=1 read=1 stats=1 other=4\]/,
+    /total\s+sessions=5\/6\s+tools=\s*24\s+memory=\s*11\s+\(45\.8%\)\s+hindsight\[recall=2 search=1 get=1\]\s+mem-log\[search=1 read=1 stats=1 other=4\]/,
   );
-  assert.match(memHumanRes.stdout, /agy\s+sessions=1\/1\s+tools=\s*4\s+memory=\s*2\s+\(50\.0%\)/);
+  assert.match(memHumanRes.stdout, /agy\s+sessions=1\/1\s+tools=\s*5\s+memory=\s*2\s+\(40\.0%\)/);
 });
