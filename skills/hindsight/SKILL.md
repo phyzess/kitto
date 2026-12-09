@@ -1,44 +1,103 @@
 ---
 name: hindsight
-description: Agent-curated private memory — retain and recall project and global insights across sessions. Load at session start and after resolving non-trivial issues.
+description: Agent-curated private memory and local episodic log — retain and recall project and global insights across sessions, plus run on-demand deep recall over verbatim multi-host logs. Load at session start and after resolving non-trivial issues.
 ---
 
-# Hindsight — Private Memory Vault
+# Hindsight — Layered Private Memory & Episodic Deep Recall
 
-Curated memory stored in the host-agnostic Private Memory Vault (`--vault`, `$KITTO_VAULT_DIR`, `$KITTO_HOME/state.json` `memory.dir`, or `$KITTO_HOME/vault`):
+Kitto separates memory into two physical tiers:
 
-- L1 insights: `<vault>/projects/<project-key>/insights.jsonl` & `<vault>/global/insights.jsonl`
-- L2 active handoffs: `<vault>/projects/<project-key>/handoffs/<ticket-or-branch>.md` (via `context-budget/scripts/handoff.ts --vault`)
-- L3 private docs: `<vault>/{global,projects/<project-key>}/{adrs,notes}/`
+- **Layer B — Curated Private Memory Vault** (cross-machine private Git repo; `--vault`, `$KITTO_VAULT_DIR`, `$KITTO_HOME/state.json` `memory.dir`, or `$KITTO_HOME/vault`):
+  - L1 insights: `<vault>/projects/<project-key>/insights.jsonl` & `<vault>/global/insights.jsonl`
+  - L2 active handoffs: `<vault>/projects/<project-key>/handoffs/<ticket-or-branch>.md` (via `context-budget/scripts/handoff.ts --vault`)
+  - L3 private docs: `<vault>/{global,projects/<project-key>}/{adrs,notes}/`
+- **Layer A — Local Episodic & Procedural Log** (`$KITTO_HOME/episodic/`, strictly local and never inside the Git Vault, `0700` dirs / `0600` files):
+  - Monthly sharded append-only TSV logs normalized from 5 hosts (`pi`, `claude`, `codex`, `agy`, `dsh`) under `projects/<project-key>/` (or `_unscoped/` when `cwd` is absent):
+    - `turns-YYYY-MM.tsv`: verbatim bilateral `user` & `assistant` turns (`seq\tYYYY-MM-DD HH:MM\thost:sid8\trole\tcontent`)
+    - `episodes-YYYY-MM.tsv`: procedural `cmd|edit|test|error|note` traces with `ok|fail|info` status, 4,096-char head/tail truncation, pre-disk secret redaction, and `[MEM_SEARCH_OMITTED ...]` self-search isolation.
 
-`<project-key>` is derived from `git --git-common-dir` + normalized remote URL (or `local-`/`dir-` hash), so clones and worktrees share one key. Run `hindsight.ts --help` for full flags.
+`<project-key>` is derived from `git --git-common-dir` + normalized remote URL (or `local-`/`dir-` hash), so clones and worktrees share one key across both layers.
 
-## Recall & Search
+## Layer B — Fast Path Recall (Session Start)
 
-At session start (default `--scope all` merges `global` + `project`, emits active L2 handoff index and zero-network vault staleness warning on `stderr`):
+Use `--format compact` at session start for a bounded Fast Path (stratified quota ≤ 16 entries: pinned global/project + recent project/global, 400-char entry cap, 10,000-char total cap, explicit omitted counts, active L2 handoff index, and zero-network vault staleness warning on `stderr`):
 
 ```bash
-~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts recall --limit 20
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts recall --format compact
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts get <id>
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts search '<keyword>' [--include-docs] --limit 10
 ```
 
-Pass `--check-remote` on `recall` for a bounded read-only `git fetch` staleness check. Use `--include-docs` on `search` to scan L2/L3 Markdown on demand (never bulk-loaded at startup).
+- Expand any truncated compact entry on demand with `hindsight.ts get <id>`.
+- Pass `--check-remote` on `recall` for a bounded read-only `git fetch` staleness check.
+- Use `--include-docs` on `search` to scan L2/L3 Markdown on demand (never bulk-loaded at startup).
 
-## Retain & Lifecycle
+## Layer B — Retain & Lifecycle
 
-Retain non-obvious discoveries, project conventions, or confusing fixes; never retain obvious facts or secrets.
+Because Layer A preserves verbatim details and troubleshooting traces locally, keep Layer B focused on evergreen rules, architecture invariants, and cross-machine decisions. Never write secrets (pre-write secret gate rejects plaintext credentials with exit code 2).
 
 ```bash
 ~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts add \
   --context '<brief context>' --insight '<the insight>' \
+  [--priority pinned|normal] [--session-id <id>] [--log-ref turns-YYYY-MM.tsv#seqN] \
   [--tags 'a,b'] [--files 'path/file.ts'] [--scope project|global] [--supersedes <id>]
 ```
 
+- **Pin evergreen rules**: `--priority pinned` reserves startup quota slots so critical invariants are never crowded out by recent entries.
+- **Attach Layer A provenance**: `--session-id <id> --log-ref <turns-YYYY-MM.tsv#seqN>` links a curated insight back to the verbatim local log without copying raw history into Git.
 - **Promote (`project` → `global`)**: `hindsight.ts promote <id>` (copies to global + appends project tombstone).
-- **Archive**: `hindsight.ts archive <id> [--scope project|global] [--promoted-to <ref>]` (append-only tombstone).
-- **Redact (secret recovery only)**: `hindsight.ts redact <id> [--reason <text>] [--scope project|global]` (atomically scrubs content fields in place to `[REDACTED]`).
+- **Archive**: `hindsight.ts archive <id> [--scope project|global] [--promoted-to <ref>] [--no-restore-superseded]` (append-only tombstone; `--promoted-to` or `--no-restore-superseded` prevents restoring a superseded predecessor).
+- **Redact (secret recovery only)**: `hindsight.ts redact <id> [--reason <text>] [--scope project|global]` (scrubs content fields in place to `[REDACTED]`; rotate keys if already pushed).
 - **Private → Public boundary**: never auto-sync vault entries into public repos; distill via reviewed PRs, then `archive <id> --promoted-to <ref>`.
+
+## Layer A — Episodic Log (`mem-log.ts`) & Deep Recall
+
+### Read/Write Decoupling
+
+- **Write commands (lock-protected)**: `ingest` and `prune` are the only commands that write `$KITTO_HOME/episodic/` (acquiring `.locks/episodic.lock`). `prune --before <YYYY-MM>` deletes only whole monthly shards strictly older than `<YYYY-MM>` without rewriting remaining shards or renumbering logical `seq` (and never touches host source logs).
+- **Read commands (zero-write, lock-free by default)**: `search`, `read`, `stats`, `date`, and `status` perform zero writes and take no locks, making them safe for concurrent read-only subagents. When host logs have uningested updates, they print a 1-line `stderr` staleness hint. Pass `--refresh` from a parent session to run incremental `ingest` before querying.
+
+```bash
+# 1. Explicit incremental ingest (parent session, zero-LLM)
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts ingest --incremental
+
+# 2. Compact regex search (default ±120 char snippet + {total_hits, shown, truncated} footer)
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts search 'vault|记忆库|memory-sync' \
+  [--file turns|episodes|all] [--role user|assistant] [--since YYYY-MM-DD] [--until YYYY-MM-DD] \
+  [--limit 30] [--max-chars 16000] [--mode compact|full] [--all-projects]
+
+# 3. Read verbatim context by logical seq (hard cap 100 entries / 20K chars; [PRUNED_SHARD] if pruned)
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts read \
+  --file turns --shard 2026-12 --around-seq 42 --radius 15
+
+# 4. Aggregate counts before reading (native sort | uniq -c replacement)
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts stats 'vitest|lint' --by day|session|role|status
+
+# 5. Deterministic cross-platform UTC date arithmetic
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts date window --ref 2026-12-09 --offset -14d
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts date diff 2026-10-03 2026-12-09
+
+# 6. Inspect indexed coverage or prune old monthly shards
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts status
+~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts prune --before 2026-06
+```
+
+### Deep Recall Triggers
+
+Trigger Deep Recall only when Fast Path is insufficient:
+
+1. The user asks for specific past details, parameters, decisions, or commands previously suggested by the assistant.
+2. Multi-hop conflict resolution across sessions ("this setting changed three times — which one is current?").
+3. Debugging a recurring error or test failure where past local command/test traces (`episodes-YYYY-MM.tsv`) help.
+4. Fast Path reports omitted entries or a Layer B `provenance` `log_ref` needs full surrounding context.
+
+### Guardrails: Call Budget, Bilingual Regex `|`, and Abstention
+
+- **Call budget**: target **6–8 tool calls** (soft budget), **hard cap 12** per Deep Recall task. Check `stats` or compact `search` before `read`; always inspect `{ total_hits, shown, truncated }` and narrow by `--since`/`--until`, `--role`, or `--file` when `truncated: true`.
+- **Subagent isolation & model floor**: in hosts with subagents, run `mem-log.ts ingest --incremental` once in the parent session, then delegate read-only `search`/`read`/`stats`/`date` loops to a read-only subagent returning verified conclusions with `<shard>#seq<N>` citations (< 1K tokens) to protect the main context and KV prefix cache. Skip multi-hop Deep Recall on small/lightweight models (≤ 9B / `flash_lite`) — use Layer B Fast Path instead.
+- **Bilingual regex alternation (`|`)**: because local histories mix Chinese, English, and code identifiers, combine bilingual synonyms and symbol names in one pattern (e.g. `vault|记忆库|memory-sync`, `timeout|超时|EAGAIN`).
+- **Abstention rule**: if 2–3 reformulated queries return `total_hits: 0` in `stats`/`search`, or logs only show an unconfirmed plan/mention rather than confirmed execution, **explicitly abstain** ("no confirmed record found in local logs") — never fabricate past details.
 
 ## Reflect
 
-After significant work, ask: what was non-obvious, what would have saved time, and which 1–2 insights are worth retaining?
+After significant work, ask: what was non-obvious, what would have saved time, and which 1–2 evergreen insights deserve Layer B retention (with `--priority pinned` or `--log-ref` if applicable)?

@@ -19,11 +19,25 @@ export const SECRET_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   ['URL with embedded credentials', /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\s]+@/],
 ];
 
+const GLOBAL_SECRET_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = SECRET_PATTERNS.map(([label, pattern]) => [
+  label,
+  new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`),
+]);
+
 export function detectSecret(text: string): string | null {
   for (const [label, pattern] of SECRET_PATTERNS) {
     if (pattern.test(text)) return label;
   }
   return null;
+}
+
+export function redactSecrets(text: string): string {
+  let redacted = text;
+  for (const [label, pattern] of GLOBAL_SECRET_PATTERNS) {
+    pattern.lastIndex = 0;
+    redacted = redacted.replace(pattern, `[SECRET_REDACTED:${label}]`);
+  }
+  return redacted;
 }
 
 export function detectEntrySecret(entry: {
