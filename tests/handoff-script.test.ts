@@ -252,3 +252,132 @@ test('handoff --check reports unchanged, ahead, and branch_changed drift states'
   assert.equal(branchChanged.status, 1, branchChanged.stderr);
   assert.match(branchChanged.stdout, /Handoff check: branch_changed/);
 });
+
+test('handoff records optional --session-id and --log-ref provenance in Markdown and JSON without breaking --check', (t) => {
+  const f = fixture(t);
+
+  const baseline = f.run(['--dir', f.repo, '--json']);
+  assert.equal(baseline.status, 0, baseline.stderr);
+  assert.equal(JSON.parse(baseline.stdout).provenance, undefined);
+  const baselineMd = f.run(['--dir', f.repo]);
+  assert.equal(baselineMd.status, 0, baselineMd.stderr);
+  assert.doesNotMatch(baselineMd.stdout, /^- Provenance:/m);
+
+  const bothJson = f.run([
+    '--dir',
+    f.repo,
+    '--ticket',
+    'KIT-201',
+    '--session-id',
+    'conv-abc-123',
+    '--log-ref',
+    'turns-2026-12.tsv#seq1420',
+    '--json',
+  ]);
+  assert.equal(bothJson.status, 0, bothJson.stderr);
+  assert.deepEqual(JSON.parse(bothJson.stdout).provenance, {
+    sessionId: 'conv-abc-123',
+    logRef: 'turns-2026-12.tsv#seq1420',
+  });
+
+  const mdPath = join(f.root, 'prov-handoff.md');
+  const bothMd = f.run([
+    '--dir',
+    f.repo,
+    '--ticket',
+    'KIT-201',
+    '--session-id',
+    'conv-abc-123',
+    '--log-ref',
+    'turns-2026-12.tsv#seq1420',
+    '--out',
+    mdPath,
+  ]);
+  assert.equal(bothMd.status, 0, bothMd.stderr);
+  const writtenMd = readFileSync(mdPath, 'utf8');
+  const section1 = writtenMd.split('## 2. 从这里开始')[0] ?? '';
+  assert.match(section1, /## 1\. 可核对的状态/);
+  assert.match(section1, /^- Provenance: session=conv-abc-123, log=turns-2026-12\.tsv#seq1420$/m);
+
+  const checkResult = f.run(['--dir', f.repo, '--check', mdPath, '--json']);
+  assert.equal(checkResult.status, 0, checkResult.stderr);
+  assert.equal(JSON.parse(checkResult.stdout).drift, 'unchanged');
+
+  const sessionOnly = f.run(['--dir', f.repo, '--session-id', 'conv-only']);
+  assert.equal(sessionOnly.status, 0, sessionOnly.stderr);
+  assert.match(sessionOnly.stdout, /^- Provenance: session=conv-only$/m);
+
+  const logOnly = f.run(['--dir', f.repo, '--log-ref', 'episodes-2026-12.tsv#seq42', '--json']);
+  assert.equal(logOnly.status, 0, logOnly.stderr);
+  assert.deepEqual(JSON.parse(logOnly.stdout).provenance, { logRef: 'episodes-2026-12.tsv#seq42' });
+
+  const emptySession = f.run(['--dir', f.repo, '--session-id', '   ']);
+  assert.equal(emptySession.status, 2);
+  assert.match(emptySession.stderr, /--session-id requires a non-empty value/);
+
+  const emptyLogRef = f.run(['--dir', f.repo, '--log-ref', '']);
+  assert.equal(emptyLogRef.status, 2);
+  assert.match(emptyLogRef.stderr, /--log-ref requires a non-empty value/);
+});
+
+test('handoff blocks literal secrets before writing --vault or --out while allowing prose query params', (t) => {
+  const f = fixture(t);
+  const vaultDir = join(f.root, 'vault-secret-gate');
+
+  const secretCases: Array<{ name: string; flag: '--goal' | '--verify'; value: string }> = [
+    { name: 'github_pat', flag: '--goal', value: 'rotate github_pat_1234567890abcdefghij123456 immediately' },
+    { name: 'slack xoxb', flag: '--verify', value: 'SLACK_TOKEN=xoxb-1234567890-abcdefghij npm test' },
+    {
+      name: 'jwt',
+      flag: '--goal',
+      value: 'debug token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij1234567890',
+    },
+    { name: 'userinfo url', flag: '--verify', value: 'curl https://alice:supersecret@example.com/api' },
+    { name: 'openai key', flag: '--goal', value: 'use sk-1234567890abcdef123456' },
+    { name: 'aws key', flag: '--verify', value: 'AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE npm test' },
+    { name: 'pem key', flag: '--goal', value: '-----BEGIN PRIVATE KEY-----' },
+  ];
+
+  for (const [index, entry] of secretCases.entries()) {
+    const outPath = join(f.root, `blocked-${index}.md`);
+    const outRes = f.run(['--dir', f.repo, '--ticket', `SEC-${index}`, entry.flag, entry.value, '--out', outPath]);
+    assert.equal(outRes.status, 2, `expected --out secret block for ${entry.name}`);
+    assert.equal(outRes.stdout, '');
+    assert.match(outRes.stderr, /\$\{VAR\}/, `expected placeholder guidance for ${entry.name}`);
+    assert.equal(existsSync(outPath), false, `must not write ${outPath} on secret block`);
+
+    const vaultRes = f.run(['--dir', f.repo, '--ticket', `SEC-V-${index}`, entry.flag, entry.value, '--vault', '--vault-dir', vaultDir]);
+    assert.equal(vaultRes.status, 2, `expected --vault secret block for ${entry.name}`);
+    assert.equal(vaultRes.stdout, '');
+    assert.match(vaultRes.stderr, /\$\{VAR\}/);
+    assert.equal(existsSync(vaultDir), false, `must not create vault output for ${entry.name}`);
+  }
+
+  const proseOut = join(f.root, 'prose-allowed.md');
+  const proseRes = f.run([
+    '--dir',
+    f.repo,
+    '--ticket',
+    'PROSE-1',
+    '--goal',
+    'document https://example.com/docs?token=placeholder&key=docs query syntax',
+    '--out',
+    proseOut,
+  ]);
+  assert.equal(proseRes.status, 0, proseRes.stderr);
+  assert.equal(existsSync(proseOut), true);
+
+  const proseVault = f.run([
+    '--dir',
+    f.repo,
+    '--ticket',
+    'PROSE-2',
+    '--goal',
+    'explain ?key= and ?token= handling without credentials',
+    '--vault',
+    '--vault-dir',
+    vaultDir,
+  ]);
+  assert.equal(proseVault.status, 0, proseVault.stderr);
+  assert.match(proseVault.stdout, /^Wrote /);
+});

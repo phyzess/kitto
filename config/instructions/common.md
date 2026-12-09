@@ -26,4 +26,4 @@
 ## 会话开始
 
 - 若当前会话已挂载 `i-have-adhd` skill 按其组织回复（未部署时跳过，勿在文件系统搜索；用户说「普通模式」/ `normal mode` 时关闭）。
-- 进入开发、诊断或续作会话时，加载 `hindsight` skill 并运行 `~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts recall --limit 20`（简单独立问答或工具不可用时跳过）。
+- 进入开发、诊断或续作会话时，加载 `hindsight` skill 并运行 `~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/hindsight.ts recall --format compact`（简单独立问答或工具不可用时跳过）；需回查过往原文细节或排错轨迹时，按需用 `~/.agents/bin/kitto-node ~/.agents/skills/hindsight/scripts/mem-log.ts` 做 Deep Recall。
