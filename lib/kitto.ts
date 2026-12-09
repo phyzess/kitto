@@ -38,6 +38,7 @@ import { availableHost, checkSelectedHosts, hostCliVersions, installMissingHosts
 import type { HostAction } from './hosts/action.ts';
 import type { HostName, RuntimeRecord, State } from '../types/kitto.d.ts';
 import { stateHome } from './state-homes.ts';
+import { formatMemoryVaultSummary, summarizeMemoryVault } from './memory-sync.ts';
 
 export interface KittoOptions {
   'dry-run'?: boolean;
@@ -848,7 +849,8 @@ export async function maintain(args: string[]): Promise<void> {
     return work();
   };
   if (operation === 'status' && (state.detached || state.removing || !state.source || !(await present(state.source)))) {
-    console.log(JSON.stringify(state, null, 2));
+    const memoryVault = await summarizeMemoryVault({ home });
+    console.log(JSON.stringify(memoryVault ? { ...state, memoryVault } : state, null, 2));
     return;
   }
   if (!state.source) throw new Error(`Kitto is not set up in ${home}. Run kitto setup first.`);
@@ -862,9 +864,15 @@ export async function maintain(args: string[]): Promise<void> {
     throw new Error('Kitto is detached or removal is incomplete. Use setup to reconnect, or finish remove.');
   await validateSource(state);
   if (operation === 'status') {
+    const memoryVault = await summarizeMemoryVault({ home });
     console.log(
       JSON.stringify(
-        { ...state, checkout: sourceRevision(state.source), git: git(state.source, ['status', '--short', '--branch']) },
+        {
+          ...state,
+          checkout: sourceRevision(state.source),
+          git: git(state.source, ['status', '--short', '--branch']),
+          ...(memoryVault ? { memoryVault } : {}),
+        },
         null,
         2,
       ),
@@ -900,6 +908,7 @@ export async function maintain(args: string[]): Promise<void> {
     for (const tool of await dependencyPlan(state))
       console.log(`dependency ${tool.available ? 'available' : 'missing'}: ${tool.name} (${tool.reason})`);
     await reportCodeGraphIndexes(state);
+    if (memoryVault) console.log(formatMemoryVaultSummary(memoryVault));
     await printMcpParity(state);
     if (state.agents.includes(HOST_SPECS.pi.name)) adapterFor(state, 'pi').status(state);
   } else if (operation === 'versions') {

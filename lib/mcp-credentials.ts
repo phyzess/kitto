@@ -8,7 +8,7 @@ export interface CredentialFinding {
 }
 
 const SECRET_VALUE_PATTERNS: Array<[string, RegExp]> = [
-  ['openai-style key', /sk-[A-Za-z0-9_-]{16,}/],
+  ['openai-style key', /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/],
   ['GitHub token', /(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/],
   ['GitHub fine-grained token', /github_pat_[A-Za-z0-9_]{20,}/],
   ['Slack token', /xox[baprs]-[A-Za-z0-9-]{10,}/],

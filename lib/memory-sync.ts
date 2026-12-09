@@ -22,21 +22,26 @@ export interface MemoryOptions {
 
 export interface MemoryInitOptions extends MemoryOptions {
   dir?: string;
+  vault?: string;
   repo?: string;
   branch?: string;
 }
 
 export interface MemorySyncOptions extends MemoryOptions {
   dir?: string;
+  vault?: string;
   branch?: string;
 }
 
 export interface MemoryStatusOptions extends MemoryOptions {
+  dir?: string;
+  vault?: string;
   checkRemote?: boolean;
 }
 
 export interface MemoryResolveOptions extends MemoryOptions {
   dir?: string;
+  vault?: string;
   keep?: 'local' | 'remote';
   all?: boolean;
   paths?: string[];
@@ -105,11 +110,19 @@ export interface MemorySyncPlan {
   actions: MemorySyncAction[];
 }
 
+export interface JsonlMergeResult {
+  content: string;
+  malformedCount: number;
+  warnings: string[];
+}
+
 export interface MemorySyncResult {
   applied: boolean;
   plan: MemorySyncPlan;
   commit: string | null;
   mergedJsonlFiles: string[];
+  malformedJsonlLines: number;
+  warnings: string[];
   conflicts: string[];
   pushed: boolean;
 }
@@ -117,7 +130,7 @@ export interface MemorySyncResult {
 export interface MemoryStatus {
   home: string;
   vaultDir: string;
-  vaultSource: 'env' | 'state' | 'default';
+  vaultSource: 'flag' | 'env' | 'state' | 'default';
   exists: boolean;
   initialized: boolean;
   separationError: string | null;
@@ -133,21 +146,28 @@ export interface MemoryStatus {
   projectKey: string | null;
 }
 
+export interface MemoryVaultSummary {
+  initialized: boolean;
+  dir: string;
+  source: 'flag' | 'env' | 'state' | 'default';
+  dirty: boolean;
+  ahead: number | null;
+  behind: number | null;
+  conflicts: number;
+  separationError?: string;
+}
+
 const DEFAULT_BRANCH = 'main';
 const CONFLICT_RE = /\.conflict-[^/]+$/;
-const SECRET_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
-  { label: 'PEM private key', pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
-  { label: 'AWS access key', pattern: /\bAKIA[0-9A-Z]{16}\b/ },
-  { label: 'GitHub token', pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
-  { label: 'OpenAI/Anthropic key', pattern: /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b/ },
-];
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const URL_USERINFO_RE = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\s:@]+:[^/?#\s@]+@/;
 
 const MEMORY_USAGE = `Kitto private memory vault
 
-  kitto memory init [--dir PATH] [--repo URL] [--branch NAME] [--check|--apply] [--json]
-  kitto memory status [--check-remote] [--json]
-  kitto memory sync [--check|--apply] [--json]
-  kitto memory resolve [--keep local|remote] [--all | <path>...] [--check|--apply] [--json]
+  kitto memory init [--dir|--vault PATH] [--repo URL] [--branch NAME] [--check|--apply] [--json]
+  kitto memory status [--dir|--vault PATH] [--check-remote] [--json]
+  kitto memory sync [--dir|--vault PATH] [--check|--apply] [--json]
+  kitto memory resolve [--dir|--vault PATH] [--keep local|remote] [--all | <path>...] [--check|--apply] [--json]
 `;
 
 const redactUrl = (url: string) => url.replace(/\/\/[^/@\s]+@/g, '//***@');
@@ -197,7 +217,12 @@ const STRIPPED_GIT_ENV = [
 
 const GIT_IDENTITY_ARGS = ['-c', 'user.name=Kitto', '-c', 'user.email=kitto@local'];
 
-function runGit(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env): { status: number; stdout: string; stderr: string } {
+function runGit(
+  cwd: string,
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+  { trim = true }: { trim?: boolean } = {},
+): { status: number; stdout: string; stderr: string } {
   const cleanEnv: NodeJS.ProcessEnv = { ...env, GIT_TERMINAL_PROMPT: '0' };
   for (const key of STRIPPED_GIT_ENV) delete cleanEnv[key];
   const result = spawnSync('git', args, {
@@ -207,9 +232,10 @@ function runGit(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.en
     timeout: gitTimeoutMs(args),
   });
   const stderr = (result.stderr ?? '').trim() || result.error?.message || '';
+  const rawStdout = result.stdout ?? '';
   return {
     status: result.status ?? 1,
-    stdout: (result.stdout ?? '').trim(),
+    stdout: trim ? rawStdout.trim() : rawStdout,
     stderr,
   };
 }
@@ -227,20 +253,32 @@ function isGitRepo(dir: string, env: NodeJS.ProcessEnv): boolean {
 
 function resolveVault(
   state: State | null,
-  options: { dir?: string; home: string; env: NodeJS.ProcessEnv },
+  options: { dir?: string; vault?: string; home: string; env: NodeJS.ProcessEnv },
 ): { vaultDir: string; vaultSource: 'flag' | 'env' | 'state' | 'default' } {
-  if (options.dir) return { vaultDir: resolve(options.dir), vaultSource: 'flag' };
-  const fromEnv = options.env.KITTO_MEMORY_DIR?.trim();
-  if (fromEnv) return { vaultDir: resolve(fromEnv), vaultSource: 'env' };
-  if (state?.memory?.dir) return { vaultDir: resolve(state.memory.dir), vaultSource: 'state' };
-  return { vaultDir: join(options.home, 'memory-vault'), vaultSource: 'default' };
+  const dirFlag = options.dir?.trim();
+  const vaultFlag = options.vault?.trim();
+  if (dirFlag && vaultFlag && !sameLocation(dirFlag, vaultFlag)) {
+    throw new Error('Conflicting vault paths: --dir and --vault point to different locations.');
+  }
+  const fromFlag = dirFlag || vaultFlag;
+  if (fromFlag) return { vaultDir: resolve(fromFlag), vaultSource: 'flag' };
+  const fromVaultEnv = options.env.KITTO_VAULT_DIR?.trim();
+  if (fromVaultEnv) return { vaultDir: resolve(fromVaultEnv), vaultSource: 'env' };
+  const fromLegacyEnv = options.env.KITTO_MEMORY_DIR?.trim();
+  if (fromLegacyEnv) {
+    console.error('kitto memory: KITTO_MEMORY_DIR is deprecated; use KITTO_VAULT_DIR instead.');
+    return { vaultDir: resolve(fromLegacyEnv), vaultSource: 'env' };
+  }
+  const fromState = state?.memory?.dir?.trim();
+  if (fromState) return { vaultDir: resolve(options.home, fromState), vaultSource: 'state' };
+  return { vaultDir: join(options.home, 'vault'), vaultSource: 'default' };
 }
 
 function isInsideOrSame(child: string, parent: string): boolean {
   if (sameLocation(child, parent)) return true;
   const a = safeRealpath(child);
   const b = safeRealpath(parent);
-  return a.startsWith(b + '/');
+  return sameLocation(a, b) || a.startsWith(b + '/');
 }
 
 function checkVaultSeparation(vaultDir: string, repoUrl: string | undefined, state: State | null, env: NodeJS.ProcessEnv): string | null {
@@ -266,54 +304,218 @@ async function readStateOptional(home: string): Promise<State | null> {
   }
 }
 
-export function mergeJsonlContents(localText: string, remoteText: string): string {
-  const byKey = new Map<string, { line: string; ts: number }>();
-  const rawOrder: string[] = [];
-  const rawSeen = new Set<string>();
-  for (const text of [remoteText, localText]) {
-    for (const raw of text.split(/\r?\n/)) {
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function extractRecordTimestamp(obj: Record<string, unknown>): { ms: number; raw: string } {
+  for (const field of ['redacted_at', 'timestamp', 'updated_at', 'created_at'] as const) {
+    const candidate = obj[field];
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      const trimmed = candidate.trim();
+      const ms = Date.parse(trimmed);
+      if (Number.isFinite(ms)) return { ms, raw: trimmed };
+    }
+  }
+  for (const field of ['redacted_at', 'timestamp', 'updated_at', 'created_at'] as const) {
+    const candidate = obj[field];
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return { ms: 0, raw: candidate.trim() };
+    }
+  }
+  return { ms: 0, raw: '' };
+}
+
+interface ParsedIdRecord {
+  id: string;
+  hasExplicitId: boolean;
+  obj: Record<string, unknown>;
+  canon: string;
+  ts: number;
+  rawTs: string;
+  isArchived: boolean;
+  isRedacted: boolean;
+}
+
+function legacyRecordId(obj: Record<string, unknown>): string {
+  const base: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (key === 'id' || key === 'host' || key === 'scope') continue;
+    if (value !== undefined) base[key] = value;
+  }
+  return `v1-${sha256Hex(canonicalJson(base)).slice(0, 16)}`;
+}
+
+export function mergeJsonlWithReport(localText: string, remoteText: string): JsonlMergeResult {
+  const byId = new Map<string, Map<string, ParsedIdRecord>>();
+  const otherJsonSeen = new Set<string>();
+  const malformedSeen = new Set<string>();
+  const malformedOrder: string[] = [];
+
+  for (const rawText of [remoteText, localText]) {
+    const clean = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
+    for (const raw of clean.split(/\r?\n/)) {
       const line = raw.trim();
       if (!line) continue;
       let parsed: unknown;
       try {
         parsed = JSON.parse(line);
       } catch {
-        if (!rawSeen.has(line)) {
-          rawSeen.add(line);
-          rawOrder.push(line);
+        if (!malformedSeen.has(line)) {
+          malformedSeen.add(line);
+          malformedOrder.push(line);
         }
         continue;
       }
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const obj = parsed as Record<string, unknown>;
-        const key = typeof obj.id === 'string' && obj.id ? `id:${obj.id}` : `h:${canonicalJson(obj)}`;
-        const rawTs = obj.updated_at ?? obj.created_at;
-        const ts = typeof rawTs === 'string' ? Date.parse(rawTs) || 0 : 0;
-        const existing = byKey.get(key);
-        if (!existing || ts >= existing.ts) byKey.set(key, { line: JSON.stringify(obj), ts });
-      } else {
-        const canon = JSON.stringify(parsed);
-        if (!rawSeen.has(canon)) {
-          rawSeen.add(canon);
-          rawOrder.push(canon);
+        const canon = canonicalJson(obj);
+        const { ms, raw: rawTs } = extractRecordTimestamp(obj);
+        const hasExplicitId = typeof obj.id === 'string' && obj.id.trim().length > 0;
+        const id = hasExplicitId ? (obj.id as string).trim() : legacyRecordId(obj);
+        let group = byId.get(id);
+        if (!group) {
+          group = new Map();
+          byId.set(id, group);
         }
+        if (!group.has(canon)) {
+          group.set(canon, {
+            id,
+            hasExplicitId,
+            obj,
+            canon,
+            ts: ms,
+            rawTs,
+            isArchived: obj.archived === true,
+            isRedacted: obj.redacted === true,
+          });
+        }
+      } else {
+        otherJsonSeen.add(JSON.stringify(parsed));
       }
     }
   }
-  const lines = [...[...byKey.values()].map((item) => item.line), ...rawOrder];
-  return lines.length ? `${lines.join('\n')}\n` : '';
+
+  const emitted: ParsedIdRecord[] = [];
+  for (const group of byId.values()) {
+    const records = [...group.values()];
+    const redacted = records.filter((rec) => rec.isRedacted);
+    if (redacted.length > 0) {
+      // Rule A: redacted: true strictly dominates and drops all plaintext lines for this id
+      // (including id-less v1 legacy records grouped under their derived v1-<sha16> id).
+      // Keep every distinct redacted line (all are plaintext-free) so per-line metadata such
+      // as supersedes, promoted_to, and no_restore_superseded is preserved across merges.
+      redacted.sort((a, b) => a.ts - b.ts || compareStrings(a.rawTs, b.rawTs) || compareStrings(a.canon, b.canon));
+      emitted.push(...redacted);
+    } else {
+      // Rule B: preserve append-only folding semantics (base entries + archived tombstones).
+      emitted.push(...records);
+    }
+  }
+
+  emitted.sort(
+    (a, b) =>
+      a.ts - b.ts ||
+      compareStrings(a.rawTs, b.rawTs) ||
+      (a.isArchived ? 1 : 0) - (b.isArchived ? 1 : 0) ||
+      compareStrings(a.id, b.id) ||
+      compareStrings(a.canon, b.canon),
+  );
+
+  const otherJson = [...otherJsonSeen].sort(compareStrings);
+
+  const lines = [...emitted.map((rec) => (rec.hasExplicitId ? JSON.stringify(rec.obj) : rec.canon)), ...otherJson, ...malformedOrder];
+  const malformedCount = malformedOrder.length;
+  const warnings = malformedCount > 0 ? [`Preserved ${malformedCount} malformed JSONL line(s) during merge.`] : [];
+  return {
+    content: lines.length ? `${lines.join('\n')}\n` : '',
+    malformedCount,
+    warnings,
+  };
 }
 
-function assertNoSecretsInText(labelPath: string, text: string): void {
-  for (const { label, pattern } of SECRET_PATTERNS) {
-    if (pattern.test(text)) throw new Error(`Refusing to sync memory vault: detected ${label} in ${labelPath}.`);
+export function mergeJsonlContents(localText: string, remoteText: string): string {
+  return mergeJsonlWithReport(localText, remoteText).content;
+}
+
+function findMatchingStringPath(value: unknown, pattern: RegExp, path = ''): string | null {
+  if (typeof value === 'string') return pattern.test(value) ? path || 'value' : null;
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const hit = findMatchingStringPath(item, pattern, `${path || 'value'}[${index}]`);
+      if (hit) return hit;
+    }
+    return null;
   }
-  if (extname(labelPath) === '.json') {
+  if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      const hit = findMatchingStringPath(item, pattern, path ? `${path}.${key}` : key);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+export function assertNoSecretsInText(relPath: string, text: string, labelPath = relPath): void {
+  const ext = extname(relPath).toLowerCase();
+  if (ext === '.jsonl') {
+    const clean = text.startsWith('\uFEFF') ? text.slice(1) : text;
+    const lines = clean.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const lineLabel = `${labelPath}:${i + 1}`;
+      let parsed: unknown;
+      let isParsed = false;
+      try {
+        parsed = JSON.parse(line);
+        isParsed = true;
+      } catch {
+        isParsed = false;
+      }
+      if (isParsed) {
+        const [secret] = literalSecretsIn(parsed);
+        if (secret) throw new Error(`Refusing to sync memory vault: detected ${secret.label} in ${lineLabel} (${secret.path}).`);
+        const pemPath = findMatchingStringPath(parsed, PEM_PRIVATE_KEY_RE);
+        if (pemPath) throw new Error(`Refusing to sync memory vault: detected PEM private key in ${lineLabel} (${pemPath}).`);
+        const userinfoPath = findMatchingStringPath(parsed, URL_USERINFO_RE);
+        if (userinfoPath) {
+          throw new Error(`Refusing to sync memory vault: detected URL with embedded credentials in ${lineLabel} (${userinfoPath}).`);
+        }
+      } else {
+        const [secret] = literalSecretsIn(line);
+        if (secret) throw new Error(`Refusing to sync memory vault: detected ${secret.label} in ${lineLabel}.`);
+        if (PEM_PRIVATE_KEY_RE.test(line)) {
+          throw new Error(`Refusing to sync memory vault: detected PEM private key in ${lineLabel}.`);
+        }
+        if (URL_USERINFO_RE.test(line)) {
+          throw new Error(`Refusing to sync memory vault: detected URL with embedded credentials in ${lineLabel}.`);
+        }
+      }
+    }
+    return;
+  }
+
+  const [rawSecret] = literalSecretsIn(text);
+  if (rawSecret) throw new Error(`Refusing to sync memory vault: detected ${rawSecret.label} in ${labelPath}.`);
+  if (PEM_PRIVATE_KEY_RE.test(text)) throw new Error(`Refusing to sync memory vault: detected PEM private key in ${labelPath}.`);
+  if (URL_USERINFO_RE.test(text)) {
+    throw new Error(`Refusing to sync memory vault: detected URL with embedded credentials in ${labelPath}.`);
+  }
+  if (ext === '.json') {
+    let parsed: unknown;
     try {
-      const [secret] = literalSecretsIn(JSON.parse(text));
-      if (secret) throw new Error(`Refusing to sync memory vault: detected ${secret.label} in ${labelPath} (${secret.path}).`);
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith('Refusing to sync')) throw error;
+      parsed = JSON.parse(text);
+    } catch {
+      return;
+    }
+    const [secret] = literalSecretsIn(parsed);
+    if (secret) throw new Error(`Refusing to sync memory vault: detected ${secret.label} in ${labelPath} (${secret.path}).`);
+    const pemPath = findMatchingStringPath(parsed, PEM_PRIVATE_KEY_RE);
+    if (pemPath) throw new Error(`Refusing to sync memory vault: detected PEM private key in ${labelPath} (${pemPath}).`);
+    const userinfoPath = findMatchingStringPath(parsed, URL_USERINFO_RE);
+    if (userinfoPath) {
+      throw new Error(`Refusing to sync memory vault: detected URL with embedded credentials in ${labelPath} (${userinfoPath}).`);
     }
   }
 }
@@ -334,7 +536,7 @@ function scanCommitRangeSecrets(vaultDir: string, range: string, env: NodeJS.Pro
     if (files.status !== 0) continue;
     for (const rel of files.stdout.split('\n').filter(Boolean)) {
       const blob = runGit(vaultDir, ['show', `${sha}:${rel}`], env);
-      if (blob.status === 0) assertNoSecretsInText(`${rel} (commit ${sha.slice(0, 7)})`, blob.stdout);
+      if (blob.status === 0) assertNoSecretsInText(rel, blob.stdout, `${rel} (commit ${sha.slice(0, 7)})`);
     }
   }
 }
@@ -364,7 +566,7 @@ export async function planMemoryInit(options: MemoryInitOptions = {}): Promise<M
   const env = options.env ?? process.env;
   const home = options.home ?? kittoHome();
   const state = await readStateOptional(home);
-  const { vaultDir, vaultSource } = resolveVault(state, { dir: options.dir, home, env });
+  const { vaultDir, vaultSource } = resolveVault(state, { dir: options.dir, vault: options.vault, home, env });
   const branch = options.branch ?? state?.memory?.branch ?? DEFAULT_BRANCH;
   const repo = options.repo ?? state?.memory?.repo;
   const sepError = checkVaultSeparation(vaultDir, repo, state, env);
@@ -390,7 +592,12 @@ export async function planMemoryInit(options: MemoryInitOptions = {}): Promise<M
     }
   }
   const nextMemory: MemoryConfig = { dir: vaultDir, branch, ...(repo ? { repo } : {}) };
-  if (JSON.stringify(state?.memory) !== JSON.stringify(nextMemory)) {
+  const sameMemory =
+    Boolean(state?.memory) &&
+    sameLocation(state!.memory!.dir, nextMemory.dir) &&
+    state!.memory!.branch === nextMemory.branch &&
+    (state!.memory!.repo ?? undefined) === (nextMemory.repo ?? undefined);
+  if (!sameMemory) {
     actions.push({ kind: 'update-state', target: stateFile(home), detail: `Record memory vault in ${stateFile(home)}` });
   }
   return { home, vaultDir, vaultSource, repo, branch, nextMemory, actions };
@@ -432,20 +639,26 @@ export async function applyMemoryInit(plan: MemoryInitPlan, options: MemoryOptio
 }
 
 function pendingVaultFiles(vaultDir: string, env: NodeJS.ProcessEnv): string[] {
-  const out = runGit(vaultDir, ['status', '--porcelain', '-uall'], env).stdout;
+  const out = runGit(vaultDir, ['status', '--porcelain', '-uall', '-z'], env, { trim: false }).stdout;
   if (!out) return [];
-  return out
-    .split('\n')
-    .map((line) => line.slice(3).trim())
-    .filter(Boolean)
-    .sort();
+  const entries = out.split('\0');
+  const files: string[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry.length < 4) continue;
+    const status = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (filePath) files.push(filePath);
+    if (status[0] === 'R' || status[0] === 'C') i += 1;
+  }
+  return files.sort();
 }
 
 export async function planMemorySync(options: MemorySyncOptions = {}): Promise<MemorySyncPlan> {
   const env = options.env ?? process.env;
   const home = options.home ?? kittoHome();
   const state = await readStateOptional(home);
-  const { vaultDir, vaultSource } = resolveVault(state, { dir: options.dir, home, env });
+  const { vaultDir, vaultSource } = resolveVault(state, { dir: options.dir, vault: options.vault, home, env });
   if (!isGitRepo(vaultDir, env)) throw new Error(`Memory vault is not initialized at ${vaultDir}. Run kitto memory init --apply first.`);
   const sepError = checkVaultSeparation(vaultDir, undefined, state, env);
   if (sepError) throw new Error(sepError);
@@ -474,6 +687,8 @@ export async function planMemorySync(options: MemorySyncOptions = {}): Promise<M
 export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptions = {}): Promise<MemorySyncResult> {
   const env = options.env ?? process.env;
   const mergedJsonlFiles: string[] = [];
+  const warnings: string[] = [];
+  let malformedJsonlLines = 0;
   const conflicts: string[] = [];
   let pushed = false;
   let commit: string | null = null;
@@ -505,9 +720,14 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
               const localText = runGit(plan.vaultDir, ['show', `:2:${rel}`], env).stdout;
               const remoteText = runGit(plan.vaultDir, ['show', `:3:${rel}`], env).stdout;
               if (extname(rel) === '.jsonl') {
-                await writeFile(join(plan.vaultDir, rel), mergeJsonlContents(localText, remoteText));
+                const merged = mergeJsonlWithReport(localText, remoteText);
+                await writeFile(join(plan.vaultDir, rel), merged.content);
                 gitOrThrow(plan.vaultDir, ['add', rel], env);
                 mergedJsonlFiles.push(rel);
+                if (merged.malformedCount > 0) {
+                  malformedJsonlLines += merged.malformedCount;
+                  warnings.push(`Preserved ${merged.malformedCount} malformed JSONL line(s) while merging ${rel}.`);
+                }
               } else {
                 const artifact = `${rel}.conflict-${hostname().replace(/[^A-Za-z0-9_-]/g, '_')}`;
                 await writeFile(join(plan.vaultDir, rel), `${localText}\n`);
@@ -529,14 +749,14 @@ export async function applyMemorySync(plan: MemorySyncPlan, options: MemoryOptio
     commit = runGit(plan.vaultDir, ['rev-parse', 'HEAD'], env).stdout || null;
   });
 
-  return { applied: true, plan, commit, mergedJsonlFiles, conflicts, pushed };
+  return { applied: true, plan, commit, mergedJsonlFiles, malformedJsonlLines, warnings, conflicts, pushed };
 }
 
 export async function planMemoryResolve(options: MemoryResolveOptions = {}): Promise<MemoryResolvePlan> {
   const env = options.env ?? process.env;
   const home = options.home ?? kittoHome();
   const state = await readStateOptional(home);
-  const { vaultDir, vaultSource } = resolveVault(state, { dir: options.dir, home, env });
+  const { vaultDir, vaultSource } = resolveVault(state, { dir: options.dir, vault: options.vault, home, env });
   const keep = options.keep ?? 'local';
   const outstanding = await listVaultConflicts(vaultDir);
   const selected = options.all ? outstanding : (options.paths ?? []).filter((p) => outstanding.includes(p));
@@ -556,16 +776,151 @@ export async function planMemoryResolve(options: MemoryResolveOptions = {}): Pro
 
 export async function applyMemoryResolve(plan: MemoryResolvePlan): Promise<MemoryResolveResult> {
   const resolved: string[] = [];
-  for (const action of plan.actions) {
-    const src = join(plan.vaultDir, action.artifact);
-    if (action.kind === 'replace-with-remote' && action.target) {
-      await writeFile(join(plan.vaultDir, action.target), await readFile(src));
-    } else if (action.kind === 'remove-artifact') {
-      await rm(src, { force: true });
-      resolved.push(action.artifact);
+  let remaining: string[] = [];
+  await locked(plan.home, async () => {
+    for (const action of plan.actions) {
+      const src = join(plan.vaultDir, action.artifact);
+      if (action.kind === 'replace-with-remote' && action.target) {
+        await writeFile(join(plan.vaultDir, action.target), await readFile(src));
+      } else if (action.kind === 'remove-artifact') {
+        await rm(src, { force: true });
+        resolved.push(action.artifact);
+      }
+    }
+    remaining = await listVaultConflicts(plan.vaultDir);
+  });
+  return { applied: true, plan, resolved, remaining };
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function canonicalLocation(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return resolve(path);
+    throw error;
+  }
+}
+
+function cleanProjectGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('GIT_')));
+  clean.LC_ALL = 'C';
+  clean.GIT_ALLOW_PROTOCOL = '';
+  clean.GIT_TERMINAL_PROMPT = '0';
+  if (env.GIT_CONFIG_NOSYSTEM === '1') clean.GIT_CONFIG_NOSYSTEM = '1';
+  return clean;
+}
+
+function runProjectGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv): string | null {
+  const result = spawnSync(
+    'git',
+    ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0', '-C', dir, ...args],
+    {
+      env: cleanProjectGitEnv(env),
+      encoding: 'utf8',
+      timeout: gitTimeoutMs([...args]),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  if (result.error || result.status !== 0) return null;
+  return result.stdout.replace(/\r?\n$/u, '');
+}
+
+function normalizeProjectRemoteUrl(raw: string): string {
+  let value = raw.trim();
+  const schemeMatch = /^(?:ssh|https?):\/\//iu.exec(value);
+  const hadScheme = schemeMatch !== null;
+  if (schemeMatch) value = value.slice(schemeMatch[0].length);
+
+  if (!value.startsWith('/') && !value.startsWith('./') && !value.startsWith('../')) {
+    const slashIndex = value.indexOf('/');
+    const authority = slashIndex === -1 ? value : value.slice(0, slashIndex);
+    const atIndex = authority.lastIndexOf('@');
+    if (atIndex !== -1) value = value.slice(atIndex + 1);
+
+    if (!hadScheme) {
+      const updatedSlash = value.indexOf('/');
+      const preSlash = updatedSlash === -1 ? value : value.slice(0, updatedSlash);
+      const colonIndex = preSlash.indexOf(':');
+      if (colonIndex > 0 && !(colonIndex === 1 && /^[A-Za-z]$/u.test(preSlash[0]) && value[2] === '\\')) {
+        const hostPart = value.slice(0, colonIndex);
+        const pathPart = value.slice(colonIndex + 1).replace(/^\/+/u, '');
+        value = pathPart.length > 0 ? `${hostPart}/${pathPart}` : hostPart;
+      }
     }
   }
-  return { applied: true, plan, resolved, remaining: await listVaultConflicts(plan.vaultDir) };
+
+  const slashAfterHost = value.indexOf('/');
+  if (slashAfterHost > 0) {
+    value = `${value.slice(0, slashAfterHost).toLowerCase()}${value.slice(slashAfterHost)}`;
+  } else if (slashAfterHost === -1 && !value.startsWith('/')) {
+    value = value.toLowerCase();
+  }
+
+  value = value.replace(/\/+$/u, '');
+  if (value.endsWith('.git')) value = value.slice(0, -4);
+  value = value.replace(/\/+$/u, '');
+  return value;
+}
+
+function sanitizeProjectSlug(value: string, fallback: string): string {
+  const sanitized = value
+    .replace(/[^A-Za-z0-9._-]+/gu, '-')
+    .replace(/\.{2,}/gu, '.')
+    .replace(/-{2,}/gu, '-')
+    .replace(/^[._-]+|[._-]+$/gu, '');
+  const capped = sanitized.slice(0, 64).replace(/[._-]+$/u, '');
+  return capped.length > 0 ? capped : fallback;
+}
+
+function readProjectGitRemote(dir: string, env: NodeJS.ProcessEnv): string | null {
+  const origin = runProjectGit(dir, ['config', '--get', 'remote.origin.url'], env);
+  if (origin && origin.trim().length > 0) return origin.trim();
+
+  const remotesRaw = runProjectGit(dir, ['remote'], env);
+  if (!remotesRaw) return null;
+  for (const remoteName of remotesRaw
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)) {
+    const candidate = runProjectGit(dir, ['config', '--get', `remote.${remoteName}.url`], env);
+    if (candidate && candidate.trim().length > 0) return candidate.trim();
+  }
+  return null;
+}
+
+export function resolveProjectKey(dir: string, env: NodeJS.ProcessEnv = process.env): string {
+  const resolvedDir = resolve(dir);
+  const baseDir = canonicalLocation(resolvedDir);
+  const rawCommonDir = runProjectGit(baseDir, ['rev-parse', '--git-common-dir'], env);
+  if (rawCommonDir === null || rawCommonDir.length === 0) {
+    const base = sanitizeProjectSlug(basename(baseDir), 'dir');
+    const hash = sha256Hex(baseDir).slice(0, 12);
+    return `dir-${base}-${hash}`;
+  }
+
+  const commonDir = canonicalLocation(resolve(baseDir, rawCommonDir));
+  const rawToplevel = runProjectGit(baseDir, ['rev-parse', '--show-toplevel'], env);
+  const toplevel = rawToplevel && rawToplevel.length > 0 ? canonicalLocation(resolve(baseDir, rawToplevel)) : null;
+  const repoRoot = basename(commonDir) === '.git' ? canonicalLocation(dirname(commonDir)) : (toplevel ?? commonDir);
+
+  const remote = readProjectGitRemote(baseDir, env);
+  if (remote !== null) {
+    const normalized = normalizeProjectRemoteUrl(remote);
+    if (normalized.length > 0) {
+      const slug = sanitizeProjectSlug(normalized, 'repo');
+      const hash = sha256Hex(normalized).slice(0, 8);
+      return `${slug}-${hash}`;
+    }
+  }
+
+  const base = sanitizeProjectSlug(basename(repoRoot), 'repo');
+  const hash = sha256Hex(repoRoot).slice(0, 12);
+  return `local-${base}-${hash}`;
 }
 
 export async function memoryStatus(options: MemoryStatusOptions = {}): Promise<MemoryStatus> {
@@ -573,7 +928,7 @@ export async function memoryStatus(options: MemoryStatusOptions = {}): Promise<M
   const home = options.home ?? kittoHome();
   const cwd = options.cwd ?? process.cwd();
   const state = await readStateOptional(home);
-  const { vaultDir, vaultSource } = resolveVault(state, { home, env });
+  const { vaultDir, vaultSource } = resolveVault(state, { dir: options.dir, vault: options.vault, home, env });
   const exists = existsSync(vaultDir);
   const initialized = exists && isGitRepo(vaultDir, env);
   const separationError = checkVaultSeparation(vaultDir, undefined, state, env);
@@ -602,17 +957,45 @@ export async function memoryStatus(options: MemoryStatusOptions = {}): Promise<M
       }
     }
   }
-  const projectKey = createHash('sha256').update(safeRealpath(cwd)).digest('hex').slice(0, 12);
+  const projectKey = resolveProjectKey(cwd, env);
   return {
     home,
     vaultDir,
-    vaultSource: vaultSource === 'flag' ? 'default' : vaultSource,
+    vaultSource,
     exists,
     initialized,
     separationError,
     git: { repo: repo ? redactUrl(repo) : null, branch, head, dirty, conflicts, ahead, behind },
     projectKey,
   };
+}
+
+export async function summarizeMemoryVault(options: MemoryStatusOptions = {}): Promise<MemoryVaultSummary | null> {
+  try {
+    const status = await memoryStatus(options);
+    return {
+      initialized: status.initialized,
+      dir: status.vaultDir,
+      source: status.vaultSource,
+      dirty: status.git.dirty,
+      ahead: status.git.ahead,
+      behind: status.git.behind,
+      conflicts: status.git.conflicts.length,
+      ...(status.separationError ? { separationError: status.separationError } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function formatMemoryVaultSummary(summary: MemoryVaultSummary): string {
+  if (!summary.initialized) {
+    return `memory vault: not initialized (${summary.dir})`;
+  }
+  const syncPart =
+    summary.ahead !== null && summary.behind !== null ? `ahead ${summary.ahead}/behind ${summary.behind}` : 'ahead/behind n/a';
+  const base = `memory vault: initialized (${summary.dir}; ${summary.dirty ? 'dirty' : 'clean'}, ${syncPart}, conflicts ${summary.conflicts})`;
+  return summary.separationError ? `${base}; separation error: ${summary.separationError}` : base;
 }
 
 export function formatMemoryInitPlan(plan: MemoryInitPlan, apply: boolean): string[] {
@@ -673,8 +1056,13 @@ export async function memoryCommand(args: string[]): Promise<void> {
     return;
   }
   if (subcommand === 'init') {
-    const { values, bools } = parseFlags(rest, ['--dir', '--repo', '--branch'], ['--apply', '--check', '--json']);
-    const plan = await planMemoryInit({ dir: values['--dir'], repo: values['--repo'], branch: values['--branch'] });
+    const { values, bools } = parseFlags(rest, ['--dir', '--vault', '--repo', '--branch'], ['--apply', '--check', '--json']);
+    const plan = await planMemoryInit({
+      dir: values['--dir'],
+      vault: values['--vault'],
+      repo: values['--repo'],
+      branch: values['--branch'],
+    });
     if (!bools['--apply']) {
       if (bools['--json']) console.log(JSON.stringify({ applied: false, plan }, null, 2));
       else for (const line of formatMemoryInitPlan(plan, false)) console.log(line);
@@ -689,14 +1077,18 @@ export async function memoryCommand(args: string[]): Promise<void> {
     return;
   }
   if (subcommand === 'status') {
-    const { bools } = parseFlags(rest, [], ['--json', '--check-remote']);
-    const status = await memoryStatus({ checkRemote: Boolean(bools['--check-remote']) });
+    const { values, bools } = parseFlags(rest, ['--dir', '--vault'], ['--json', '--check-remote']);
+    const status = await memoryStatus({
+      dir: values['--dir'],
+      vault: values['--vault'],
+      checkRemote: Boolean(bools['--check-remote']),
+    });
     console.log(bools['--json'] ? JSON.stringify(status, null, 2) : formatMemoryStatus(status));
     return;
   }
   if (subcommand === 'sync') {
-    const { bools } = parseFlags(rest, [], ['--apply', '--check', '--json']);
-    const plan = await planMemorySync();
+    const { values, bools } = parseFlags(rest, ['--dir', '--vault'], ['--apply', '--check', '--json']);
+    const plan = await planMemorySync({ dir: values['--dir'], vault: values['--vault'] });
     if (!bools['--apply']) {
       if (bools['--json']) console.log(JSON.stringify({ applied: false, plan }, null, 2));
       else for (const line of formatMemorySyncPlan(plan, false)) console.log(line);
@@ -708,16 +1100,23 @@ export async function memoryCommand(args: string[]): Promise<void> {
       for (const line of formatMemorySyncPlan(plan, true)) console.log(line);
       if (result.mergedJsonlFiles.length) console.log(`Merged JSONL: ${result.mergedJsonlFiles.join(', ')}`);
       if (result.conflicts.length) console.log(`Conflict files preserved: ${result.conflicts.join(', ')}`);
+      for (const warning of result.warnings) console.error(`kitto memory: ${warning}`);
       if (result.pushed) console.log(`Pushed ${plan.branch} to ${redactUrl(plan.remoteUrl ?? 'origin')}.`);
       else if (result.commit) console.log(`Vault at ${result.commit.slice(0, 7)}.`);
     }
     return;
   }
   if (subcommand === 'resolve') {
-    const { values, bools, positional } = parseFlags(rest, ['--keep'], ['--apply', '--check', '--json', '--all'], true);
+    const { values, bools, positional } = parseFlags(rest, ['--dir', '--vault', '--keep'], ['--apply', '--check', '--json', '--all'], true);
     const keep = values['--keep'] ?? 'local';
     if (keep !== 'local' && keep !== 'remote') throw new Error(`Invalid --keep value: ${keep}. Expected local or remote.`);
-    const plan = await planMemoryResolve({ keep, all: Boolean(bools['--all']), paths: positional });
+    const plan = await planMemoryResolve({
+      dir: values['--dir'],
+      vault: values['--vault'],
+      keep,
+      all: Boolean(bools['--all']),
+      paths: positional,
+    });
     if (!bools['--apply']) {
       if (bools['--json']) console.log(JSON.stringify({ applied: false, plan }, null, 2));
       else for (const line of formatMemoryResolvePlan(plan, false)) console.log(line);

@@ -89,7 +89,7 @@ test('kitto route resolve warns on stderr when local routing overrides are inval
   assert.match(result.stderr, /local-overrides-invalid:/u);
 });
 
-test('kitto status and kitto maintain status execute maintain() against KITTO_HOME', (t) => {
+test('kitto status and kitto maintain status execute maintain() against KITTO_HOME and expose vault status', (t) => {
   const home = makeKittoHome(t, {
     schema: 2,
     source: join(tmpdir(), 'missing-kitto-source'),
@@ -103,7 +103,23 @@ test('kitto status and kitto maintain status execute maintain() against KITTO_HO
     const parsed = JSON.parse(result.stdout);
     assert.equal(parsed.schema, 2);
     assert.equal(parsed.detached, true);
+    assert.equal(parsed.memoryVault.initialized, false);
+    assert.equal(parsed.memoryVault.dirty, false);
+    assert.equal(parsed.memoryVault.conflicts, 0);
   }
+
+  const vaultDir = join(home, 'vault');
+  const initRes = runCli(['memory', 'init', '--apply', '--dir', vaultDir], { KITTO_HOME: home });
+  assert.equal(initRes.status, 0, initRes.stderr);
+  writeFileSync(join(vaultDir, 'note.md'), 'local\n');
+  writeFileSync(join(vaultDir, 'note.md.conflict-peer'), 'remote\n');
+
+  const afterInit = runCli(['status'], { KITTO_HOME: home });
+  assert.equal(afterInit.status, 0, afterInit.stderr);
+  const parsedAfter = JSON.parse(afterInit.stdout);
+  assert.equal(parsedAfter.memoryVault.initialized, true);
+  assert.equal(parsedAfter.memoryVault.dirty, true);
+  assert.equal(parsedAfter.memoryVault.conflicts, 1);
 });
 
 test('unknown top-level commands still fail with Unknown command', () => {

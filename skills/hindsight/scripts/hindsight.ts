@@ -1,5 +1,4 @@
-import { spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   appendFileSync,
   chmodSync,
@@ -12,15 +11,35 @@ import {
   writeFileSync,
 } from 'node:fs';
 import type { Dirent } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { withDirLock } from '../lib/lock.ts';
+import {
+  countUndistilledFlawedTraces,
+  projectMicroSkillsPath,
+  readRecallTraces,
+  recallTracesPath,
+  RECOMMENDED_FLAWED_THRESHOLD,
+  resolveEpisodicRoot,
+  resolveVaultDir as resolveSharedVaultDir,
+  validateMicroSkills,
+  vaultLockDir,
+} from '../lib/micro-skills.ts';
+import { hasGitEntry, readGitRemote, resolveProjectIdentity, runGit, sha256 } from '../lib/project-key.ts';
+import { detectEntrySecret } from '../lib/secrets.ts';
 
-type Command = 'add' | 'recall' | 'search' | 'promote' | 'archive' | 'redact' | 'project-key';
+type Command = 'add' | 'recall' | 'get' | 'search' | 'promote' | 'archive' | 'redact' | 'project-key';
 type EntryScope = 'project' | 'global';
 type QueryScope = EntryScope | 'all';
 type HostName = 'pi' | 'codex' | 'dsh' | 'agy' | 'unknown';
-type ProjectKind = 'remote' | 'local' | 'dir';
+type EntryPriority = 'pinned' | 'normal';
+type RecallFormat = 'compact' | 'jsonl';
 type DocTier = 'adrs' | 'notes' | 'handoffs';
+
+type EntryProvenance = {
+  host?: HostName;
+  session_id?: string;
+  log_ref?: string;
+};
 
 type ParsedOptions = {
   command: Command;
@@ -31,14 +50,21 @@ type ParsedOptions = {
   keyword: string;
   targetId: string;
   promotedTo: string;
+  noRestoreSuperseded: boolean;
   reason: string;
   supersedes: string;
+  priority: EntryPriority | undefined;
+  sessionId: string;
+  logRef: string;
   scope: QueryScope | undefined;
   host: HostName | undefined;
+  format: RecallFormat;
+  stratified: boolean;
   includeArchived: boolean;
   includeDocs: boolean;
   checkRemote: boolean;
   limit: number;
+  limitSpecified: boolean;
   dir: string;
   vault: string | undefined;
   json: boolean;
@@ -58,6 +84,8 @@ type HindsightRecord = Record<string, unknown> & {
   timestamp: string;
   host?: HostName;
   scope?: EntryScope;
+  priority?: EntryPriority;
+  provenance?: EntryProvenance;
   context?: string;
   insight?: string;
   tags?: string[];
@@ -65,6 +93,7 @@ type HindsightRecord = Record<string, unknown> & {
   supersedes?: string;
   archived?: boolean;
   promoted_to?: string;
+  no_restore_superseded?: boolean;
 };
 
 type HindsightEntry = {
@@ -72,6 +101,8 @@ type HindsightEntry = {
   timestamp: string;
   host: HostName;
   scope: EntryScope;
+  priority?: EntryPriority;
+  provenance?: EntryProvenance;
   context: string;
   insight: string;
   tags: string[];
@@ -86,15 +117,7 @@ type TombstoneRecord = {
   timestamp: string;
   archived: true;
   promoted_to?: string;
-};
-
-type ProjectIdentity = {
-  key: string;
-  kind: ProjectKind;
-  root: string;
-  commonDir: string | null;
-  remote: string | null;
-  normalizedRemote: string | null;
+  no_restore_superseded?: boolean;
 };
 
 type LoadedLine = {
@@ -108,21 +131,31 @@ type ReadResult = {
   missing: boolean;
 };
 
+const STRATIFIED_TOTAL_LIMIT = 16;
+const STRATIFIED_GLOBAL_PINNED_QUOTA = 4;
+const STRATIFIED_PROJECT_PINNED_QUOTA = 4;
+const STRATIFIED_PROJECT_RECENT_QUOTA = 6;
+const STRATIFIED_GLOBAL_RECENT_QUOTA = 2;
+const COMPACT_ENTRY_MAX_CHARS = 400;
+const COMPACT_TOTAL_MAX_CHARS = 10_000;
+
 const USAGE = `Usage: hindsight.ts <command> [options]
 
 Commands:
-  add --context <text> --insight <text> [--tags <a,b>] [--files <p1,p2>] [--scope project|global] [--host pi|codex|dsh|agy|unknown] [--supersedes <id>] [--dir <repo>] [--vault <dir>] [--json]
-  recall [--limit <n>] [--scope project|global|all] [--include-archived] [--check-remote] [--dir <repo>] [--vault <dir>] [--json]
+  add --context <text> --insight <text> [--tags <a,b>] [--files <p1,p2>] [--scope project|global] [--host pi|codex|dsh|agy|unknown] [--priority pinned|normal] [--session-id <id>] [--log-ref <ref>] [--supersedes <id>] [--dir <repo>] [--vault <dir>] [--json]
+  recall [--limit <n>] [--scope project|global|all] [--format compact|jsonl] [--stratified] [--include-archived] [--check-remote] [--dir <repo>] [--vault <dir>] [--json]
+  get <id> [--scope project|global|all] [--include-archived] [--dir <repo>] [--vault <dir>] [--json]
   search <keyword> [--limit <n>] [--scope project|global|all] [--include-archived] [--include-docs] [--dir <repo>] [--vault <dir>] [--json]
   promote <id> [--dir <repo>] [--vault <dir>] [--json]
-  archive <id> [--promoted-to <ref>] [--scope project|global] [--dir <repo>] [--vault <dir>] [--json]
+  archive <id> [--promoted-to <ref>] [--no-restore-superseded] [--scope project|global] [--dir <repo>] [--vault <dir>] [--json]
   redact <id> [--reason <text>] [--scope project|global] [--dir <repo>] [--vault <dir>] [--json]
   project-key [--dir <repo>] [--vault <dir>] [--json]
 
 Options:
   -h, --help      Show this help
   --dir <repo>    Target directory or repository (default: current directory)
-  --vault <dir>   Vault directory override (default: $KITTO_VAULT_DIR, state.json memory.dir, or $KITTO_HOME/vault)
+  --vault <dir>   Vault directory override (default: $KITTO_VAULT_DIR, $KITTO_MEMORY_DIR, state.json memory.dir, or $KITTO_HOME/vault)
+  --format        Recall output format: jsonl (default) or compact (recommended startup Fast Path)
   --json          Print JSON output
 
 Exit codes: 0 success, 2 usage error, 1 storage error.`;
@@ -146,6 +179,7 @@ function isCommand(value: string): value is Command {
   return (
     value === 'add' ||
     value === 'recall' ||
+    value === 'get' ||
     value === 'search' ||
     value === 'promote' ||
     value === 'archive' ||
@@ -166,6 +200,14 @@ function isQueryScope(value: string): value is QueryScope {
   return value === 'project' || value === 'global' || value === 'all';
 }
 
+function isEntryPriority(value: unknown): value is EntryPriority {
+  return value === 'pinned' || value === 'normal';
+}
+
+function isRecallFormat(value: string): value is RecallFormat {
+  return value === 'compact' || value === 'jsonl';
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -177,33 +219,12 @@ function parseLimit(raw: string): number {
   return value;
 }
 
-function hasGitEntry(dir: string): boolean {
-  try {
-    const entry = statSync(join(dir, '.git'));
-    return entry.isFile() || entry.isDirectory();
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
-    throw error;
-  }
-}
-
 function isExistingFile(path: string): boolean {
   try {
     return statSync(path).isFile();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return false;
-    throw error;
-  }
-}
-
-function canonicalLocation(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return resolve(path);
     throw error;
   }
 }
@@ -234,14 +255,21 @@ function parseArguments(argv: readonly string[]): ParseResult {
   let keyword = '';
   let targetId = '';
   let promotedTo = '';
+  let noRestoreSuperseded = false;
   let reason = '';
   let supersedes = '';
+  let priority: EntryPriority | undefined;
+  let sessionId = '';
+  let logRef = '';
   let scope: QueryScope | undefined;
   let host: HostName | undefined;
+  let format: RecallFormat = 'jsonl';
+  let stratified = false;
   let includeArchived = false;
   let includeDocs = false;
   let checkRemote = false;
-  let limit = first === 'recall' ? 20 : 10;
+  let limit = first === 'recall' ? STRATIFIED_TOTAL_LIMIT : 10;
+  let limitSpecified = false;
   let dir: string | undefined;
   let vault: string | undefined;
   let json = false;
@@ -254,7 +282,9 @@ function parseArguments(argv: readonly string[]): ParseResult {
       continue;
     }
     if (arg === '--include-archived') {
-      if (first !== 'recall' && first !== 'search') fail('--include-archived is only valid with recall or search');
+      if (first !== 'recall' && first !== 'search' && first !== 'get') {
+        fail('--include-archived is only valid with recall, search, or get');
+      }
       includeArchived = true;
       continue;
     }
@@ -266,6 +296,16 @@ function parseArguments(argv: readonly string[]): ParseResult {
     if (arg === '--check-remote') {
       if (first !== 'recall') fail('--check-remote is only valid with recall');
       checkRemote = true;
+      continue;
+    }
+    if (arg === '--stratified') {
+      if (first !== 'recall') fail('--stratified is only valid with recall');
+      stratified = true;
+      continue;
+    }
+    if (arg === '--no-restore-superseded') {
+      if (first !== 'archive') fail('--no-restore-superseded is only valid with archive');
+      noRestoreSuperseded = true;
       continue;
     }
 
@@ -301,17 +341,37 @@ function parseArguments(argv: readonly string[]): ParseResult {
       const value = nextValue();
       if (!isHostName(value)) fail(`invalid --host value: ${value}`);
       host = value;
+    } else if (arg === '--priority') {
+      if (first !== 'add') fail('--priority is only valid with add');
+      const value = nextValue();
+      if (!isEntryPriority(value)) fail(`invalid --priority value: ${value}`);
+      priority = value;
+    } else if (arg === '--session-id') {
+      if (first !== 'add') fail('--session-id is only valid with add');
+      const value = nextValue();
+      if (value.trim().length === 0) fail('--session-id requires a non-empty value');
+      sessionId = value.trim();
+    } else if (arg === '--log-ref') {
+      if (first !== 'add') fail('--log-ref is only valid with add');
+      const value = nextValue();
+      if (value.trim().length === 0) fail('--log-ref requires a non-empty value');
+      logRef = value.trim();
     } else if (arg === '--supersedes') {
       if (first !== 'add') fail('--supersedes is only valid with add');
       const value = nextValue();
       if (value.trim().length === 0) fail('--supersedes requires a non-empty id');
       supersedes = value.trim();
+    } else if (arg === '--format') {
+      if (first !== 'recall') fail('--format is only valid with recall');
+      const value = nextValue();
+      if (!isRecallFormat(value)) fail(`invalid --format value: ${value}`);
+      format = value;
     } else if (arg === '--scope') {
       const value = nextValue();
       if (first === 'add' || first === 'archive' || first === 'redact') {
         if (!isEntryScope(value)) fail(`invalid --scope value for ${first}: ${value}`);
         scope = value;
-      } else if (first === 'recall' || first === 'search') {
+      } else if (first === 'recall' || first === 'search' || first === 'get') {
         if (!isQueryScope(value)) fail(`invalid --scope value for ${first}: ${value}`);
         scope = value;
       } else {
@@ -330,9 +390,14 @@ function parseArguments(argv: readonly string[]): ParseResult {
     } else if (arg === '--limit') {
       if (first !== 'recall' && first !== 'search') fail(`--limit is not valid with ${first}`);
       limit = parseLimit(nextValue());
+      limitSpecified = true;
     } else if (first === 'search' && !arg.startsWith('-') && keyword.length === 0) {
       keyword = arg;
-    } else if ((first === 'promote' || first === 'archive' || first === 'redact') && !arg.startsWith('-') && targetId.length === 0) {
+    } else if (
+      (first === 'promote' || first === 'archive' || first === 'redact' || first === 'get') &&
+      !arg.startsWith('-') &&
+      targetId.length === 0
+    ) {
       targetId = arg;
     } else {
       fail(`unknown argument: ${arg}`);
@@ -344,8 +409,11 @@ function parseArguments(argv: readonly string[]): ParseResult {
     if (insight.trim().length === 0) fail('add requires a non-empty --insight');
   }
   if (first === 'search' && keyword.trim().length === 0) fail('search requires a non-empty keyword');
-  if ((first === 'promote' || first === 'archive' || first === 'redact') && targetId.trim().length === 0) {
+  if ((first === 'promote' || first === 'archive' || first === 'redact' || first === 'get') && targetId.trim().length === 0) {
     fail(`${first} requires a non-empty id`);
+  }
+  if (first === 'recall' && format === 'compact' && json) {
+    fail('--format compact cannot be combined with --json');
   }
 
   return {
@@ -357,14 +425,21 @@ function parseArguments(argv: readonly string[]): ParseResult {
     keyword,
     targetId: targetId.trim(),
     promotedTo,
+    noRestoreSuperseded,
     reason,
     supersedes,
+    priority,
+    sessionId,
+    logRef,
     scope,
     host,
+    format,
+    stratified,
     includeArchived,
     includeDocs,
     checkRemote,
     limit,
+    limitSpecified,
     dir: dir ?? resolve(process.cwd()),
     vault,
     json,
@@ -378,186 +453,8 @@ function parseList(value: string): string[] {
     .filter((item) => item.length > 0);
 }
 
-function sha256(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-function resolveKittoHome(): string {
-  const envHome = process.env.KITTO_HOME;
-  if (typeof envHome === 'string' && envHome.trim().length > 0) return resolve(envHome);
-  const envXdg = process.env.XDG_DATA_HOME;
-  const dataHome = typeof envXdg === 'string' && envXdg.trim().length > 0 ? resolve(envXdg) : join(homedir(), '.local', 'share');
-  return resolve(dataHome, 'kitto');
-}
-
 function resolveVaultDir(vaultFlag: string | undefined): string {
-  if (vaultFlag !== undefined) return vaultFlag;
-  const envVault = process.env.KITTO_VAULT_DIR;
-  if (typeof envVault === 'string' && envVault.trim().length > 0) return resolve(envVault);
-
-  const kittoHome = resolveKittoHome();
-  const statePath = join(kittoHome, 'state.json');
-  let rawState: string;
-  try {
-    rawState = readFileSync(statePath, 'utf8');
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return join(kittoHome, 'vault');
-    throw error;
-  }
-
-  const parsed = JSON.parse(rawState) as unknown;
-  if (
-    isPlainRecord(parsed) &&
-    isPlainRecord(parsed.memory) &&
-    typeof parsed.memory.dir === 'string' &&
-    parsed.memory.dir.trim().length > 0
-  ) {
-    return resolve(kittoHome, parsed.memory.dir);
-  }
-  return join(kittoHome, 'vault');
-}
-
-function cleanGitEnv(allowProtocol = false): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  env.LC_ALL = 'C';
-  if (!allowProtocol) env.GIT_ALLOW_PROTOCOL = '';
-  env.GIT_TERMINAL_PROMPT = '0';
-  if (process.env.GIT_CONFIG_NOSYSTEM === '1') env.GIT_CONFIG_NOSYSTEM = '1';
-  return env;
-}
-
-function runGit(
-  dir: string,
-  args: readonly string[],
-  { allowProtocol = false, timeout = 30_000 }: { allowProtocol?: boolean; timeout?: number } = {},
-): string | null {
-  const result = spawnSync(
-    'git',
-    ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0', '-C', dir, ...args],
-    {
-      env: cleanGitEnv(allowProtocol),
-      encoding: 'utf8',
-      timeout,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
-  if (result.error || result.status !== 0) return null;
-  return result.stdout.replace(/\r?\n$/u, '');
-}
-
-function normalizeRemoteUrl(raw: string): string {
-  let value = raw.trim();
-  const schemeMatch = /^(?:ssh|https?):\/\//iu.exec(value);
-  const hadScheme = schemeMatch !== null;
-  if (schemeMatch) value = value.slice(schemeMatch[0].length);
-
-  if (!value.startsWith('/') && !value.startsWith('./') && !value.startsWith('../')) {
-    const slashIndex = value.indexOf('/');
-    const authority = slashIndex === -1 ? value : value.slice(0, slashIndex);
-    const atIndex = authority.lastIndexOf('@');
-    if (atIndex !== -1) value = value.slice(atIndex + 1);
-
-    if (!hadScheme) {
-      const updatedSlash = value.indexOf('/');
-      const preSlash = updatedSlash === -1 ? value : value.slice(0, updatedSlash);
-      const colonIndex = preSlash.indexOf(':');
-      if (colonIndex > 0 && !(colonIndex === 1 && /^[A-Za-z]$/u.test(preSlash[0]) && value[2] === '\\')) {
-        const hostPart = value.slice(0, colonIndex);
-        const pathPart = value.slice(colonIndex + 1).replace(/^\/+/u, '');
-        value = pathPart.length > 0 ? `${hostPart}/${pathPart}` : hostPart;
-      }
-    }
-  }
-
-  const slashAfterHost = value.indexOf('/');
-  if (slashAfterHost > 0) {
-    value = `${value.slice(0, slashAfterHost).toLowerCase()}${value.slice(slashAfterHost)}`;
-  } else if (slashAfterHost === -1 && !value.startsWith('/')) {
-    value = value.toLowerCase();
-  }
-
-  value = value.replace(/\/+$/u, '');
-  if (value.endsWith('.git')) value = value.slice(0, -4);
-  value = value.replace(/\/+$/u, '');
-  return value;
-}
-
-function sanitizeSlug(value: string, fallback: string): string {
-  const sanitized = value
-    .replace(/[^A-Za-z0-9._-]+/gu, '-')
-    .replace(/\.{2,}/gu, '.')
-    .replace(/-{2,}/gu, '-')
-    .replace(/^[._-]+|[._-]+$/gu, '');
-  const capped = sanitized.slice(0, 64).replace(/[._-]+$/u, '');
-  return capped.length > 0 ? capped : fallback;
-}
-
-function readGitRemote(dir: string): string | null {
-  const origin = runGit(dir, ['config', '--get', 'remote.origin.url']);
-  if (origin && origin.trim().length > 0) return origin.trim();
-
-  const remotesRaw = runGit(dir, ['remote']);
-  if (!remotesRaw) return null;
-  for (const remoteName of remotesRaw
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)) {
-    const candidate = runGit(dir, ['config', '--get', `remote.${remoteName}.url`]);
-    if (candidate && candidate.trim().length > 0) return candidate.trim();
-  }
-  return null;
-}
-
-function resolveProjectIdentity(dir: string): ProjectIdentity {
-  const resolvedDir = resolve(dir);
-  const baseDir = canonicalLocation(resolvedDir);
-  const rawCommonDir = runGit(baseDir, ['rev-parse', '--git-common-dir']);
-  if (rawCommonDir === null || rawCommonDir.length === 0) {
-    const base = sanitizeSlug(basename(baseDir), 'dir');
-    const hash = sha256(baseDir).slice(0, 12);
-    return {
-      key: `dir-${base}-${hash}`,
-      kind: 'dir',
-      root: baseDir,
-      commonDir: null,
-      remote: null,
-      normalizedRemote: null,
-    };
-  }
-
-  const commonDir = canonicalLocation(resolve(baseDir, rawCommonDir));
-  const rawToplevel = runGit(baseDir, ['rev-parse', '--show-toplevel']);
-  const toplevel = rawToplevel && rawToplevel.length > 0 ? canonicalLocation(resolve(baseDir, rawToplevel)) : null;
-  const repoRoot = basename(commonDir) === '.git' ? canonicalLocation(dirname(commonDir)) : (toplevel ?? commonDir);
-
-  const remote = readGitRemote(baseDir);
-  if (remote !== null) {
-    const normalized = normalizeRemoteUrl(remote);
-    if (normalized.length > 0) {
-      const slug = sanitizeSlug(normalized, 'repo');
-      const hash = sha256(normalized).slice(0, 8);
-      return {
-        key: `${slug}-${hash}`,
-        kind: 'remote',
-        root: repoRoot,
-        commonDir,
-        remote,
-        normalizedRemote: normalized,
-      };
-    }
-  }
-
-  const base = sanitizeSlug(basename(repoRoot), 'repo');
-  const hash = sha256(repoRoot).slice(0, 12);
-  return {
-    key: `local-${base}-${hash}`,
-    kind: 'local',
-    root: repoRoot,
-    commonDir,
-    remote,
-    normalizedRemote: null,
-  };
+  return resolveSharedVaultDir(vaultFlag, 'hindsight', { strict: true });
 }
 
 function projectStorePath(vaultDir: string, projectKey: string): string {
@@ -568,9 +465,22 @@ function globalStorePath(vaultDir: string): string {
   return join(vaultDir, 'global', 'insights.jsonl');
 }
 
+function withVaultLock<T>(vaultDir: string, fn: () => T): T {
+  return withDirLock(vaultLockDir(vaultDir), fn);
+}
+
+function hasEnvSignal(name: string): boolean {
+  const raw = process.env[name];
+  return typeof raw === 'string' && raw.trim().length > 0;
+}
+
 function inferHost(): HostName {
   const configured = process.env.KITTO_HOST;
   if (isHostName(configured)) return configured;
+  if (hasEnvSignal('AGY_HOME')) return 'agy';
+  if (hasEnvSignal('PI_SESSION_DIR') || hasEnvSignal('PI_CODING_AGENT_DIR')) return 'pi';
+  if (hasEnvSignal('CODEX_HOME')) return 'codex';
+  if (hasEnvSignal('DSH_HOME')) return 'dsh';
   return 'unknown';
 }
 
@@ -710,8 +620,14 @@ function foldRecords(lines: readonly LoadedLine[], fileScope: EntryScope): Hinds
 function filterActive(entries: readonly HindsightRecord[]): HindsightRecord[] {
   const nonArchived = entries.filter((entry) => entry.archived !== true);
   const supersededIds = new Set<string>();
-  for (const entry of nonArchived) {
-    if (typeof entry.supersedes === 'string' && entry.supersedes.trim().length > 0 && entry.supersedes !== entry.id) {
+  for (const entry of entries) {
+    const suppressesPredecessor = entry.archived !== true || entry.no_restore_superseded === true;
+    if (
+      suppressesPredecessor &&
+      typeof entry.supersedes === 'string' &&
+      entry.supersedes.trim().length > 0 &&
+      entry.supersedes !== entry.id
+    ) {
       supersededIds.add(entry.supersedes.trim());
     }
   }
@@ -744,7 +660,7 @@ function loadScopedEntries(
   return [...selected].sort(compareEntries);
 }
 
-function compact(value: unknown): string {
+function compactJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
@@ -753,7 +669,225 @@ function writeEntries(entries: readonly unknown[], json: boolean): void {
     process.stdout.write(`${JSON.stringify(entries)}\n`);
     return;
   }
-  if (entries.length > 0) process.stdout.write(`${entries.map(compact).join('\n')}\n`);
+  if (entries.length > 0) process.stdout.write(`${entries.map(compactJson).join('\n')}\n`);
+}
+
+function takeNewest<T>(items: readonly T[], count: number): { taken: T[]; rest: T[] } {
+  if (count <= 0 || items.length === 0) return { taken: [], rest: [...items] };
+  const splitAt = Math.max(0, items.length - count);
+  return { taken: items.slice(splitAt), rest: items.slice(0, splitAt) };
+}
+
+function selectRecallEntries(
+  entries: readonly HindsightRecord[],
+  options: { limit: number; limitSpecified: boolean; stratified: boolean; format: RecallFormat },
+): HindsightRecord[] {
+  const useStratified = options.stratified || !options.limitSpecified;
+  if (useStratified) {
+    const maxTotal = options.limitSpecified ? options.limit : STRATIFIED_TOTAL_LIMIT;
+    if (maxTotal <= 0) return [];
+
+    const globalPinned: HindsightRecord[] = [];
+    const projectPinned: HindsightRecord[] = [];
+    const projectNormal: HindsightRecord[] = [];
+    const globalNormal: HindsightRecord[] = [];
+
+    for (const entry of entries) {
+      const isGlobal = entry.scope === 'global';
+      const isPinned = entry.priority === 'pinned';
+      if (isGlobal && isPinned) globalPinned.push(entry);
+      else if (!isGlobal && isPinned) projectPinned.push(entry);
+      else if (!isGlobal) projectNormal.push(entry);
+      else globalNormal.push(entry);
+    }
+
+    const gp = takeNewest(globalPinned, Math.min(STRATIFIED_GLOBAL_PINNED_QUOTA, maxTotal));
+    const pp = takeNewest(projectPinned, Math.min(STRATIFIED_PROJECT_PINNED_QUOTA, maxTotal - gp.taken.length));
+
+    const projectPool = [...projectNormal, ...pp.rest];
+    const globalPool = [...globalNormal, ...gp.rest];
+
+    const prBase = takeNewest(projectPool, Math.min(STRATIFIED_PROJECT_RECENT_QUOTA, maxTotal - gp.taken.length - pp.taken.length));
+    const grBase = takeNewest(
+      globalPool,
+      Math.min(STRATIFIED_GLOBAL_RECENT_QUOTA, maxTotal - gp.taken.length - pp.taken.length - prBase.taken.length),
+    );
+
+    const remaining = maxTotal - (gp.taken.length + pp.taken.length + prBase.taken.length + grBase.taken.length);
+    const prExtra = takeNewest(prBase.rest, remaining);
+    const grExtra = takeNewest(grBase.rest, remaining - prExtra.taken.length);
+
+    const selectedGP = [...gp.taken].sort(compareEntries);
+    const selectedPP = [...pp.taken].sort(compareEntries);
+    const selectedPR = [...prExtra.taken, ...prBase.taken].sort(compareEntries);
+    const selectedGR = [...grExtra.taken, ...grBase.taken].sort(compareEntries);
+
+    if (options.format === 'compact') {
+      return [...selectedGP, ...selectedPP, ...selectedPR, ...selectedGR];
+    }
+    return [...selectedGP, ...selectedPP, ...selectedPR, ...selectedGR].sort(compareEntries);
+  }
+
+  if (options.limit <= 0) return [];
+  const pinned = entries.filter((entry) => entry.priority === 'pinned');
+  const normal = entries.filter((entry) => entry.priority !== 'pinned');
+  const pickedPinned = takeNewest(pinned, options.limit).taken;
+  const pickedNormal = takeNewest(normal, options.limit - pickedPinned.length).taken;
+
+  if (options.format === 'compact') {
+    const gp = pickedPinned.filter((entry) => entry.scope === 'global').sort(compareEntries);
+    const pp = pickedPinned.filter((entry) => entry.scope !== 'global').sort(compareEntries);
+    const pr = pickedNormal.filter((entry) => entry.scope !== 'global').sort(compareEntries);
+    const gr = pickedNormal.filter((entry) => entry.scope === 'global').sort(compareEntries);
+    return [...gp, ...pp, ...pr, ...gr];
+  }
+  return [...pickedPinned, ...pickedNormal].sort(compareEntries);
+}
+
+function formatCompactDate(timestamp: string): string {
+  const isoPrefix = /^(\d{4}-\d{2}-\d{2})/u.exec(timestamp);
+  if (isoPrefix) return isoPrefix[1];
+  const ms = Date.parse(timestamp);
+  if (Number.isFinite(ms)) return new Date(ms).toISOString().slice(0, 10);
+  return 'undated';
+}
+
+function formatCompactEntry(entry: HindsightRecord): string {
+  const scope: EntryScope = entry.scope === 'global' ? 'global' : 'project';
+  const priority: EntryPriority = entry.priority === 'pinned' ? 'pinned' : 'normal';
+  const id8 = entry.id.slice(0, 8);
+  const date = formatCompactDate(typeof entry.timestamp === 'string' ? entry.timestamp : '');
+  const context = typeof entry.context === 'string' ? entry.context.replace(/\s+/gu, ' ').trim() : '';
+  const insight = typeof entry.insight === 'string' ? entry.insight.replace(/\s+/gu, ' ').trim() : '';
+  const tags = Array.isArray(entry.tags)
+    ? entry.tags.filter((tag): tag is string => typeof tag === 'string' && tag.trim().length > 0).map((tag) => tag.trim())
+    : [];
+  const tagsPart = tags.length > 0 ? ` (${tags.join(', ')})` : '';
+  const raw = `[${scope}:${priority}:${id8} ${date}] ${context} => ${insight}${tagsPart}`;
+  if (raw.length <= COMPACT_ENTRY_MAX_CHARS) return raw;
+  const suffix = `...[truncated; hindsight.ts get ${id8}]`;
+  const maxPrefix = Math.max(0, COMPACT_ENTRY_MAX_CHARS - suffix.length);
+  return `${raw.slice(0, maxPrefix).trimEnd()}${suffix}`;
+}
+
+function renderCompactWithCap(entries: readonly HindsightRecord[]): { output: string; emitted: HindsightRecord[] } {
+  const lines: string[] = [];
+  const emitted: HindsightRecord[] = [];
+  let totalChars = 0;
+  for (const entry of entries) {
+    const line = formatCompactEntry(entry);
+    const nextChars = totalChars + line.length + 1;
+    if (nextChars > COMPACT_TOTAL_MAX_CHARS) break;
+    lines.push(line);
+    emitted.push(entry);
+    totalChars = nextChars;
+  }
+  return {
+    output: lines.length > 0 ? `${lines.join('\n')}\n` : '',
+    emitted,
+  };
+}
+
+function reportOmittedEntries(allEntries: readonly HindsightRecord[], emittedEntries: readonly HindsightRecord[]): void {
+  if (emittedEntries.length >= allEntries.length) return;
+  const emittedKeys = new Set(emittedEntries.map((entry) => `${entry.scope ?? 'project'}:${entry.id}`));
+  let omittedProject = 0;
+  let omittedGlobal = 0;
+  for (const entry of allEntries) {
+    const key = `${entry.scope ?? 'project'}:${entry.id}`;
+    if (emittedKeys.has(key)) continue;
+    if (entry.scope === 'global') omittedGlobal += 1;
+    else omittedProject += 1;
+  }
+  if (omittedProject === 0 && omittedGlobal === 0) return;
+  process.stderr.write(
+    `hindsight: omitted ${omittedProject} project / ${omittedGlobal} global active entries (run search or hindsight.ts get <id>)\n`,
+  );
+}
+
+function reportEpisodicAnchor(projectKey: string): void {
+  const episodicDir = join(resolveEpisodicRoot(), 'projects', projectKey);
+  let dirEntries: Dirent[];
+  try {
+    dirEntries = readdirSync(episodicDir, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    throw error;
+  }
+
+  const turnMonths: string[] = [];
+  const episodeMonths: string[] = [];
+  for (const entry of dirEntries) {
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    const turnMatch = /^turns-(\d{4}-\d{2})\.tsv$/u.exec(entry.name);
+    if (turnMatch) {
+      turnMonths.push(turnMatch[1]);
+      continue;
+    }
+    const episodeMatch = /^episodes-(\d{4}-\d{2})\.tsv$/u.exec(entry.name);
+    if (episodeMatch) episodeMonths.push(episodeMatch[1]);
+  }
+  if (turnMonths.length === 0 && episodeMonths.length === 0) return;
+  turnMonths.sort(compareStrings);
+  episodeMonths.sort(compareStrings);
+  const rangePart =
+    turnMonths.length > 0 ? ` (${turnMonths[0]}${turnMonths.length > 1 ? `..${turnMonths[turnMonths.length - 1]}` : ''})` : '';
+  process.stderr.write(
+    `hindsight: episodic: ${turnMonths.length} turn shard(s)${rangePart}, ${episodeMonths.length} episode shard(s) available\n`,
+  );
+}
+
+function reportProjectMicroSkills(vaultDir: string, projectKey: string): void {
+  let filePath: string;
+  try {
+    filePath = projectMicroSkillsPath(vaultDir, projectKey);
+  } catch {
+    return;
+  }
+
+  let content: string;
+  try {
+    content = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    process.stderr.write(`hindsight: micro-skills: unable to read ${filePath} (${(error as Error).message})\n`);
+    return;
+  }
+
+  const validation = validateMicroSkills(content);
+  if (validation.ok) {
+    process.stderr.write(`hindsight: micro-skills: ${validation.rules.length} project rule(s) in ${filePath} (apply during Deep Recall)\n`);
+    return;
+  }
+  process.stderr.write(
+    `hindsight: micro-skills: invalid file at ${filePath} (${validation.errors.length} error(s); run "mem-log.ts micro-skills validate")\n`,
+  );
+}
+
+function reportFlawedRecallTraceReminder(projectKey: string): void {
+  let tracesFile: string;
+  try {
+    tracesFile = recallTracesPath(resolveEpisodicRoot(), projectKey);
+  } catch {
+    return;
+  }
+
+  let readResult: ReturnType<typeof readRecallTraces>;
+  try {
+    readResult = readRecallTraces(tracesFile);
+  } catch {
+    return;
+  }
+  if (readResult.missing) return;
+
+  const undistilledFlawed = countUndistilledFlawedTraces(readResult.traces);
+  if (undistilledFlawed >= RECOMMENDED_FLAWED_THRESHOLD) {
+    process.stderr.write(
+      `hindsight: ${undistilledFlawed} undistilled flawed recall trace(s) for ${projectKey}; run "mem-log.ts distill-prompt" to refine project micro-skills\n`,
+    );
+  }
 }
 
 function searchableText(entry: Record<string, unknown>): string[] {
@@ -908,20 +1042,49 @@ function searchDocs(vaultDir: string, projectKey: string | undefined, scope: Que
 
 function addEntry(options: ParsedOptions, vaultDir: string): void {
   const scope: EntryScope = options.scope === 'global' ? 'global' : 'project';
+  const tags = parseList(options.tags);
+  const filePaths = parseList(options.files);
+
+  const secretFinding = detectEntrySecret({
+    context: options.context,
+    insight: options.insight,
+    tags,
+    file_paths: filePaths,
+  });
+  if (secretFinding !== null) {
+    fail(
+      `refused to write entry: detected ${secretFinding.label} in ${secretFinding.field}; replace literal credentials with \${VAR} placeholders`,
+    );
+  }
+
+  const resolvedHost = options.host ?? inferHost();
+  const hasProvenance = options.sessionId.length > 0 || options.logRef.length > 0;
+  const provenance: EntryProvenance | undefined = hasProvenance
+    ? {
+        host: resolvedHost,
+        ...(options.sessionId.length > 0 ? { session_id: options.sessionId } : {}),
+        ...(options.logRef.length > 0 ? { log_ref: options.logRef } : {}),
+      }
+    : undefined;
+
   const entry: HindsightEntry = {
     id: randomUUID(),
     timestamp: new Date().toISOString(),
-    host: options.host ?? inferHost(),
+    host: resolvedHost,
     scope,
+    ...(options.priority !== undefined ? { priority: options.priority } : {}),
+    ...(provenance !== undefined ? { provenance } : {}),
     context: options.context,
     insight: options.insight,
-    tags: parseList(options.tags),
-    file_paths: parseList(options.files),
+    tags,
+    file_paths: filePaths,
     ...(options.supersedes.length > 0 ? { supersedes: options.supersedes } : {}),
   };
 
   const targetFile = scope === 'global' ? globalStorePath(vaultDir) : projectStorePath(vaultDir, resolveProjectIdentity(options.dir).key);
-  appendJsonlLines(targetFile, [JSON.stringify(entry)]);
+  withVaultLock(vaultDir, () => {
+    appendJsonlLines(targetFile, [JSON.stringify(entry)]);
+  });
   if (options.json) process.stdout.write(`${JSON.stringify(entry)}\n`);
   else process.stdout.write(`Added hindsight entry for ${JSON.stringify(entry.context)} [${entry.scope}:${entry.id}]\n`);
 }
@@ -1002,7 +1165,61 @@ function recallEntries(options: ParsedOptions, vaultDir: string): void {
     reportActiveHandoffs(vaultDir, projectKey);
   }
   const entries = loadScopedEntries(vaultDir, projectKey, scope, options.includeArchived);
-  writeEntries(entries.slice(Math.max(0, entries.length - options.limit)), options.json);
+  const selected = selectRecallEntries(entries, {
+    limit: options.limit,
+    limitSpecified: options.limitSpecified,
+    stratified: options.stratified,
+    format: options.format,
+  });
+
+  let emitted = selected;
+  if (options.format === 'compact') {
+    const rendered = renderCompactWithCap(selected);
+    emitted = rendered.emitted;
+    if (rendered.output.length > 0) process.stdout.write(rendered.output);
+  } else {
+    writeEntries(selected, options.json);
+  }
+
+  reportOmittedEntries(entries, emitted);
+  if (projectKey !== undefined) {
+    reportEpisodicAnchor(projectKey);
+    reportProjectMicroSkills(vaultDir, projectKey);
+    reportFlawedRecallTraceReminder(projectKey);
+  }
+}
+
+function getEntry(options: ParsedOptions, vaultDir: string): void {
+  const scope: QueryScope = options.scope ?? 'all';
+  const projectKey = scope === 'project' || scope === 'all' ? resolveProjectIdentity(options.dir).key : undefined;
+  const entries = loadScopedEntries(vaultDir, projectKey, scope, options.includeArchived);
+  const target = options.targetId;
+
+  const exactMatches = entries.filter((entry) => entry.id === target);
+  if (exactMatches.length === 1) {
+    const output = options.json ? JSON.stringify(exactMatches[0]) : JSON.stringify(exactMatches[0], null, 2);
+    process.stdout.write(`${output}\n`);
+    return;
+  }
+  if (exactMatches.length > 1) {
+    throw new Error(`ambiguous id ${target} found in multiple scopes; pass --scope project|global`);
+  }
+
+  if (target.length < 8) {
+    fail(`id prefix must be at least 8 characters (got ${target.length})`);
+  }
+
+  const prefixMatches = entries.filter((entry) => entry.id.startsWith(target));
+  if (prefixMatches.length === 0) {
+    throw new Error(`entry not found: ${target}`);
+  }
+  if (prefixMatches.length > 1) {
+    const ids = prefixMatches.map((entry) => entry.id).join(', ');
+    throw new Error(`ambiguous id prefix ${target}: matches ${ids}`);
+  }
+
+  const output = options.json ? JSON.stringify(prefixMatches[0]) : JSON.stringify(prefixMatches[0], null, 2);
+  process.stdout.write(`${output}\n`);
 }
 
 function searchEntries(options: ParsedOptions, vaultDir: string): void {
@@ -1024,62 +1241,75 @@ function searchEntries(options: ParsedOptions, vaultDir: string): void {
 function promoteEntry(options: ParsedOptions, vaultDir: string): void {
   const identity = resolveProjectIdentity(options.dir);
   const projectFile = projectStorePath(vaultDir, identity.key);
-  const projectRead = readRecords(projectFile);
-  reportMalformed(projectRead.malformed);
 
-  const folded = foldRecords(projectRead.records, 'project');
-  const active = filterActive(folded);
-  const source = active.find((entry) => entry.id === options.targetId);
-  if (!source) throw new Error(`active project entry not found: ${options.targetId}`);
+  const result = withVaultLock(vaultDir, () => {
+    const projectRead = readRecords(projectFile);
+    reportMalformed(projectRead.malformed);
 
-  const now = new Date().toISOString();
-  const promotedId = randomUUID();
-  const globalEntry: HindsightEntry = {
-    id: promotedId,
-    timestamp: now,
-    host: isHostName(source.host) ? source.host : inferHost(),
-    scope: 'global',
-    context: typeof source.context === 'string' ? source.context : '',
-    insight: typeof source.insight === 'string' ? source.insight : '',
-    tags: Array.isArray(source.tags) ? source.tags.filter((item): item is string => typeof item === 'string') : [],
-    file_paths: Array.isArray(source.file_paths) ? source.file_paths.filter((item): item is string => typeof item === 'string') : [],
-  };
-  const tombstone: TombstoneRecord = {
-    id: options.targetId,
-    timestamp: now,
-    archived: true,
-    promoted_to: `global:${promotedId}`,
-  };
+    const folded = foldRecords(projectRead.records, 'project');
+    const active = filterActive(folded);
+    const source = active.find((entry) => entry.id === options.targetId);
+    if (!source) throw new Error(`active project entry not found: ${options.targetId}`);
 
-  appendJsonlLines(globalStorePath(vaultDir), [JSON.stringify(globalEntry)]);
-  appendJsonlLines(projectFile, [JSON.stringify(tombstone)]);
+    const now = new Date().toISOString();
+    const promotedId = randomUUID();
+    const globalEntry: HindsightEntry = {
+      id: promotedId,
+      timestamp: now,
+      host: isHostName(source.host) ? source.host : inferHost(),
+      scope: 'global',
+      ...(isEntryPriority(source.priority) ? { priority: source.priority } : {}),
+      ...(isPlainRecord(source.provenance) ? { provenance: source.provenance as EntryProvenance } : {}),
+      context: typeof source.context === 'string' ? source.context : '',
+      insight: typeof source.insight === 'string' ? source.insight : '',
+      tags: Array.isArray(source.tags) ? source.tags.filter((item): item is string => typeof item === 'string') : [],
+      file_paths: Array.isArray(source.file_paths) ? source.file_paths.filter((item): item is string => typeof item === 'string') : [],
+    };
+    const tombstone: TombstoneRecord = {
+      id: options.targetId,
+      timestamp: now,
+      archived: true,
+      promoted_to: `global:${promotedId}`,
+      no_restore_superseded: true,
+    };
 
-  if (options.json) process.stdout.write(`${JSON.stringify({ promoted: globalEntry, archived: tombstone })}\n`);
-  else process.stdout.write(`Promoted ${options.targetId} to global:${promotedId}\n`);
+    appendJsonlLines(globalStorePath(vaultDir), [JSON.stringify(globalEntry)]);
+    appendJsonlLines(projectFile, [JSON.stringify(tombstone)]);
+    return { promoted: globalEntry, archived: tombstone };
+  });
+
+  if (options.json) process.stdout.write(`${JSON.stringify(result)}\n`);
+  else process.stdout.write(`Promoted ${options.targetId} to global:${result.promoted.id}\n`);
 }
 
 function archiveEntry(options: ParsedOptions, vaultDir: string): void {
   const scope: EntryScope = options.scope === 'global' ? 'global' : 'project';
   const targetFile = scope === 'global' ? globalStorePath(vaultDir) : projectStorePath(vaultDir, resolveProjectIdentity(options.dir).key);
-  const readResult = readRecords(targetFile);
-  reportMalformed(readResult.malformed);
 
-  const folded = foldRecords(readResult.records, scope);
-  const target = folded.find((entry) => entry.id === options.targetId);
-  if (!target) {
-    throw new Error(`entry not found in ${scope} scope: ${options.targetId}`);
-  }
-  if (target.archived === true) {
-    throw new Error(`entry is already archived in ${scope} scope: ${options.targetId}`);
-  }
+  const tombstone = withVaultLock(vaultDir, () => {
+    const readResult = readRecords(targetFile);
+    reportMalformed(readResult.malformed);
 
-  const tombstone: TombstoneRecord = {
-    id: options.targetId,
-    timestamp: new Date().toISOString(),
-    archived: true,
-    ...(options.promotedTo.length > 0 ? { promoted_to: options.promotedTo } : {}),
-  };
-  appendJsonlLines(targetFile, [JSON.stringify(tombstone)]);
+    const folded = foldRecords(readResult.records, scope);
+    const target = folded.find((entry) => entry.id === options.targetId);
+    if (!target) {
+      throw new Error(`entry not found in ${scope} scope: ${options.targetId}`);
+    }
+    if (target.archived === true) {
+      throw new Error(`entry is already archived in ${scope} scope: ${options.targetId}`);
+    }
+
+    const noRestore = options.noRestoreSuperseded || options.promotedTo.length > 0;
+    const record: TombstoneRecord = {
+      id: options.targetId,
+      timestamp: new Date().toISOString(),
+      archived: true,
+      ...(options.promotedTo.length > 0 ? { promoted_to: options.promotedTo } : {}),
+      ...(noRestore ? { no_restore_superseded: true } : {}),
+    };
+    appendJsonlLines(targetFile, [JSON.stringify(record)]);
+    return record;
+  });
 
   if (options.json) process.stdout.write(`${JSON.stringify(tombstone)}\n`);
   else process.stdout.write(`Archived ${scope} hindsight entry ${options.targetId}\n`);
@@ -1111,72 +1341,88 @@ function buildRedactedRecord(
   if (typeof original.promoted_to === 'string' && original.promoted_to.trim().length > 0) {
     redacted.promoted_to = original.promoted_to.trim();
   }
+  if (original.no_restore_superseded === true) {
+    redacted.no_restore_superseded = true;
+  }
   if (reason.length > 0) redacted.redacted_reason = reason;
   return redacted;
+}
+
+function reportRedactRemoteReminder(vaultDir: string): void {
+  if (!hasGitEntry(vaultDir)) return;
+  if (readGitRemote(vaultDir) === null) return;
+  process.stderr.write(
+    'hindsight: note: redact only rewrites the local working tree; if already pushed to a git remote, rotate exposed keys and rewrite git history\n',
+  );
 }
 
 function redactEntry(options: ParsedOptions, vaultDir: string): void {
   const scope: EntryScope = options.scope === 'global' ? 'global' : 'project';
   const targetFile = scope === 'global' ? globalStorePath(vaultDir) : projectStorePath(vaultDir, resolveProjectIdentity(options.dir).key);
 
-  let realTargetFile: string;
-  let originalMode: number;
-  let rawText: string;
-  try {
-    realTargetFile = realpathSync(targetFile);
-    const st = statSync(realTargetFile);
-    if (!st.isFile()) throw new Error(`store path is not a regular file: ${targetFile}`);
-    originalMode = st.mode & 0o777;
-    rawText = readFileSync(realTargetFile, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+  const summary = withVaultLock(vaultDir, () => {
+    let realTargetFile: string;
+    let originalMode: number;
+    let rawText: string;
+    try {
+      realTargetFile = realpathSync(targetFile);
+      const st = statSync(realTargetFile);
+      if (!st.isFile()) throw new Error(`store path is not a regular file: ${targetFile}`);
+      originalMode = st.mode & 0o777;
+      rawText = readFileSync(realTargetFile, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new Error(`entry not found in ${scope} scope: ${options.targetId}`);
+      }
+      throw error;
+    }
+
+    const clean = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
+    const lines = clean.split(/\r?\n/u);
+    const now = new Date().toISOString();
+    const nextLines: string[] = [];
+    let matched = 0;
+
+    for (const line of lines) {
+      if (line.trim().length === 0) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        nextLines.push(line);
+        continue;
+      }
+      if (isPlainRecord(parsed) && recordId(parsed) === options.targetId) {
+        matched += 1;
+        nextLines.push(JSON.stringify(buildRedactedRecord(parsed, options.targetId, scope, now, options.reason)));
+      } else {
+        nextLines.push(line);
+      }
+    }
+
+    if (matched === 0) {
       throw new Error(`entry not found in ${scope} scope: ${options.targetId}`);
     }
-    throw error;
-  }
 
-  const clean = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
-  const lines = clean.split(/\r?\n/u);
-  const now = new Date().toISOString();
-  const nextLines: string[] = [];
-  let matched = 0;
+    const tmpFile = join(dirname(realTargetFile), `.${basename(realTargetFile)}.tmp-${process.pid}-${randomUUID()}`);
+    writeFileSync(tmpFile, `${nextLines.join('\n')}\n`, { encoding: 'utf8', mode: originalMode });
+    chmodSync(tmpFile, originalMode);
+    renameSync(tmpFile, realTargetFile);
 
-  for (const line of lines) {
-    if (line.trim().length === 0) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      nextLines.push(line);
-      continue;
-    }
-    if (isPlainRecord(parsed) && recordId(parsed) === options.targetId) {
-      matched += 1;
-      nextLines.push(JSON.stringify(buildRedactedRecord(parsed, options.targetId, scope, now, options.reason)));
-    } else {
-      nextLines.push(line);
-    }
-  }
+    return {
+      id: options.targetId,
+      scope,
+      file: realTargetFile,
+      redactedLines: matched,
+      redactedAt: now,
+      ...(options.reason.length > 0 ? { reason: options.reason } : {}),
+    };
+  });
 
-  if (matched === 0) {
-    throw new Error(`entry not found in ${scope} scope: ${options.targetId}`);
-  }
-
-  const tmpFile = join(dirname(realTargetFile), `.${basename(realTargetFile)}.tmp-${process.pid}-${randomUUID()}`);
-  writeFileSync(tmpFile, `${nextLines.join('\n')}\n`, { encoding: 'utf8', mode: originalMode });
-  chmodSync(tmpFile, originalMode);
-  renameSync(tmpFile, realTargetFile);
-
-  const summary = {
-    id: options.targetId,
-    scope,
-    file: realTargetFile,
-    redactedLines: matched,
-    redactedAt: now,
-    ...(options.reason.length > 0 ? { reason: options.reason } : {}),
-  };
+  reportRedactRemoteReminder(vaultDir);
   if (options.json) process.stdout.write(`${JSON.stringify(summary)}\n`);
-  else process.stdout.write(`Redacted ${matched} line(s) for ${scope} hindsight entry ${options.targetId} in ${realTargetFile}\n`);
+  else
+    process.stdout.write(`Redacted ${summary.redactedLines} line(s) for ${scope} hindsight entry ${options.targetId} in ${summary.file}\n`);
 }
 
 function printProjectKey(options: ParsedOptions, vaultDir: string): void {
@@ -1209,6 +1455,7 @@ function main(): number {
 
   if (options.command === 'add') addEntry(options, vaultDir);
   else if (options.command === 'recall') recallEntries(options, vaultDir);
+  else if (options.command === 'get') getEntry(options, vaultDir);
   else if (options.command === 'search') searchEntries(options, vaultDir);
   else if (options.command === 'promote') promoteEntry(options, vaultDir);
   else if (options.command === 'archive') archiveEntry(options, vaultDir);

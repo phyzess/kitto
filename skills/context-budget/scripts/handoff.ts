@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -8,11 +8,18 @@ type Options = {
   ticket: string | null;
   goal: string;
   verify: string | null;
+  sessionId: string | null;
+  logRef: string | null;
   out: string | null;
   vault: boolean;
   vaultDir: string | null;
   check: string | null;
   json: boolean;
+};
+
+type HandoffProvenance = {
+  sessionId?: string;
+  logRef?: string;
 };
 
 type GitFacts = {
@@ -33,6 +40,7 @@ type Handoff = {
   ticket: string | null;
   goal: string;
   verify: string | null;
+  provenance?: HandoffProvenance;
   git: {
     branch: string;
     head: string;
@@ -43,12 +51,44 @@ type Handoff = {
   };
 };
 
-const USAGE = `Usage: handoff.ts [--dir <repo>] [--ticket <id>] [--goal <text>] [--verify <cmd>] [--out <path> | --vault [--vault-dir <dir>] | --check <file>] [--json] [-h|--help]
+/**
+ * High-confidence literal secret patterns aligned with lib/mcp-credentials.ts
+ * plus userinfo-only URL credentials. Deliberately avoids flagging prose query
+ * parameters such as `?key=` or `?token=`.
+ */
+export const SECRET_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['openai-style key', /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/],
+  ['GitHub token', /(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/],
+  ['GitHub fine-grained token', /github_pat_[A-Za-z0-9_]{20,}/],
+  ['Slack token', /xox[baprs]-[A-Za-z0-9-]{10,}/],
+  ['AWS access key', /AKIA[0-9A-Z]{16}/],
+  ['JWT', /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/],
+  ['private key', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
+  ['URL with embedded credentials', /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\s:@]+:[^/?#\s@]+@/],
+];
+
+export function detectSecret(text: string): string | null {
+  for (const [label, pattern] of SECRET_PATTERNS) {
+    if (pattern.test(text)) return label;
+  }
+  return null;
+}
+
+function assertNoSecrets(content: string): void {
+  const label = detectSecret(content);
+  if (label !== null) {
+    fail(`refused to write handoff: detected ${label}; replace literal credentials with \${VAR} placeholders before writing`);
+  }
+}
+
+const USAGE = `Usage: handoff.ts [--dir <repo>] [--ticket <id>] [--goal <text>] [--verify <cmd>] [--session-id <id>] [--log-ref <ref>] [--out <path> | --vault [--vault-dir <dir>] | --check <file>] [--json] [-h|--help]
 
   --dir <repo>       Repository to inspect (default current directory)
   --ticket <id>      Ticket or work item identifier
   --goal <text>      Handoff goal (default: continue the current work)
   --verify <cmd>     Verification command to record in the handoff
+  --session-id <id>  Optional session identifier to record in Provenance metadata
+  --log-ref <ref>    Optional episodic log reference (e.g. turns-2026-12.tsv#seq1420)
   --out <path>       Write the handoff to this path and print the written path
   --vault            Write the handoff to <vault>/projects/<project-key>/handoffs/<ticket-or-branch>.md
   --vault-dir <dir>  Vault directory override for --vault (default: $KITTO_VAULT_DIR, state.json memory.dir, or $KITTO_HOME/vault)
@@ -56,7 +96,7 @@ const USAGE = `Usage: handoff.ts [--dir <repo>] [--ticket <id>] [--goal <text>] 
   --json             Print structured JSON instead of Markdown
   -h, --help         Show this help
 
-Exit codes: 0 success (or unchanged for --check), 1 drifted (--check), 2 usage or repository error.`;
+Exit codes: 0 success (or unchanged for --check), 1 drifted (--check), 2 usage, secret-gate, or repository error.`;
 
 function fail(message: string): never {
   process.stderr.write(`handoff: ${message}\n`);
@@ -69,6 +109,8 @@ function parseArgs(argv: readonly string[]): Options {
     ticket: null,
     goal: 'continue the current work',
     verify: null,
+    sessionId: null,
+    logRef: null,
     out: null,
     vault: false,
     vaultDir: null,
@@ -96,6 +138,14 @@ function parseArgs(argv: readonly string[]): Options {
       options.goal = next();
     } else if (arg === '--verify') {
       options.verify = next();
+    } else if (arg === '--session-id') {
+      const value = next().trim();
+      if (value.length === 0) fail('--session-id requires a non-empty value');
+      options.sessionId = value;
+    } else if (arg === '--log-ref') {
+      const value = next().trim();
+      if (value.length === 0) fail('--log-ref requires a non-empty value');
+      options.logRef = value;
     } else if (arg === '--out') {
       options.out = next();
     } else if (arg === '--vault') {
@@ -167,6 +217,10 @@ function readGitFacts(directory: string): GitFacts {
 }
 
 function makeHandoff(options: Options, facts: GitFacts): Handoff {
+  const provenance: HandoffProvenance = {};
+  if (options.sessionId !== null) provenance.sessionId = options.sessionId;
+  if (options.logRef !== null) provenance.logRef = options.logRef;
+
   return {
     repo: facts.repo,
     path: facts.root,
@@ -174,6 +228,7 @@ function makeHandoff(options: Options, facts: GitFacts): Handoff {
     ticket: options.ticket,
     goal: options.goal,
     verify: options.verify,
+    ...(Object.keys(provenance).length > 0 ? { provenance } : {}),
     git: {
       branch: facts.branch,
       head: facts.head,
@@ -183,6 +238,14 @@ function makeHandoff(options: Options, facts: GitFacts): Handoff {
       recentCommits: facts.recentCommits,
     },
   };
+}
+
+function formatProvenance(provenance?: HandoffProvenance): string | null {
+  if (!provenance) return null;
+  const parts: string[] = [];
+  if (provenance.sessionId) parts.push(`session=${provenance.sessionId}`);
+  if (provenance.logRef) parts.push(`log=${provenance.logRef}`);
+  return parts.length > 0 ? `- Provenance: ${parts.join(', ')}` : null;
 }
 
 function block(value: string, fallback: string): string {
@@ -199,6 +262,7 @@ function markdown(handoff: Handoff): string {
   const recent = handoff.git.recentCommits.length
     ? handoff.git.recentCommits.map((subject) => `- ${subject}`).join('\n')
     : '- (no commits found)';
+  const provenanceLine = formatProvenance(handoff.provenance);
 
   return [
     `# ${handoff.repo} 交接：${handoff.goal}`,
@@ -212,6 +276,7 @@ function markdown(handoff: Handoff): string {
     `- 分支：${handoff.git.branch}`,
     `- HEAD：${handoff.git.head}`,
     `- 工作树：${status}`,
+    ...(provenanceLine ? [provenanceLine] : []),
     '- `git status --short`：',
     block(handoff.git.statusShort.join('\n'), '(clean)'),
     '- `git diff --stat`：',
@@ -343,11 +408,13 @@ function main(): void {
   const handoff = makeHandoff(options, facts);
 
   if (options.vault) {
+    const rendered = markdown(handoff);
+    assertNoSecrets(rendered);
     const { vault: vaultDir, projectKey } = resolveVaultAndProjectKey(facts.root, options.vaultDir);
     const rawName = options.ticket !== null && options.ticket.trim().length > 0 ? options.ticket.trim() : facts.branch;
     const fileName = `${sanitizeSlug(rawName, 'handoff', 80)}.md`;
     const output = join(vaultDir, 'projects', projectKey, 'handoffs', fileName);
-    writeOutput(output, markdown(handoff));
+    writeOutput(output, rendered);
     if (options.json) {
       process.stdout.write(`${JSON.stringify({ path: output, projectKey, vault: vaultDir, handoff }, null, 2)}\n`);
     } else {
@@ -359,6 +426,7 @@ function main(): void {
   const content = options.json ? `${JSON.stringify(handoff, null, 2)}\n` : markdown(handoff);
 
   if (options.out) {
+    assertNoSecrets(content);
     const output = resolve(options.out);
     writeOutput(output, content);
     process.stdout.write(`Wrote ${output}\n`);
@@ -368,8 +436,20 @@ function main(): void {
   process.stdout.write(content);
 }
 
-try {
-  main();
-} catch (error) {
-  fail(error instanceof Error ? error.message : String(error));
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(entry) === resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectExecution()) {
+  try {
+    main();
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+  }
 }

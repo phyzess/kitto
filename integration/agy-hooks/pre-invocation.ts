@@ -8,6 +8,8 @@ export interface PreInvocationInput {
   conversationId?: unknown;
   transcriptPath?: unknown;
   invocationNum?: unknown;
+  cwd?: unknown;
+  workspacePaths?: unknown;
 }
 
 export interface PreInvocationResult {
@@ -16,6 +18,7 @@ export interface PreInvocationResult {
 
 export interface PreInvocationOptions {
   statePath?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 interface WarnedState {
@@ -23,11 +26,61 @@ interface WarnedState {
   warned: string[];
 }
 
-const CONTEXT_REDLINE_TOKENS = 200_000;
+const DEFAULT_CONTEXT_REDLINE_TOKENS = 200_000;
 const CHUNK_BYTES = 64 * 1024;
 const MAX_SCAN_BYTES = 4 * 1024 * 1024;
 const MAX_WARNED_IDS = 200;
 const MARKER = '[kitto:context-budget-200k]';
+const HANDOFF_CMD_BASE = '~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/handoff.ts';
+
+function resolveRedlineTokens(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.KITTO_CONTEXT_REDLINE_TOKENS;
+  if (typeof raw !== 'string') return DEFAULT_CONTEXT_REDLINE_TOKENS;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return DEFAULT_CONTEXT_REDLINE_TOKENS;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_CONTEXT_REDLINE_TOKENS;
+}
+
+function formatTokenThreshold(tokens: number): string {
+  if (tokens >= 1_000) {
+    if (tokens % 1_000 === 0) return `${tokens / 1_000}K`;
+    if (tokens % 100 === 0) return `${(tokens / 1_000).toFixed(1)}K`;
+  }
+  return `${tokens}`;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function sanitizeCwd(candidate: string): string | null {
+  const trimmed = candidate.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Extract the agent's workspace path from the documented agy PreInvocation hook
+ * stdin payload (`cwd`, falling back to the first valid `workspacePaths` entry).
+ * Real agy `transcript.jsonl` rows do not contain `cwd` or `Active Workspaces:`
+ * entries; when neither payload field is present, callers safely fall back to
+ * `handoff.ts --vault` without `--dir`.
+ */
+function resolveWorkspaceCwd(payload: PreInvocationInput): string | null {
+  if (typeof payload.cwd === 'string') {
+    const cwd = sanitizeCwd(payload.cwd);
+    if (cwd) return cwd;
+  }
+  if (Array.isArray(payload.workspacePaths)) {
+    for (const candidate of payload.workspacePaths) {
+      if (typeof candidate !== 'string') continue;
+      const cwd = sanitizeCwd(candidate);
+      if (cwd) return cwd;
+    }
+  }
+  return null;
+}
 
 function defaultStatePath(): string {
   return join(kittoHome(), 'agy-hooks-state.json');
@@ -117,17 +170,21 @@ export function evaluatePreInvocation(payload: PreInvocationInput, options: PreI
   const warned = loadWarnedIds(statePath);
   if (warned.includes(dedupeKey)) return {};
 
+  const redlineTokens = resolveRedlineTokens(options.env);
   const promptTokens = findLastPlannerTokens(transcriptPath);
-  if (promptTokens === null || promptTokens < CONTEXT_REDLINE_TOKENS) return {};
+  if (promptTokens === null || promptTokens < redlineTokens) return {};
 
   warned.push(dedupeKey);
   saveWarnedIds(statePath, warned);
   const approxK = Math.round(promptTokens / 1_000);
+  const redlineLabel = formatTokenThreshold(redlineTokens);
+  const workspaceCwd = resolveWorkspaceCwd(payload);
+  const handoffCmd = workspaceCwd ? `${HANDOFF_CMD_BASE} --dir ${shellQuote(workspaceCwd)} --vault` : `${HANDOFF_CMD_BASE} --vault`;
   return {
     injectSteps: [
       {
         systemMessage: {
-          systemMessage: `${MARKER} Prompt context reached ~${approxK}K tokens (200K redline). Wrap up the current step, write a handoff via context-budget/scripts/handoff.ts, and recommend /compact or a fresh session.`,
+          systemMessage: `${MARKER} Prompt context reached ~${approxK}K tokens (${redlineLabel} soft redline). Wrap up the current step, write a handoff via \`${handoffCmd}\`, and recommend /compact or a fresh session.`,
         },
       },
     ],
