@@ -1,9 +1,11 @@
 import { join } from 'node:path';
+import { applyClaudeHooks, buildClaudeHooksPlan, removeClaudeHooks } from '../claude-hooks.ts';
 import { applyClaudeMcp, buildClaudeMcpPlan, removeClaudeMcp } from '../claude-mcp.ts';
 import { atomicJson } from '../fs-atomic.ts';
 import { kittoHome } from '../kitto-home.ts';
 import { hostAction, noteAction } from './action.ts';
 import { nativeCli } from './native-cli.ts';
+import type { ClaudeHooksPlan } from '../claude-hooks.ts';
 import type { ClaudeMcpPlan } from '../claude-mcp.ts';
 import type { PreviewOptions } from './action.ts';
 import type { HostAdapter, HostReport, State } from '../../types/kitto.d.ts';
@@ -11,8 +13,11 @@ import type { HostAdapter, HostReport, State } from '../../types/kitto.d.ts';
 export interface ClaudeAdapterDeps {
   home?: string;
   mcpPlan?: ClaudeMcpPlan;
+  hooksPlan?: ClaudeHooksPlan;
   syncMcp?: typeof applyClaudeMcp;
   removeMcp?: typeof removeClaudeMcp;
+  syncHooks?: typeof applyClaudeHooks;
+  removeHooks?: typeof removeClaudeHooks;
   inspect?: () => HostReport;
 }
 
@@ -21,10 +26,14 @@ const quiet = { log: () => {}, warn: () => {} };
 export function createClaudeAdapter({
   home = kittoHome(),
   mcpPlan = undefined,
+  hooksPlan = undefined,
   syncMcp = applyClaudeMcp,
   removeMcp = removeClaudeMcp,
+  syncHooks = applyClaudeHooks,
+  removeHooks = removeClaudeHooks,
   inspect = undefined,
 }: ClaudeAdapterDeps = {}): HostAdapter {
+  const runtime = join(home, 'runtime');
   const statePath = join(home, 'state.json');
   const cli = nativeCli('claude');
   return {
@@ -37,19 +46,42 @@ export function createClaudeAdapter({
           await syncMcp(state, { plan: mcpPlan, save: () => atomicJson(statePath, state) });
         },
       }),
+      hostAction('claude', 'sync-hooks', 'sync Kitto guard hooks into Claude Code settings.json', {
+        phase: 'post-skills',
+        apply: async () => {
+          await syncHooks(state, { runtime, plan: hooksPlan, save: () => atomicJson(statePath, state) });
+        },
+      }),
     ],
     planConnect: () => [
-      noteAction('claude', 'Claude Code (claude): global rules, shared skills, and MCP deployed; no extra native registration required.'),
+      noteAction(
+        'claude',
+        'Claude Code (claude): global rules, shared skills, MCP and guard hooks deployed; no extra native registration required.',
+      ),
     ],
     planDetach: (state: State) => {
-      let cachedRemovePlan: Promise<ClaudeMcpPlan> | undefined;
-      const sharedRemovePlan = () => (cachedRemovePlan ??= buildClaudeMcpPlan(state, []));
+      let cachedRemoveMcpPlan: Promise<ClaudeMcpPlan> | undefined;
+      const sharedRemoveMcpPlan = () => (cachedRemoveMcpPlan ??= buildClaudeMcpPlan(state, []));
       const mcp =
         (apply: boolean) =>
         async ({ announce = true }: PreviewOptions = {}) => {
-          const plan = await sharedRemovePlan();
+          const plan = await sharedRemoveMcpPlan();
           return removeMcp(state, {
             apply,
+            plan,
+            save: () => atomicJson(statePath, state),
+            ...(announce ? {} : quiet),
+          });
+        };
+      let cachedRemoveHooksPlan: Promise<ClaudeHooksPlan> | undefined;
+      const sharedRemoveHooksPlan = () => (cachedRemoveHooksPlan ??= buildClaudeHooksPlan(state, { runtime, remove: true }));
+      const hooks =
+        (apply: boolean) =>
+        async ({ announce = true }: PreviewOptions = {}) => {
+          const plan = await sharedRemoveHooksPlan();
+          return removeHooks(state, {
+            apply,
+            runtime,
             plan,
             save: () => atomicJson(statePath, state),
             ...(announce ? {} : quiet),
@@ -61,9 +93,14 @@ export function createClaudeAdapter({
           preview: mcp(false),
           apply: mcp(true),
         }),
+        hostAction('claude', 'detach-hooks', 'remove Kitto-owned guard hooks from Claude Code settings.json', {
+          phase: 'detach',
+          preview: hooks(false),
+          apply: hooks(true),
+        }),
         noteAction(
           'claude',
-          'Claude Code (claude): no native plugin registration to detach; managed rules, skills, and MCP handled by Kitto.',
+          'Claude Code (claude): no native plugin registration to detach; managed rules, skills, MCP and hooks handled by Kitto.',
         ),
       ];
     },

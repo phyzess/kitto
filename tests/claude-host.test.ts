@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'vitest';
@@ -20,12 +21,12 @@ test('claude addendum documents CLAUDE.md, skills, MCP, and cross-family review 
   assert.match(addendum, /严禁同家族自审/);
 });
 
-test('createClaudeAdapter exposes MCP sync, connect note, and detach actions', () => {
+test('createClaudeAdapter exposes MCP and hook sync, connect note, and detach actions', () => {
   const adapter = createClaudeAdapter();
   assert.equal(adapter.name, 'claude');
-  assert.equal(adapter.plan({ schema: 2, source: '', agents: ['claude'] }).length, 1);
+  assert.equal(adapter.plan({ schema: 2, source: '', agents: ['claude'] }).length, 2);
   assert.equal(adapter.planConnect({ schema: 2, source: '', agents: ['claude'] }).length, 1);
-  assert.equal((adapter.planDetach({ schema: 2, source: '', agents: ['claude'] }) as unknown[]).length, 2);
+  assert.equal((adapter.planDetach({ schema: 2, source: '', agents: ['claude'] }) as unknown[]).length, 3);
 });
 
 test('kitto setup, sync, hosts, and remove manage claude rules, skills, and MCP while preserving local content', (t) => {
@@ -41,16 +42,19 @@ test('kitto setup, sync, hosts, and remove manage claude rules, skills, and MCP 
   writeFileSync(join(claudeHome, 'skills/plannotator/SKILL.md'), '---\nname: plannotator\ndescription: local\n---\n');
   const target = join(claudeHome, 'CLAUDE.md');
   const mcpTarget = join(claudeHome, '.claude.json');
+  const settingsTarget = join(claudeHome, 'settings.json');
   writeFileSync(target, 'Local claude note\n');
   writeFileSync(
     mcpTarget,
     JSON.stringify({ userID: 'keep-me', mcpServers: { tolaria: { type: 'stdio', command: 'node', args: ['index.js'] } } }, null, 2),
   );
+  writeFileSync(settingsTarget, JSON.stringify({ theme: 'dark', hooks: { SessionStart: [] } }, null, 2));
   commitAll(f, 'claude fixture');
 
   good(f.cli('setup', '--agents', 'claude', '--source', f.source, '--dry-run'));
   assert.equal(readFileSync(target, 'utf8'), 'Local claude note\n');
   assert.equal(existsSync(join(claudeHome, 'skills/example/SKILL.md')), false);
+  assert.deepEqual(readJson(settingsTarget), { theme: 'dark', hooks: { SessionStart: [] } });
 
   good(f.cli('setup', '--agents', 'claude', '--source', f.source));
   const deployed = readFileSync(target, 'utf8');
@@ -67,6 +71,17 @@ test('kitto setup, sync, hosts, and remove manage claude rules, skills, and MCP 
   assert.equal(deployedMcp.userID, 'keep-me');
   assert.deepEqual(deployedMcp.mcpServers.tolaria, { type: 'stdio', command: 'node', args: ['index.js'] });
   assert.deepEqual(deployedMcp.mcpServers.codegraph, { type: 'stdio', command: 'codegraph', args: ['serve', '--mcp'] });
+  const deployedSettings = readJson(settingsTarget);
+  assert.equal(deployedSettings.theme, 'dark');
+  assert.match(JSON.stringify(deployedSettings.hooks.PreToolUse), /integration\/claude-hooks\/pre-tool-use\.mjs/);
+  const expectedPreTool = join(requireEnv(f.env, 'KITTO_HOME'), 'runtime', 'integration/claude-hooks/pre-tool-use.mjs');
+  assert.equal(existsSync(expectedPreTool), true);
+  const hookRun = spawnSync(process.execPath, [expectedPreTool], {
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git reset --hard HEAD~1' } }),
+    encoding: 'utf8',
+  });
+  assert.equal(hookRun.status, 0, hookRun.stderr);
+  assert.equal(JSON.parse(hookRun.stdout).hookSpecificOutput.permissionDecision, 'ask');
 
   const commonPath = join(f.source, 'config/instructions/common.md');
   writeFileSync(commonPath, readFileSync(commonPath, 'utf8').replace('shared-marker', 'shared-marker-v2'));
@@ -92,6 +107,7 @@ test('kitto setup, sync, hosts, and remove manage claude rules, skills, and MCP 
   assert.equal(mcpAfterRemove.userID, 'keep-me');
   assert.deepEqual(mcpAfterRemove.mcpServers.tolaria, { type: 'stdio', command: 'node', args: ['index.js'] });
   assert.equal(mcpAfterRemove.mcpServers.codegraph, undefined);
+  assert.deepEqual(readJson(settingsTarget), { theme: 'dark', hooks: { SessionStart: [] } });
   assert.equal(existsSync(join(claudeHome, 'skills/plannotator/SKILL.md')), true);
 });
 
