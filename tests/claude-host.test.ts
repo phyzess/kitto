@@ -149,3 +149,42 @@ test('kitto setup rejects missing claude CLI as a native host', (t) => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /claude is missing\. Install it natively/);
 });
+
+test('kitto route resolve accepts --host claude and filters to anthropic routes', (t) => {
+  const f = fixture(t);
+  const probePath = join(f.temp, 'probe.json');
+  writeFileSync(
+    probePath,
+    JSON.stringify({
+      schema: 1,
+      observedAt: '2026-12-15T00:00:00.000Z',
+      networkUsed: false,
+      pricingWindows: {},
+      pools: {
+        anthropic: {
+          pool: 'anthropic',
+          upstream: 'anthropic',
+          probeMode: 'active-api',
+          health: {
+            pool: 'anthropic',
+            upstream: 'anthropic',
+            observedAt: '2026-12-15T00:00:00.000Z',
+            source: 'probe',
+            status: 'healthy',
+            available: true,
+            tight: false,
+            needsReprobe: false,
+            reason: 'claude-auth-valid',
+          },
+        },
+      },
+    }),
+  );
+  const resolved = f.cli('route', 'resolve', '--role', 'implement', '--tier', 'T1', '--host', 'claude', '--probe', probePath, '--json');
+  assert.equal(resolved.status, 0, resolved.stderr);
+  const payload = JSON.parse(resolved.stdout);
+  assert.equal(payload.rows.length, 1);
+  assert.ok(payload.rows[0].fallbackChain.length > 0);
+  assert.ok(payload.rows[0].fallbackChain.every((entry: { provider: string }) => entry.provider === 'anthropic'));
+  if (payload.rows[0].route) assert.equal(payload.rows[0].route.provider, 'anthropic');
+});

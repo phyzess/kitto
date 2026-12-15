@@ -52,7 +52,7 @@ export function routeQuestions(plan: { questions?: PlanQuestion[] } | null | und
 }
 
 const help = `Usage: kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]
-       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh|agy [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]
+       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh|agy|claude [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]
        kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--now ISO] [--no-cache] [--json]
        kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--model ID] [--window WINDOW] [--resets-at ISO] [--reason TEXT] [--now ISO]
        kitto route clear-pool --pool POOL --upstream UPSTREAM [--model ID] [--reason TEXT] [--now ISO]
@@ -62,7 +62,7 @@ const failureUsage =
   'Usage: kitto route report-failure --pool POOL --upstream UPSTREAM --kind quota|rate_limit|outage|auth [--model ID] [--window WINDOW] [--resets-at ISO] [--reason TEXT] [--now ISO]';
 const clearUsage = 'Usage: kitto route clear-pool --pool POOL --upstream UPSTREAM [--model ID] [--reason TEXT] [--now ISO]';
 const resolveUsage =
-  'Usage: kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]\n       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh|agy [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]';
+  'Usage: kitto route resolve --input FILE [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe]\n       kitto route resolve --role ROLE --tier T0|T1|T2 --host pi|codex|dsh|agy|claude [--exclude-family FAMILY] [--probe FILE] [--policy balanced|cost-first|quality-first] [--now ISO] [--no-auto-probe] [--json]';
 const policies: readonly RoutingPolicyMode[] = ['balanced', 'cost-first', 'quality-first'];
 const failureKinds: readonly FailureKind[] = ['quota', 'rate_limit', 'outage', 'auth'];
 const quotaWindows: readonly QuotaWindowKind[] = ['5h', 'rolling', 'weekly', 'monthly', 'balance', 'unknown'];
@@ -216,6 +216,7 @@ function catalogResolveRoutes(host: HostName): HostRoute[] {
     const model = identity.slice(separator + 1);
     if (!isSupportedUpstream(provider)) return [];
     if (host === 'agy' && provider !== 'antigravity') return [];
+    if (host === 'claude' && provider !== 'anthropic') return [];
     const canonical = CANONICAL_MODELS.get(canonicalId);
     if (!canonical) return [];
     const billing =
@@ -267,7 +268,7 @@ function shortcutResolveInput(role: string, tier: string, host: string, excludeF
     autoFailover: true,
     host: {
       kind: hostKind,
-      surface: hostKind === 'dsh' ? 'teams' : hostKind === 'agy' ? 'headless' : 'subagent',
+      surface: hostKind === 'dsh' ? 'teams' : hostKind === 'agy' || hostKind === 'claude' ? 'headless' : 'subagent',
       session: 'kitto-route-cli',
       observedAt: new Date(now).toISOString(),
       routes: catalogResolveRoutes(hostKind),

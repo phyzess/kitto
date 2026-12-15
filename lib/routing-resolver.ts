@@ -153,6 +153,7 @@ const SURFACES: Record<string, Set<string>> = {
   pi: new Set(['current', 'subagent']),
   codex: new Set(['current', 'subagent']),
   agy: new Set(['current', 'subagent', 'workflow', 'swarm', 'headless']),
+  claude: new Set(['current', 'subagent', 'headless']),
 };
 const DATA = new Set(['public', 'personal', 'internal', 'restricted']);
 const BILLING = new Set(['subscription', 'go-included', 'metered']);
