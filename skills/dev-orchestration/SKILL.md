@@ -7,7 +7,7 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 
 开发任务的执行形态由**结构、风险面、歧义**决定，不由行数决定。先把任务归到 T0/T1/T2，再分配角色和模型。
 
-- Headless worker 委派统一用 `~/.agents/bin/kitto-node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host <pi|codex|agy> -C <dir> ...`（`--json` 输出结构化结果；退出码 `0` 成功、`1` 失败/超时/信号、`2` 用法错误、`64` 未知参数）。
+- Headless worker 委派统一用 `~/.agents/bin/kitto-node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host <pi|codex|agy|claude> -C <dir> ...`（`--json` 输出结构化结果；退出码 `0` 成功、`1` 失败/超时/信号、`2` 用法错误、`64` 未知参数）。
 
 ## 0. 开工声明（硬门禁）
 

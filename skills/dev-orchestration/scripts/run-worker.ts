@@ -4,7 +4,7 @@ import { accessSync, constants, existsSync, fstatSync, readFileSync, statSync } 
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 
-type Host = 'pi' | 'codex' | 'agy';
+type Host = 'pi' | 'codex' | 'agy' | 'claude';
 type Mode = 'read-only' | 'write';
 type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 type ParsedOptions = {
@@ -38,6 +38,22 @@ type AgyDocument = {
   usage?: AgyUsage;
 };
 
+type ClaudeUsage = {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+};
+
+type ClaudeDocument = {
+  type?: string;
+  subtype?: string;
+  is_error?: boolean;
+  result?: unknown;
+  structured_output?: unknown;
+  session_id?: string;
+  usage?: ClaudeUsage;
+};
+
 type WorkerReport = {
   host: Host;
   status: 'success' | 'failed' | 'timeout' | 'signal' | 'error';
@@ -63,6 +79,9 @@ const AGY_SCRUBBED_ENV = [
   'GOOGLE_APPLICATION_CREDENTIALS',
   'VERTEX_AI_API_KEY',
 ];
+const CLAUDE_SCRUBBED_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'];
+const CLAUDE_READ_TOOLS = 'Read,Glob,Grep';
+const CLAUDE_DENY_TOOLS = 'Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,Agent';
 const AGY_READ_RULES = [
   'read_file(*)',
   'command(ls)',
@@ -157,15 +176,15 @@ function withChildStderr(message: string, stderr: string): string {
   const excerpt = stderrExcerpt(stderr);
   return excerpt ? `${message}; child stderr: ${excerpt}` : message;
 }
-const USAGE = `Usage: run-worker.ts --host <pi|codex|agy> -C <dir> [--model <id>] [--effort <level>] [-r|--resume <id>] [--json-schema <file|json>] [--allow-slash-commands] [--mode <read-only|write>] [--timeout <dur>] [--prompt-file <path>] [--json] [--] [PROMPT]
+const USAGE = `Usage: run-worker.ts --host <pi|codex|agy|claude> -C <dir> [--model <id>] [--effort <level>] [-r|--resume <id>] [--json-schema <file|json>] [--allow-slash-commands] [--mode <read-only|write>] [--timeout <dur>] [--prompt-file <path>] [--json] [--] [PROMPT]
 
-  --host                  worker host: pi, codex, or agy
+  --host                  worker host: pi, codex, agy, or claude
   -C                      worker working directory
   --model                 model id and metadata label
-  --effort                agy reasoning effort: low|medium|high|xhigh|max
-  -r, --resume            agy conversation id to continue
-  --json-schema           agy structured output schema file or inline JSON
-  --allow-slash-commands  agy opt-in: allow slash command expansion in print mode
+  --effort                agy/claude reasoning effort: low|medium|high|xhigh|max
+  -r, --resume            agy/claude conversation or session id to continue
+  --json-schema           agy/claude structured output schema file or inline JSON
+  --allow-slash-commands  agy/claude opt-in: allow slash command expansion in print mode
   --mode                  read-only (default) or write
   --timeout               integer duration: ms, s, m or h; bare numbers are seconds (default 5m)
   --prompt-file           read the prompt from a file
@@ -277,8 +296,9 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     promptArgs.push(arg);
   }
 
-  if (hostValue === undefined) fail('missing --host <pi|codex|agy>');
-  if (hostValue !== 'pi' && hostValue !== 'codex' && hostValue !== 'agy') fail(`--host must be pi, codex, or agy, got ${hostValue}`);
+  if (hostValue === undefined) fail('missing --host <pi|codex|agy|claude>');
+  if (hostValue !== 'pi' && hostValue !== 'codex' && hostValue !== 'agy' && hostValue !== 'claude')
+    fail(`--host must be pi, codex, agy, or claude, got ${hostValue}`);
   if (dirValue === undefined) fail('missing -C <dir>');
   const workdir = resolve(dirValue);
   try {
@@ -292,8 +312,12 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     if (!(EFFORTS as readonly string[]).includes(effortValue)) fail(`--effort must be low|medium|high|xhigh|max, got ${effortValue}`);
     effort = effortValue as Effort;
   }
-  if (hostValue !== 'agy' && (effort !== undefined || resume !== undefined || jsonSchema !== undefined || allowSlashCommands)) {
-    fail('--effort, --resume, --json-schema, and --allow-slash-commands are only supported with --host agy');
+  if (
+    hostValue !== 'agy' &&
+    hostValue !== 'claude' &&
+    (effort !== undefined || resume !== undefined || jsonSchema !== undefined || allowSlashCommands)
+  ) {
+    fail('--effort, --resume, --json-schema, and --allow-slash-commands are only supported with --host agy or claude');
   }
   if (jsonSchema !== undefined && !jsonSchema.trimStart().startsWith('{')) {
     const resolvedSchema = resolve(jsonSchema);
@@ -358,7 +382,7 @@ function isExecutableFile(path: string): boolean {
 
 function resolveBinary(host: Host): string {
   const name = host;
-  const envKey = host === 'pi' ? 'PI_BIN' : host === 'codex' ? 'CODEX_BIN' : 'AGY_BIN';
+  const envKey = host === 'pi' ? 'PI_BIN' : host === 'codex' ? 'CODEX_BIN' : host === 'agy' ? 'AGY_BIN' : 'CLAUDE_BIN';
   const override = process.env[envKey];
   if (override) return override.includes('/') || override.includes('\\') ? resolve(override) : override;
   for (const directory of process.env.PATH?.split(delimiter) ?? []) {
@@ -366,15 +390,22 @@ function resolveBinary(host: Host): string {
     const candidate = resolve(directory, name);
     if (isExecutableFile(candidate)) return candidate;
   }
-  const fallbacks = [join(homedir(), '.local', 'bin', name), ...(host === 'agy' ? ['/usr/local/bin/agy'] : [])];
+  const fallbacks = [join(homedir(), '.local', 'bin', name), ...(host === 'agy' || host === 'claude' ? [`/usr/local/bin/${name}`] : [])];
   return fallbacks.find(isExecutableFile) ?? fallbacks[0];
 }
 
 function workerEnv(host: Host): NodeJS.ProcessEnv {
-  if (host !== 'agy') return process.env;
-  const env = { ...process.env };
-  for (const key of AGY_SCRUBBED_ENV) delete env[key];
-  return env;
+  if (host === 'agy') {
+    const env = { ...process.env };
+    for (const key of AGY_SCRUBBED_ENV) delete env[key];
+    return env;
+  }
+  if (host === 'claude') {
+    const env = { ...process.env };
+    for (const key of CLAUDE_SCRUBBED_ENV) delete env[key];
+    return env;
+  }
+  return process.env;
 }
 
 function workerArgs(options: ParsedOptions, prompt: string): { args: string[]; input?: string } {
@@ -402,6 +433,34 @@ function workerArgs(options: ParsedOptions, prompt: string): { args: string[]; i
     if (options.jsonSchema) args.push('--json-schema', options.jsonSchema);
     return { args };
   }
+  if (options.host === 'claude') {
+    const args = ['-p', '--output-format', 'json'];
+    if (options.model) args.push('--model', options.model);
+    if (options.effort) args.push('--effort', options.effort);
+    if (options.resume) args.push('--resume', options.resume);
+    if (!options.allowSlashCommands) args.push('--disable-slash-commands');
+    if (options.mode === 'read-only') {
+      args.push(
+        '--permission-mode',
+        'dontAsk',
+        '--tools',
+        CLAUDE_READ_TOOLS,
+        '--allowedTools',
+        CLAUDE_READ_TOOLS,
+        '--disallowedTools',
+        CLAUDE_DENY_TOOLS,
+      );
+    } else {
+      args.push('--permission-mode', 'acceptEdits');
+    }
+    if (options.jsonSchema) {
+      const schemaText = options.jsonSchema.trimStart().startsWith('{')
+        ? options.jsonSchema
+        : readFileSync(options.jsonSchema, 'utf8').trim();
+      args.push('--json-schema', schemaText);
+    }
+    return { args, input: prompt };
+  }
   const args = ['exec', '-C', options.workdir];
   if (options.model) args.push('-m', options.model);
   args.push('-s', options.mode === 'read-only' ? 'read-only' : 'workspace-write', '--ephemeral', '-');
@@ -411,14 +470,14 @@ function workerArgs(options: ParsedOptions, prompt: string): { args: string[]; i
   };
 }
 
-function parseAgyJson(output: string): AgyDocument | undefined {
+function parseJsonDocument<T>(output: string): T | undefined {
   try {
-    return JSON.parse(output) as AgyDocument;
+    return JSON.parse(output) as T;
   } catch {
     const lines = output.split('\n').filter((line) => line.trim());
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       try {
-        return JSON.parse(lines[index]) as AgyDocument;
+        return JSON.parse(lines[index]) as T;
       } catch {
         continue;
       }
@@ -477,7 +536,7 @@ function runWorker(options: ParsedOptions, prompt: string): number {
   } else if (result?.status === 0) {
     const rawStdout = text(result?.stdout);
     if (options.host === 'agy') {
-      const doc = parseAgyJson(rawStdout);
+      const doc = parseJsonDocument<AgyDocument>(rawStdout);
       if (!doc) {
         status = 'failed';
         errorMessage = withChildStderr('agy returned no JSON', childStderr);
@@ -494,6 +553,44 @@ function runWorker(options: ParsedOptions, prompt: string): number {
         if (docStatus !== 'SUCCESS') {
           status = 'failed';
           errorMessage = withChildStderr(`agy status ${docStatus}`, childStderr);
+        } else if (!formatted.trim()) {
+          status = 'failed';
+          errorMessage = withChildStderr('worker exited 0 with empty output', childStderr);
+        } else {
+          status = 'success';
+          answer = formatted;
+        }
+      }
+    } else if (options.host === 'claude') {
+      const parsed = parseJsonDocument<ClaudeDocument | ClaudeDocument[]>(rawStdout);
+      const doc = Array.isArray(parsed)
+        ? [...parsed].reverse().find((entry) => entry && typeof entry === 'object' && entry.type === 'result')
+        : parsed;
+      if (!doc || typeof doc !== 'object') {
+        status = 'failed';
+        errorMessage = withChildStderr('claude returned no JSON', childStderr);
+      } else {
+        conversationId = typeof doc.session_id === 'string' && doc.session_id ? doc.session_id : undefined;
+        if (doc.usage) {
+          usage = {
+            ...(typeof doc.usage.input_tokens === 'number' ? { input_tokens: doc.usage.input_tokens } : {}),
+            ...(typeof doc.usage.output_tokens === 'number' ? { output_tokens: doc.usage.output_tokens } : {}),
+            ...(typeof doc.usage.cache_read_input_tokens === 'number' ? { cache_read_tokens: doc.usage.cache_read_input_tokens } : {}),
+          };
+        }
+        const formatted =
+          typeof doc.result === 'string' && doc.result.trim()
+            ? doc.result
+            : doc.structured_output !== undefined && doc.structured_output !== null
+              ? `${JSON.stringify(doc.structured_output)}\n`
+              : typeof doc.result === 'string'
+                ? doc.result
+                : doc.result !== undefined && doc.result !== null
+                  ? `${JSON.stringify(doc.result)}\n`
+                  : '';
+        if (doc.is_error === true || (typeof doc.subtype === 'string' && doc.subtype.startsWith('error'))) {
+          status = 'failed';
+          errorMessage = withChildStderr(`claude error ${doc.subtype ?? 'unknown'}: ${formatted.trim() || 'no details'}`, childStderr);
         } else if (!formatted.trim()) {
           status = 'failed';
           errorMessage = withChildStderr('worker exited 0 with empty output', childStderr);
