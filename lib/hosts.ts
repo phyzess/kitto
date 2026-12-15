@@ -187,8 +187,13 @@ function pinWarning(row: HostRow) {
 
 function printRow(row: HostRow) {
   if (row.appManaged) {
-    console.log(`  ${row.name}: app-managed by DeepSeek Harness Desktop; Kitto baseline ${row.baseline}; Kitto never upgrades its CLI`);
-    console.log('      upgrade through DeepSeek Harness Desktop');
+    if (hosts[row.name].installer === 'native') {
+      console.log(`  ${row.name}: natively managed; Kitto baseline ${row.baseline}; Kitto never upgrades its CLI`);
+      console.log(`      upgrade with its native updater (${row.package})`);
+    } else {
+      console.log(`  ${row.name}: app-managed by DeepSeek Harness Desktop; Kitto baseline ${row.baseline}; Kitto never upgrades its CLI`);
+      console.log('      upgrade through DeepSeek Harness Desktop');
+    }
     return;
   }
   const target = row.target === row.baseline ? row.target : `${row.target} (explicit pin; Kitto baseline ${row.baseline})`;

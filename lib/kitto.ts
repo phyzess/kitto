@@ -107,7 +107,7 @@ export function parseOptions(args: string[]): KittoOptions {
   }
   if (options.agents) {
     options.agents = [...new Set(options.agents.split(','))];
-    if (options.agents.some((name: string) => !isHostName(name))) throw new Error('Agents must be pi,codex,dsh,agy.');
+    if (options.agents.some((name: string) => !isHostName(name))) throw new Error(`Agents must be ${HOST_NAMES.join(',')}.`);
   }
   if (options['include-private'] && options['no-include-private'])
     throw new Error('Choose either --include-private or --no-include-private.');
@@ -120,7 +120,7 @@ export function parseOptions(args: string[]): KittoOptions {
 async function validateSource({ source, agents }: Pick<State, 'source' | 'agents'>): Promise<void> {
   if (git(source, ['rev-parse', '--show-toplevel']) !== (await realpath(source)))
     throw new Error('Source must be the root of a Git checkout.');
-  if (agents.includes(HOST_SPECS.codex.name) || agents.includes(HOST_SPECS.agy.name)) {
+  if (agents.includes(HOST_SPECS.codex.name) || agents.includes(HOST_SPECS.agy.name) || agents.includes(HOST_SPECS.claude.name)) {
     try {
       await codexMcpSource(source);
     } catch (error) {
@@ -669,7 +669,8 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
   const baseline = await readState();
   const old: Partial<State> = baseline ? await loadKittoState(home, { dryRun: true }) : {};
   const agents = options.agents ? [...new Set([...(old.agents || []), ...options.agents])] : old.agents || HOST_NAMES.filter(availableHost);
-  if (!agents.length) throw new Error('No agent detected. Select --agents pi,codex,dsh,agy; add --install-agents to install missing CLIs.');
+  if (!agents.length)
+    throw new Error(`No agent detected. Select --agents ${HOST_NAMES.join(',')}; add --install-agents to install missing CLIs.`);
   const dshProfile = validateDshProfile(options['dsh-profile'] ?? old.dshProfile ?? 'web');
   if (options['dsh-profile'] && !agents.includes(HOST_SPECS.dsh.name)) throw new Error('--dsh-profile requires DSH.');
   const installPnpm = agents.includes(HOST_SPECS.dsh.name) && !isDesktopProfile(dshProfile) && !available('pnpm');
@@ -765,6 +766,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     codexHome: old.codexHome || resolve(process.env.CODEX_HOME || join(homedir(), '.codex')),
     dshHome: old.dshHome || resolve(process.env.DSH_HOME || join(homedir(), '.dsh')),
     agyHome: old.agyHome || resolve(process.env.AGY_HOME || join(homedir(), '.gemini/config')),
+    claudeHome: old.claudeHome || resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')),
     version: (await json(join(packageRoot, 'package.json'))).version,
   };
   if (options.serviceSetup === true) {

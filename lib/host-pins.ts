@@ -12,6 +12,7 @@ export const hosts: Record<HostName, HostPin> = {
   codex: { package: '@openai/codex', version: '0.170.0' },
   dsh: { package: '@deepseek-ai/dsh', version: '0.2.2-rc.2', node: '24.9.0' },
   agy: { package: 'agy', version: '1.5.22', installer: 'native' },
+  claude: { package: 'claude', version: '2.1.347', installer: 'native' },
 };
 export const routingHostVersion = '0.2.2-rc.5';
 export const pnpmVersion = '12.21.0';

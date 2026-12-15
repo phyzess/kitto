@@ -13,7 +13,7 @@ const state: State = {
 };
 
 test('HOST_NAMES follows host pins and every registered host has an adapter', () => {
-  assert.deepEqual(HOST_NAMES, ['pi', 'codex', 'dsh', 'agy']);
+  assert.deepEqual(HOST_NAMES, ['pi', 'codex', 'dsh', 'agy', 'claude']);
   assert.deepEqual(HOST_NAMES, Object.keys(hosts));
   for (const name of HOST_NAMES) assert.equal(adapterFor(state, name).name, name);
 });
@@ -32,6 +32,6 @@ test('HOST_SPECS covers every registered host', () => {
     assert.equal(spec.homeKey, `${name}Home`);
     assert.ok(spec.configDir.startsWith('config/'));
     assert.equal(spec.skillFallbackDir, 'skills');
-    assert.equal(spec.instructionsFile, 'AGENTS.md');
+    assert.equal(spec.instructionsFile, name === 'claude' ? 'CLAUDE.md' : 'AGENTS.md');
   }
 });
