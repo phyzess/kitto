@@ -1,0 +1,59 @@
+# Shared Git defaults managed by Kitto.
+# Machine-specific [user], signingkey, [credential], and [url] belong in ~/.gitconfig.
+
+[init]
+	defaultBranch = main
+
+[core]
+	excludesFile = ~/.gitignore_global
+	pager = delta
+	quotepath = false
+
+[interactive]
+	diffFilter = delta --color-only
+
+[delta]
+	navigate = true
+	line-numbers = true
+	hyperlinks = true
+
+[push]
+	autoSetupRemote = true
+
+[pull]
+	rebase = true
+
+[fetch]
+	prune = true
+	pruneTags = true
+
+[rebase]
+	autoStash = true
+	autoSquash = true
+
+[rerere]
+	enabled = true
+
+[diff]
+	algorithm = histogram
+	colorMoved = default
+	renames = copies
+
+[merge]
+	conflictStyle = zdiff3
+
+[column]
+	ui = auto
+
+[branch]
+	sort = -committerdate
+
+[alias]
+	st = status -sb
+	co = checkout
+	sw = switch
+	br = branch
+	ci = commit
+	lg = log --graph --pretty=format:'%C(auto)%h%d %s %C(dim)(%cr) <%an>%C(reset)' --abbrev-commit -n 20
+	last = log -1 HEAD --stat
+	unstage = restore --staged

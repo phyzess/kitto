@@ -1,0 +1,22 @@
+# Global gitignore managed by Kitto (macOS / Linux / Windows)
+
+# CodeGraph local index
+.codegraph/
+
+# Agent local session / memory artifacts
+.pi/
+**/.claude/settings.local.json
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+*~
+
+# IDE
+.idea/
+.fleet/
+*.iml
+
+# Logs
+*.log

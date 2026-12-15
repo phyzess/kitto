@@ -113,6 +113,7 @@ export interface State {
   agyHome?: string;
   agentsHome?: string;
   includePrivate?: boolean;
+  dotfiles?: boolean;
   ready?: boolean;
   detached?: boolean;
   removing?: boolean;

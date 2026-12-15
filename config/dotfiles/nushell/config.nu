@@ -1,0 +1,127 @@
+# config.nu — cross-platform Nushell configuration managed by Kitto (macOS / Linux / Windows)
+# Machine-specific / private overrides belong in autoload/99-local.nu (never synced).
+
+$env.config = ($env.config | default {} | merge {
+  show_banner: false
+  use_kitty_protocol: true
+  completions: {
+    case_sensitive: false
+    quick: true
+    partial: true
+  }
+  history: {
+    max_size: 20000
+    sync_on_enter: true
+    file_format: "sqlite"
+  }
+})
+
+# Core aliases
+alias nuconfig = config nu
+alias nuenvconfig = config env
+alias cls = clear
+alias v = vim
+alias lg = lazygit
+
+# Modern file listing (keep Nushell built-in `ls` for structured tables; use `ll`/`la`/`lt` for eza)
+def ll [...args: string] {
+  if (which eza | is-not-empty) {
+    ^eza -alh --icons=auto --git --group-directories-first ...$args
+  } else {
+    ls -la
+  }
+}
+
+def la [...args: string] {
+  if (which eza | is-not-empty) {
+    ^eza -a --icons=auto --group-directories-first ...$args
+  } else {
+    ls -a
+  }
+}
+
+def lt [...args: string] {
+  if (which eza | is-not-empty) {
+    ^eza --tree --level=2 --icons=auto --git-ignore ...$args
+  } else {
+    ls
+  }
+}
+
+def catf [...args: string] {
+  if (which bat | is-not-empty) {
+    ^bat --paging=never ...$args
+  } else {
+    open ...$args
+  }
+}
+
+# Package manager shortcuts
+alias ncls = npm run clean:all
+alias y = yarn
+alias yi = yarn install
+alias ys = yarn start
+alias yb = yarn build
+alias pp = pnpm
+alias ppi = pnpm install
+alias ppa = pnpm add
+alias ppr = pnpm remove
+alias pps = pnpm start
+alias ppt = pnpm test
+alias ppb = pnpm build
+alias ppe = pnpm exec
+alias nrs = nr start
+alias nrc = nr commits
+
+# Cross-platform clipboard helpers
+def clip-copy [] {
+  let content = $in
+  let os = $nu.os-info.name
+  if $os == "macos" {
+    $content | ^pbcopy
+  } else if $os == "windows" {
+    $content | ^clip.exe
+  } else if (which wl-copy | is-not-empty) {
+    $content | ^wl-copy
+  } else if (which xclip | is-not-empty) {
+    $content | ^xclip -selection clipboard
+  } else {
+    error make { msg: "No clipboard tool found (pbcopy / wl-copy / xclip / clip.exe)" }
+  }
+}
+
+def copyfile [file: path] {
+  if not ($file | path exists) {
+    error make { msg: $"File ($file) does not exist" }
+  }
+  open --raw $file | clip-copy
+  print $"Contents of ($file) copied to clipboard."
+}
+
+def copypath [file?: path = "."] {
+  let absolute_path = ($file | path expand)
+  $absolute_path | clip-copy
+  print $"($absolute_path) copied to clipboard."
+}
+
+# Yazi wrapper (cd on exit; uses --env to update PWD)
+def --env yy [...args: string] {
+  let tmp = (mktemp -t "yazi-cwd.XXXXXX")
+  ^yazi ...$args --cwd-file $tmp
+  let cwd = (open $tmp | str trim)
+  rm -fp $tmp
+  if $cwd != "" and $cwd != $env.PWD {
+    cd $cwd
+  }
+}
+
+# Regenerate cached tool integrations (run after upgrading starship/zoxide/atuin/mise)
+def kitto-nu-refresh [] {
+  let autoload_dir = ($nu.default-config-dir | path join "autoload")
+  mkdir $autoload_dir
+  if (which starship | is-not-empty) { ^starship init nu | save -f ($autoload_dir | path join "20-starship.nu") }
+  if (which zoxide | is-not-empty) { ^zoxide init nushell | save -f ($autoload_dir | path join "21-zoxide.nu") }
+  if (which atuin | is-not-empty) { ^atuin init nu --disable-up-arrow | save -f ($autoload_dir | path join "22-atuin.nu") }
+  if (which mise | is-not-empty) { ^mise activate nu | save -f ($autoload_dir | path join "23-mise.nu") }
+  print "Refreshed Nushell tool integrations. Restart nu to apply."
+}
