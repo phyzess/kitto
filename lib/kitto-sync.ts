@@ -15,6 +15,7 @@ import { git } from './process.ts';
 import { MANAGED_PACKAGES_FILE } from './state-schema.ts';
 import { stateHome } from './state-homes.ts';
 import { saveKittoState } from './state-io.ts';
+import { applyDotfiles, describeDotfilesPlan, planDotfiles, type DotfilesPlan } from './dotfiles-sync.ts';
 import { applyToolNode, describeToolNode, planToolNode } from './tool-node.ts';
 import type { InstructionPlan } from './host-config.ts';
 import type { AgyHooksPlan } from './agy-hooks.ts';
@@ -47,6 +48,7 @@ export interface ConfigurationPlan {
   agyMcp: AgyMcpPlan | undefined;
   agyHooks: AgyHooksPlan | undefined;
   toolNode: ToolNodePlan;
+  dotfiles: DotfilesPlan | undefined;
 }
 
 async function existingSkillAction(
@@ -131,11 +133,13 @@ export async function configurationPlan(state: State): Promise<ConfigurationPlan
     ? await planAgyHooks(state, { runtime: join(kittoHome(), 'runtime'), nodePath: toolNode.toolNode.path })
     : undefined;
   describeToolNode(toolNode);
-  return { groups, instructions, mcp, agyMcp, agyHooks, toolNode };
+  const dotfiles = state.dotfiles === true ? await planDotfiles(state) : undefined;
+  if (dotfiles) describeDotfilesPlan(dotfiles);
+  return { groups, instructions, mcp, agyMcp, agyHooks, toolNode, dotfiles };
 }
 
 export async function deploy(state: State, apply: boolean, plan: ConfigurationPlan | undefined = undefined): Promise<void> {
-  const { groups, instructions, agyHooks, toolNode } = plan ?? (await configurationPlan(state));
+  const { groups, instructions, agyHooks, toolNode, dotfiles } = plan ?? (await configurationPlan(state));
   const deployment = apply ? sourceRevision(state.source) : undefined;
   const { sync, postSkills } = planDeploy(state, { deps: { agy: { hooksPlan: agyHooks } } });
   for (const action of sync) await (apply ? action.apply() : action.preview());
@@ -150,6 +154,7 @@ export async function deploy(state: State, apply: boolean, plan: ConfigurationPl
   }
   await applyInstructions(state, instructions);
   await applyToolNode(state, toolNode);
+  if (dotfiles) await applyDotfiles(state, dotfiles);
   for (const { name, plans } of groups) {
     const owned: Record<string, string> = {};
     const kept: string[] = [];

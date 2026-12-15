@@ -1,0 +1,154 @@
+# Shared Zsh configuration managed by Kitto (sourced from ~/.zshrc).
+# Machine-specific / private overrides belong in ~/.zshrc.local.
+
+# Homebrew for non-login shells (IDE terminals, GUI apps)
+if [[ -x /opt/homebrew/bin/brew ]]; then
+  eval "$(/opt/homebrew/bin/brew shellenv)"
+elif [[ -x /home/linuxbrew/.linuxbrew/bin/brew ]]; then
+  eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+fi
+
+typeset -U path PATH
+path=(${path:#$HOME/.yarn/bin})
+path=(${path:#$HOME/.config/yarn/global/node_modules/.bin})
+
+# Editor
+export EDITOR="hx"
+export VISUAL="hx"
+
+# Core aliases
+alias zshrc='${EDITOR:-hx} ~/.zshrc'
+alias sz='source ~/.zshrc'
+alias cls='clear'
+alias v='vim'
+alias lg='lazygit'
+alias grep='grep --color=auto'
+
+# Git shortcuts (OMZ-compatible, works even without Oh My Zsh)
+alias g='git'
+alias gst='git status -sb'
+alias gd='git diff'
+alias gds='git diff --staged'
+alias ga='git add'
+alias gaa='git add --all'
+alias gc='git commit'
+alias gcm='git commit -m'
+alias gca='git commit --amend'
+alias gp='git push'
+alias gpf='git push --force-with-lease'
+alias gl='git pull'
+alias gf='git fetch --prune'
+alias gco='git checkout'
+alias gsw='git switch'
+alias gswc='git switch -c'
+alias gb='git branch'
+alias glog='git lg'
+alias grb='git rebase'
+alias gsta='git stash push'
+alias gstp='git stash pop'
+
+# Modern file listing (eza) & viewing (bat)
+if (( $+commands[eza] )); then
+  alias ls='eza --icons=auto --group-directories-first'
+  alias ll='eza -alh --icons=auto --git --group-directories-first'
+  alias la='eza -a --icons=auto --group-directories-first'
+  alias lt='eza --tree --level=2 --icons=auto --git-ignore'
+else
+  alias ll='ls -alh'
+fi
+
+if (( $+commands[bat] )); then
+  alias cat='bat --paging=never'
+  export MANPAGER="sh -c 'col -bx | bat -l man -p'"
+fi
+
+# Package managers
+alias ncls='npm run clean:all'
+alias y='yarn'
+alias yi='yarn install'
+alias ys='yarn start'
+alias yb='yarn build'
+alias pp='pnpm'
+alias ppi='pnpm install'
+alias ppa='pnpm add'
+alias ppr='pnpm remove'
+alias pps='pnpm start'
+alias ppt='pnpm test'
+alias ppb='pnpm build'
+alias ppe='pnpm exec'
+alias nrs='nr start'
+alias nrc='nr commits'
+
+# Cross-platform clipboard helpers
+_kitto_clip_copy() {
+  if (( $+commands[pbcopy] )); then
+    pbcopy
+  elif (( $+commands[wl-copy] )); then
+    wl-copy
+  elif (( $+commands[xclip] )); then
+    xclip -selection clipboard
+  elif (( $+commands[clip.exe] )); then
+    clip.exe
+  else
+    echo "No clipboard tool found (pbcopy/wl-copy/xclip/clip.exe)." >&2
+    return 1
+  fi
+}
+
+copyfile() {
+  [[ -f "$1" ]] || { echo "File not found: $1" >&2; return 1; }
+  _kitto_clip_copy < "$1"
+}
+
+copypath() {
+  local file="${1:-.}"
+  [[ $file = /* ]] || file="$PWD/$file"
+  print -n "${file:a}" | _kitto_clip_copy || return 1
+  echo "${file:a} copied to clipboard."
+}
+
+# Yazi wrapper (cd on exit)
+yy() {
+  local tmp cwd
+  tmp="$(mktemp -t "yazi-cwd.XXXXXX")"
+  yazi "$@" --cwd-file="$tmp"
+  if cwd="$(command cat -- "$tmp")" && [[ -n "$cwd" && "$cwd" != "$PWD" ]]; then
+    builtin cd -- "$cwd"
+  fi
+  rm -f -- "$tmp"
+}
+
+# Bun
+if [[ -d "$HOME/.bun" ]]; then
+  export BUN_INSTALL="$HOME/.bun"
+  path=("$BUN_INSTALL/bin" $path)
+  [[ -s "$BUN_INSTALL/_bun" ]] && source "$BUN_INSTALL/_bun"
+fi
+
+# Interactive tool integrations
+if [[ -t 1 && "${TERM:-}" != "dumb" ]]; then
+  (( $+commands[starship] )) && eval "$(starship init zsh)"
+  (( $+commands[zoxide] )) && eval "$(zoxide init zsh)"
+  if (( $+commands[fzf] )); then
+    if (( $+commands[fd] )); then
+      export FZF_DEFAULT_COMMAND='fd --type f --hidden --follow --exclude .git'
+      export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"
+    fi
+    if (( $+commands[bat] )); then
+      export FZF_CTRL_T_OPTS="--preview 'bat --color=always --line-range :200 {}'"
+    fi
+    source <(fzf --zsh)
+  fi
+  (( $+commands[atuin] )) && eval "$(atuin init zsh --disable-up-arrow)"
+fi
+
+# mise runs after other PATH modifications so project tools win
+if (( $+commands[mise] )); then
+  eval "$(mise activate zsh)"
+fi
+
+# Ensure ~/.local/bin wins for personal CLIs
+path=("$HOME/.local/bin" $path)
+
+# Machine-local overrides (never synced)
+[[ -f "$HOME/.zshrc.local" ]] && source "$HOME/.zshrc.local"

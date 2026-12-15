@@ -1,0 +1,29 @@
+# Starship prompt configuration managed by Kitto
+"$schema" = 'https://starship.rs/config-schema.json'
+
+add_newline = true
+
+[battery]
+disabled = true
+
+[character]
+success_symbol = '[➜](bold green)'
+error_symbol = '[➜](bold red)'
+
+[git_branch]
+symbol = " "
+
+[git_status]
+modified = " ${count}"
+ahead = '⇡${count}'
+diverged = '⇕⇡${ahead_count}⇣${behind_count}'
+behind = '⇣${count}'
+
+[nodejs]
+symbol = " "
+
+[rust]
+symbol = " "
+
+[python]
+detect_extensions = []

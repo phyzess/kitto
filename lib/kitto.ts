@@ -47,6 +47,8 @@ export interface KittoOptions {
   'require-baseline'?: boolean;
   'include-private'?: boolean;
   'no-include-private'?: boolean;
+  dotfiles?: boolean;
+  'no-dotfiles'?: boolean;
   agents?: HostName[];
   source?: string;
   ref?: string;
@@ -80,7 +82,18 @@ export function parseOptions(args: string[]): KittoOptions {
   const options: Record<string, any> = {};
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (['--dry-run', '--install-agents', '--recover', '--require-baseline', '--include-private', '--no-include-private'].includes(arg))
+    if (
+      [
+        '--dry-run',
+        '--install-agents',
+        '--recover',
+        '--require-baseline',
+        '--include-private',
+        '--no-include-private',
+        '--dotfiles',
+        '--no-dotfiles',
+      ].includes(arg)
+    )
       options[arg.slice(2)] = true;
     else if (
       ['--agents', '--source', '--ref', '--dsh-profile', '--routing-boundary', '--routing-routes'].includes(arg) &&
@@ -98,6 +111,7 @@ export function parseOptions(args: string[]): KittoOptions {
   }
   if (options['include-private'] && options['no-include-private'])
     throw new Error('Choose either --include-private or --no-include-private.');
+  if (options.dotfiles && options['no-dotfiles']) throw new Error('Choose either --dotfiles or --no-dotfiles.');
   if (options.recover && Object.keys(options).some((key) => !['recover', 'dry-run'].includes(key)))
     throw new Error('--recover only accepts --dry-run; it uses the saved installation.');
   return options as KittoOptions;
@@ -522,7 +536,18 @@ export async function update(args: string[] = []): Promise<void> {
   if (args.includes('--check') && args.includes('--apply')) throw new Error('Choose either --check or --apply for update.');
   if (args.includes('--include-private') && args.includes('--no-include-private'))
     throw new Error('Choose either --include-private or --no-include-private for update.');
-  const allowedFlags = ['--check', '--apply', '--include-private', '--no-include-private', '--rebuild', '--skip-pull'];
+  if (args.includes('--dotfiles') && args.includes('--no-dotfiles'))
+    throw new Error('Choose either --dotfiles or --no-dotfiles for update.');
+  const allowedFlags = [
+    '--check',
+    '--apply',
+    '--include-private',
+    '--no-include-private',
+    '--dotfiles',
+    '--no-dotfiles',
+    '--rebuild',
+    '--skip-pull',
+  ];
   const unknown = args.filter((flag: string) => !allowedFlags.includes(flag));
   if (unknown.length) throw new Error(`Unknown update option: ${unknown[0]}. Read the Kitto skill.`);
   const apply = args.includes('--apply');
@@ -530,6 +555,7 @@ export async function update(args: string[] = []): Promise<void> {
   const skipPull = args.includes('--skip-pull');
   const isHandoff = process.env[SELF_UPDATE_HANDOFF_ENV] === '1';
   const includePrivate = args.includes('--include-private') ? true : args.includes('--no-include-private') ? false : undefined;
+  const dotfiles = args.includes('--dotfiles') ? true : args.includes('--no-dotfiles') ? false : undefined;
   const home = kittoHome();
   const state = await loadKittoState(home, { dryRun: true }).catch((error: NodeJS.ErrnoException): null => {
     if (error.code === 'ENOENT') return null;
@@ -543,6 +569,7 @@ export async function update(args: string[] = []): Promise<void> {
   let handoffEntry: string | undefined;
   const work = async () => {
     if (includePrivate !== undefined) state.includePrivate = includePrivate;
+    if (dotfiles !== undefined) state.dotfiles = dotfiles;
     await backfillSource(state);
     const sourceResult =
       skipPull && apply ? (await validateSource(state), { updated: true, remoteAhead: false }) : await updateSource(state, apply);
@@ -596,6 +623,8 @@ export async function update(args: string[] = []): Promise<void> {
     const forwardArgs = ['update', '--apply', '--skip-pull'];
     if (includePrivate === true) forwardArgs.push('--include-private');
     else if (includePrivate === false) forwardArgs.push('--no-include-private');
+    if (dotfiles === true) forwardArgs.push('--dotfiles');
+    else if (dotfiles === false) forwardArgs.push('--no-dotfiles');
     const result = spawnSync(nodeBin, [handoffEntry, ...forwardArgs], {
       stdio: 'inherit',
       env: { ...process.env, [SELF_UPDATE_HANDOFF_ENV]: '1' },
@@ -709,6 +738,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
   checkSelectedHosts(checkedAgents, options['install-agents'], { requireBaseline: options['require-baseline'] === true });
   const includePrivate =
     options['include-private'] === true ? true : options['no-include-private'] === true ? false : old.includePrivate === true;
+  const dotfiles = options.dotfiles === true ? true : options['no-dotfiles'] === true ? false : old.dotfiles === true;
   const state: State = {
     ...old,
     schema: CURRENT_SCHEMA as 2,
@@ -720,6 +750,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     agents,
     dshProfile,
     includePrivate,
+    dotfiles,
     sourceUrl: sourceUrl || old.sourceUrl,
     sourceRef,
     pendingRuntime: undefined,
@@ -831,8 +862,8 @@ export async function maintain(args: string[]): Promise<void> {
   const allowed: Record<string, string[]> = {
     status: [],
     versions: ['--online'],
-    sync: ['--apply'],
-    update: ['--check', '--apply', '--include-private', '--no-include-private', '--rebuild', '--skip-pull'],
+    sync: ['--apply', '--dotfiles', '--no-dotfiles'],
+    update: ['--check', '--apply', '--include-private', '--no-include-private', '--dotfiles', '--no-dotfiles', '--rebuild', '--skip-pull'],
     export: ['--apply'],
     deps: ['--apply'],
     recover: ['--apply'],
@@ -920,7 +951,13 @@ export async function maintain(args: string[]): Promise<void> {
         if (!state.agents.includes(HOST_SPECS.pi.name))
           throw new Error('Pi export requires a Pi installation. Edit shared skills in the source checkout.');
         adapterFor(state, 'pi').exportConfig(state, apply);
-      } else await deploy(state, apply);
+      } else {
+        if (flags.includes('--dotfiles') && flags.includes('--no-dotfiles'))
+          throw new Error('Choose either --dotfiles or --no-dotfiles for sync.');
+        if (flags.includes('--dotfiles')) state.dotfiles = true;
+        else if (flags.includes('--no-dotfiles')) state.dotfiles = false;
+        await deploy(state, apply);
+      }
     };
     if (apply) await locked(home, migrateThen(work));
     else await work();
