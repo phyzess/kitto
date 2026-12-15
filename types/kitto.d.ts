@@ -1,5 +1,6 @@
 import type { HostAction } from '../lib/hosts/action.ts';
 import type { AgyAdapterDeps } from '../lib/hosts/agy.ts';
+import type { ClaudeAdapterDeps } from '../lib/hosts/claude.ts';
 import type { CodexAdapterDeps } from '../lib/hosts/codex.ts';
 import type { DshWebAdapterDeps } from '../lib/hosts/dsh-web.ts';
 import type { PiAdapterDeps } from '../lib/hosts/pi.ts';
@@ -7,7 +8,7 @@ import type { RunFunction } from '../lib/process.ts';
 import type { OwnershipLedger } from '../lib/ownership.ts';
 import type { MigrationRecord } from '../lib/state-schema.ts';
 
-export type HostName = 'pi' | 'codex' | 'dsh' | 'agy';
+export type HostName = 'pi' | 'codex' | 'dsh' | 'agy' | 'claude';
 
 export interface RouteRef {
   provider: string;
@@ -111,6 +112,7 @@ export interface State {
   codexHome?: string;
   dshHome?: string;
   agyHome?: string;
+  claudeHome?: string;
   agentsHome?: string;
   includePrivate?: boolean;
   dotfiles?: boolean;
@@ -181,6 +183,7 @@ export interface HostAdapterDeps {
   codex?: CodexAdapterDeps;
   dsh?: DshWebAdapterDeps;
   agy?: AgyAdapterDeps;
+  claude?: ClaudeAdapterDeps;
 }
 
 export interface DshPluginContext {

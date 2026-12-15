@@ -1,6 +1,7 @@
 import { isDesktopProfile } from '../dsh-profile.ts';
 import { HOST_NAMES } from './registry.ts';
 import { createAgyAdapter } from './agy.ts';
+import { createClaudeAdapter } from './claude.ts';
 import { createCodexAdapter } from './codex.ts';
 import { createDshDesktopAdapter } from './dsh-desktop.ts';
 import { createDshWebAdapter } from './dsh-web.ts';
@@ -8,6 +9,7 @@ import { createPiAdapter } from './pi.ts';
 import type { DeployPlan, HostAdapter, HostAdapterDeps, HostName, PiAdapter, State } from '../../types/kitto.d.ts';
 import type { HostAction } from './action.ts';
 import type { AgyAdapterDeps } from './agy.ts';
+import type { ClaudeAdapterDeps } from './claude.ts';
 import type { CodexAdapterDeps } from './codex.ts';
 import type { DshWebAdapterDeps } from './dsh-web.ts';
 import type { PiAdapterDeps } from './pi.ts';
@@ -17,6 +19,7 @@ interface Factories {
   codex: (state: State, deps: CodexAdapterDeps) => HostAdapter;
   dsh: (state: State, deps: DshWebAdapterDeps) => HostAdapter;
   agy: (state: State, deps: AgyAdapterDeps) => HostAdapter;
+  claude: (state: State, deps: ClaudeAdapterDeps) => HostAdapter;
 }
 
 const factories: Factories = {
@@ -24,12 +27,17 @@ const factories: Factories = {
   codex: (state, deps) => createCodexAdapter(deps),
   dsh: (state, deps) => (isDesktopProfile(state.dshProfile) ? createDshDesktopAdapter() : createDshWebAdapter(deps)),
   agy: (state, deps) => createAgyAdapter(deps),
+  claude: (state, deps) => createClaudeAdapter(deps),
 };
 
 export function adapterFor(state: State, name: 'pi', deps?: HostAdapterDeps): PiAdapter;
 export function adapterFor(state: State, name: HostName, deps?: HostAdapterDeps): HostAdapter;
 export function adapterFor(state: State, name: HostName, deps: HostAdapterDeps = {}): HostAdapter {
-  return factories[name](state, { ...deps.common, ...deps[name] } as PiAdapterDeps & CodexAdapterDeps & DshWebAdapterDeps & AgyAdapterDeps);
+  return factories[name](state, { ...deps.common, ...deps[name] } as PiAdapterDeps &
+    CodexAdapterDeps &
+    DshWebAdapterDeps &
+    AgyAdapterDeps &
+    ClaudeAdapterDeps);
 }
 
 export const selectedAdapters = (state: State, deps: HostAdapterDeps = {}): HostAdapter[] =>

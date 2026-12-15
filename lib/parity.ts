@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { claudeMcpPath } from './claude-mcp.ts';
 import { loadDshModule } from './dsh-native.ts';
 import { piServers } from './dependencies.ts';
 import { isDesktopProfile, validateDshProfile } from './dsh-profile.ts';
@@ -217,6 +218,30 @@ export async function agyMcpNames(home: string | undefined): Promise<string[]> {
   return [...new Set(found)].sort();
 }
 
+export async function claudeMcpNames(home: string | undefined, homeDir?: string): Promise<string[]> {
+  if (!home) return [];
+  const text = await optionalText(claudeMcpPath(home, homeDir));
+  if (!text.trim()) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('Cannot read Claude Code MCP declarations from .claude.json.');
+  }
+  if (!isRecord(parsed) || (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers))) {
+    throw new Error('Cannot read Claude Code MCP declarations from .claude.json.');
+  }
+  const servers = isRecord(parsed.mcpServers) ? parsed.mcpServers : {};
+  const found: string[] = [];
+  for (const [name, entry] of Object.entries(servers)) {
+    if (!isRecord(entry)) {
+      throw new Error('Cannot read Claude Code MCP declarations from .claude.json.');
+    }
+    found.push(name);
+  }
+  return [...new Set(found)].sort();
+}
+
 export async function mcpParity(state: State, options?: McpParityOptions): Promise<McpParity> {
   const hosts: Record<string, string[]> = {},
     globalOnly: string[] = [],
@@ -235,6 +260,7 @@ export async function mcpParity(state: State, options?: McpParityOptions): Promi
     else await inspect('dsh', () => dshMcpNames(state.dshHome, state.dshProfile || 'web', options));
   }
   if (state.agents?.includes('agy')) await inspect('agy', () => agyMcpNames(state.agyHome));
+  if (state.agents?.includes('claude')) await inspect('claude', () => claudeMcpNames(state.claudeHome));
   const all = [...new Set(Object.values(hosts).flat())].sort();
   const missing: Record<string, string[]> = {};
   for (const [host, entries] of Object.entries(hosts)) missing[host] = all.filter((name) => !entries.includes(name));

@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { applyInstructions, hostSkillRoots, instructionPlan } from './host-config.ts';
 import { planAgyHooks } from './agy-hooks.ts';
 import { planAgyMcp } from './agy-mcp.ts';
+import { planClaudeMcp } from './claude-mcp.ts';
 import { planCodexMcp } from './codex-mcp.ts';
 import { present, replaceDirectory, treeHash } from './fs-atomic.ts';
 import { connectNative, planConnect, planDeploy } from './hosts/index.ts';
@@ -20,6 +21,7 @@ import { applyToolNode, describeToolNode, planToolNode } from './tool-node.ts';
 import type { InstructionPlan } from './host-config.ts';
 import type { AgyHooksPlan } from './agy-hooks.ts';
 import type { AgyMcpPlan } from './agy-mcp.ts';
+import type { ClaudeMcpPlan } from './claude-mcp.ts';
 import type { McpOperation } from './codex-mcp.ts';
 import type { SourceRevision, State } from '../types/kitto.d.ts';
 import type { ToolNodePlan } from './tool-node.ts';
@@ -47,6 +49,7 @@ export interface ConfigurationPlan {
   mcp: McpOperation[] | undefined;
   agyMcp: AgyMcpPlan | undefined;
   agyHooks: AgyHooksPlan | undefined;
+  claudeMcp: ClaudeMcpPlan | undefined;
   toolNode: ToolNodePlan;
   dotfiles: DotfilesPlan | undefined;
 }
@@ -116,18 +119,39 @@ async function skillPlan(root: string, destination: string, state: State, group:
 export async function configurationPlan(state: State): Promise<ConfigurationPlan> {
   const roots: SkillRoot[] = [
     { name: 'shared', source: join(state.source, 'skills'), target: join(stateHome(state, 'agentsHome'), 'skills') },
+    ...(state.agents.includes(HOST_SPECS.claude.name)
+      ? [
+          {
+            name: 'claude-shared',
+            source: join(state.source, 'skills'),
+            target: join(stateHome(state, 'claudeHome'), HOST_SPECS.claude.skillFallbackDir),
+          },
+        ]
+      : []),
     ...hostSkillRoots(state),
   ];
   const groups: SkillGroup[] = [];
+  const plannedTargets = new Map<string, string>();
   for (const root of roots) {
     const plans = await skillPlan(root.source, root.target, state, root.name);
-    for (const plan of plans) console.log(`skill ${plan.action}: ${plan.name} (${root.name})`);
+    for (const plan of plans) {
+      if (plan.action !== 'keep') {
+        for (const [existingTarget, existingGroup] of plannedTargets) {
+          if (sameLocation(existingTarget, plan.target)) {
+            throw new Error(`Skill target conflict between ${existingGroup} and ${root.name}: ${plan.target}`);
+          }
+        }
+        plannedTargets.set(plan.target, root.name);
+      }
+      console.log(`skill ${plan.action}: ${plan.name} (${root.name})`);
+    }
     groups.push({ ...root, plans });
   }
   const instructions = await instructionPlan(state);
   for (const plan of instructions) console.log(`instructions ${plan.before === plan.after ? 'same' : 'sync'}: ${plan.target}`);
   const mcp = state.agents.includes(HOST_SPECS.codex.name) ? await planCodexMcp(state) : undefined;
   const agyMcp = state.agents.includes(HOST_SPECS.agy.name) ? await planAgyMcp(state) : undefined;
+  const claudeMcp = state.agents.includes(HOST_SPECS.claude.name) ? await planClaudeMcp(state) : undefined;
   const toolNode = await planToolNode(state);
   const agyHooks = state.agents.includes(HOST_SPECS.agy.name)
     ? await planAgyHooks(state, { runtime: join(kittoHome(), 'runtime'), nodePath: toolNode.toolNode.path })
@@ -135,13 +159,13 @@ export async function configurationPlan(state: State): Promise<ConfigurationPlan
   describeToolNode(toolNode);
   const dotfiles = state.dotfiles === true ? await planDotfiles(state) : undefined;
   if (dotfiles) describeDotfilesPlan(dotfiles);
-  return { groups, instructions, mcp, agyMcp, agyHooks, toolNode, dotfiles };
+  return { groups, instructions, mcp, agyMcp, agyHooks, claudeMcp, toolNode, dotfiles };
 }
 
 export async function deploy(state: State, apply: boolean, plan: ConfigurationPlan | undefined = undefined): Promise<void> {
-  const { groups, instructions, agyHooks, toolNode, dotfiles } = plan ?? (await configurationPlan(state));
+  const { groups, instructions, agyHooks, claudeMcp, toolNode, dotfiles } = plan ?? (await configurationPlan(state));
   const deployment = apply ? sourceRevision(state.source) : undefined;
-  const { sync, postSkills } = planDeploy(state, { deps: { agy: { hooksPlan: agyHooks } } });
+  const { sync, postSkills } = planDeploy(state, { deps: { agy: { hooksPlan: agyHooks }, claude: { mcpPlan: claudeMcp } } });
   for (const action of sync) await (apply ? action.apply() : action.preview());
   if (!apply) {
     const connectable = state.ready

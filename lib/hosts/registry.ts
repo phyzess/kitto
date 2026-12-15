@@ -49,4 +49,12 @@ export const HOST_SPECS: Record<HostName, HostSpec> = {
     skillFallbackDir: 'skills',
     instructionsFile: 'AGENTS.md',
   },
+  claude: {
+    name: 'claude',
+    label: 'Claude Code',
+    homeKey: 'claudeHome',
+    configDir: 'config/claude',
+    skillFallbackDir: 'skills',
+    instructionsFile: 'CLAUDE.md',
+  },
 };
