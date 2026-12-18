@@ -13,6 +13,8 @@
 
 - 工具可用性以本机为准，缺失则跳过并说明。读源码优先原生读工具（禁 `cat`/`sed`/`head`/`tail` 读源码），查找优先原生 `grep`/`glob`（无独立工具时用 `rg`/`find`），结构问题先 CodeGraph；联网/易挂起命令带 timeout。
 - 验证只跑受影响的定向测试，须给出可复现命令与输出才算完成；构建、全量套件与端到端属 PR 门禁，未经要求不跑。
+- 浏览器自动化默认使用 `ego-browser`（ego lite）：先运行 `ego-browser skill` 并遵循当前版本指南。日常网页操作、抓取、截图与 UI 验证不得默认调用 Chrome、内置 browser/chrome 插件或另起 Playwright 浏览器；仓库已有的自动化测试不在此限制内。
+- Chrome 专用入口默认关闭，仅在用户明确要求 Chrome 专项测试，或 ego 无法覆盖的 CDP 级调试且获用户确认后手动启用；完成后恢复关闭。ego 不可用或操作失败时先报告，不得静默切换其他浏览器。
 - 独立第二意见：需要跨家族第二/第三意见时加载 `agy-consult` skill（仅传需求原文与背景，不传己方草稿）；在 `agy` 内调用时须显式通过 `--model` 选择与当前会话**不同家族**的模型（如 Gemini 会话选 `claude-opus-5-5-high`），严禁同家族自审。
 - 临时目录用 `mktemp -d` + `trap 'rm -rf "$T"' EXIT`；临时 worktree 清理后自查。
 

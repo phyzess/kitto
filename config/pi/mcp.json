@@ -27,6 +27,7 @@
       "lifecycle": "lazy"
     },
     "chrome-devtools": {
+      "enabled": false,
       "command": "npx",
       "args": ["-y", "chrome-devtools-mcp@1.10.1"],
       "lifecycle": "lazy"
