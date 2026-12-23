@@ -31,12 +31,12 @@ const help = `Kitto — portable personal agent configuration
   kitto sync [--apply] [--dotfiles|--no-dotfiles]
                                       Preview or apply local configuration, skills, MCP, and optional dotfiles deployment
   kitto deps [--apply]                Check or install missing skill and MCP executables
-  kitto versions [--online]           Inspect local (or online with --online) tool versions
+  kitto versions [--online] [--json]  Inspect local (or online with --online) tool versions (JSON)
   kitto export [--apply]              Preview or export Pi configuration back to the source repository
   kitto remove [--apply]              Preview or remove Kitto host integration
   kitto recover [--apply]             Preview or restore the last working Kitto runtime
   kitto maintain <operation> [flags]  Run any maintenance operation explicitly (same as top-level commands)
-  kitto hosts [--check|--apply] [--host NAME] [--version VERSION]
+  kitto hosts [--check|--apply] [--host NAME] [--version VERSION] [--json]
                                       List selected host CLIs, their Kitto-validated baselines and the
                                       exact native-manager command. --check (the default) is read-only;
                                       --apply installs only the pinned target, never the latest release.
