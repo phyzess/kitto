@@ -43,6 +43,8 @@ test('kitto --help documents top-level maintenance and adaptive routing commands
     'kitto route resolve',
     'kitto route report-failure',
     'kitto route clear-pool',
+    'kitto git push',
+    'kitto git lock-guard',
   ]) {
     assert.ok(result.stdout.includes(snippet), `missing ${snippet} in --help`);
   }
