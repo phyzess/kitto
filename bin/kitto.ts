@@ -56,6 +56,10 @@ const help = `Kitto — portable personal agent configuration
                               Preview or safely archive the current (or specified) linked worktree
   kitto worktree gc [--repo PATH] [--age N] [--apply] [--delete-branch] [--json]
                               Preview or remove merged, clean, inactive linked worktrees (default 7d)
+  kitto git push [--repo PATH] [--remote NAME] [--commit MSG] [--json] [-- <git-push-args>...]
+                              Push current branch with dirty check, auto-upstream, rebase, and error hints
+  kitto git lock-guard [--repo PATH] [--max-age SECONDS] [--apply] [--json]
+                              Preview or remove provably stale .git/*.lock files (4-condition check)
 
 kitto update only previews unless --apply is used (--check is the same preview, written explicitly);
 it updates Kitto's code copy and configuration, never a host CLI or the Kitto package itself.
@@ -101,6 +105,9 @@ try {
   } else if (command === 'worktree') {
     const { worktreeCommand } = await import('../lib/worktree.ts');
     await worktreeCommand(args);
+  } else if (command === 'git') {
+    const { gitCommand } = await import('../lib/git.ts');
+    await gitCommand(args);
   } else if (command === 'update') {
     if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) console.log(help);
     else await update(args);
