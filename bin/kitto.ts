@@ -50,6 +50,12 @@ const help = `Kitto — portable personal agent configuration
                               Preview or sync the Private Memory Vault (secret scan, JSONL merge, MD conflict files)
   kitto memory resolve [--keep local|remote] [--all | <path>...] [--apply] [--json]
                               Preview or retire conflict/malformed Private Memory Vault artifacts
+  kitto worktree status [--repo PATH] [--json]
+                              List linked Git worktrees and archive safety status
+  kitto worktree archive [PATH] [--apply] [--force] [--delete-branch] [--json]
+                              Preview or safely archive the current (or specified) linked worktree
+  kitto worktree gc [--repo PATH] [--age N] [--apply] [--delete-branch] [--json]
+                              Preview or remove merged, clean, inactive linked worktrees (default 7d)
 
 kitto update only previews unless --apply is used (--check is the same preview, written explicitly);
 it updates Kitto's code copy and configuration, never a host CLI or the Kitto package itself.
@@ -92,6 +98,9 @@ try {
   } else if (command === 'route') {
     const { routeCommand } = await import('../lib/routing-command.ts');
     await routeCommand(args);
+  } else if (command === 'worktree') {
+    const { worktreeCommand } = await import('../lib/worktree.ts');
+    await worktreeCommand(args);
   } else if (command === 'update') {
     if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) console.log(help);
     else await update(args);

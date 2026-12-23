@@ -118,6 +118,36 @@ yy() {
   rm -f -- "$tmp"
 }
 
+# Archive current linked Git worktree safely via Kitto, cd back to main repo, optionally exit (-q/--exit)
+kdone() {
+  local do_exit=0 wt main_repo
+  local -a extra=()
+  for arg in "$@"; do
+    if [[ "$arg" == "-q" || "$arg" == "--exit" ]]; then
+      do_exit=1
+    else
+      extra+=("$arg")
+    fi
+  done
+  wt="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "kdone: not inside a git repository." >&2; return 1; }
+  main_repo="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}')"
+  if [[ -z "$main_repo" || "$wt" == "$main_repo" ]]; then
+    echo "kdone: already in primary worktree ($wt); nothing to archive." >&2
+    return 1
+  fi
+  if ! kitto worktree archive "$wt" "${extra[@]}" >/dev/null 2>&1; then
+    kitto worktree archive "$wt" "${extra[@]}"
+    return 1
+  fi
+  builtin cd -- "$main_repo" || return 1
+  kitto worktree archive "$wt" --apply "${extra[@]}" || return 1
+  if (( do_exit )); then
+    exit 0
+  fi
+}
+
+alias kwgc='kitto worktree gc --apply'
+
 # Bun
 if [[ -d "$HOME/.bun" ]]; then
   export BUN_INSTALL="$HOME/.bun"

@@ -138,6 +138,37 @@ def --env yy [...args: string] {
   }
 }
 
+# Archive current linked Git worktree safely via Kitto, cd back to main repo, optionally exit (-q/--exit)
+def --env kdone [...args: string] {
+  let do_exit = ($args | any { |a| $a == "-q" or $a == "--exit" })
+  let extra = ($args | where { |a| $a != "-q" and $a != "--exit" })
+  let wt = (do { ^git rev-parse --show-toplevel } | complete)
+  if $wt.exit_code != 0 {
+    error make { msg: "kdone: not inside a git repository." }
+  }
+  let wt_path = ($wt.stdout | str trim)
+  let main_line = (^git worktree list --porcelain | lines | where { |l| $l | str starts-with "worktree " } | first)
+  let main_repo = ($main_line | str replace "worktree " "" | str trim)
+  if $main_repo == "" or $wt_path == $main_repo {
+    error make { msg: $"kdone: already in primary worktree \(($wt_path)\); nothing to archive." }
+  }
+  let preview = (do { ^kitto worktree archive $wt_path ...$extra } | complete)
+  if $preview.exit_code != 0 {
+    print $preview.stdout
+    print -e $preview.stderr
+    error make { msg: "kdone: archive blocked." }
+  }
+  cd $main_repo
+  ^kitto worktree archive $wt_path --apply ...$extra
+  if $do_exit {
+    exit 0
+  }
+}
+
+def kwgc [...args: string] {
+  ^kitto worktree gc --apply ...$args
+}
+
 # Regenerate cached tool integrations (run after upgrading starship/zoxide/atuin/mise)
 def kitto-nu-refresh [] {
   let autoload_dir = ($nu.default-config-dir | path join "autoload")
