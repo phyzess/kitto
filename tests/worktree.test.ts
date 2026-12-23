@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import { parseHostsArgs } from '../lib/hosts.ts';
 import { sameLocation } from '../lib/paths.ts';
 import { applyWorktreePlan, buildWorktreePlan, formatWorktreePlan, worktreeCommand } from '../lib/worktree.ts';
 
@@ -201,4 +202,9 @@ test('worktreeCommand supports status --json, help, and returns exit code 1 when
     process.exitCode = prevExitCode;
     cleanup();
   }
+});
+
+test('parseHostsArgs supports --json in check mode and rejects --apply --json', () => {
+  assert.deepEqual(parseHostsArgs(['--check', '--json']), { json: true });
+  assert.throws(() => parseHostsArgs(['--apply', '--json']), /only supported in check mode/);
 });

@@ -12,6 +12,7 @@ import type { HostName, State } from '../types/kitto.d.ts';
 
 export interface HostsOptions {
   apply?: boolean;
+  json?: boolean;
   host?: HostName;
   version?: string;
 }
@@ -53,6 +54,7 @@ export function parseHostsArgs(args: string[] = []): HostsOptions {
     const arg = args[i];
     if (arg === '--check') options.check = true;
     else if (arg === '--apply') options.apply = true;
+    else if (arg === '--json') options.json = true;
     else if (arg === '--host' || arg === '--version') {
       const value = args[i + 1];
       if (!value || value.startsWith('-')) throw new Error(`Missing value for ${arg}.`);
@@ -61,6 +63,7 @@ export function parseHostsArgs(args: string[] = []): HostsOptions {
     } else throw new Error(`Unknown hosts option: ${arg}. Read the Kitto skill or run kitto --help.`);
   }
   if (options.check && options.apply) throw new Error('Choose either --check or --apply for hosts.');
+  if (options.apply && options.json) throw new Error('--json is only supported in check mode for hosts.');
   if (options.host && !hosts[options.host as HostName]) {
     throw new Error(`--host must be one of ${HOST_NAMES.join(', ')}.`);
   }
@@ -320,5 +323,9 @@ export async function hostsCommand(args: string[] = []): Promise<void> {
   const { state } = await readState();
   const rows = buildRows(state, options);
   if (options.apply) return applyRows(state, rows);
+  if (options.json) {
+    console.log(JSON.stringify({ version: state.version, mode: 'check', hosts: rows }, null, 2));
+    return;
+  }
   return printCheck(state, rows);
 }

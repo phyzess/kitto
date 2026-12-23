@@ -863,7 +863,7 @@ export async function maintain(args: string[]): Promise<void> {
   if (operation === 'hosts') return hostsCommand(flags);
   const allowed: Record<string, string[]> = {
     status: [],
-    versions: ['--online'],
+    versions: ['--online', '--json'],
     sync: ['--apply', '--dotfiles', '--no-dotfiles'],
     update: ['--check', '--apply', '--include-private', '--no-include-private', '--dotfiles', '--no-dotfiles', '--rebuild', '--skip-pull'],
     export: ['--apply'],

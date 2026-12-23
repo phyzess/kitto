@@ -16,7 +16,7 @@
 - 浏览器自动化默认使用 `ego-browser`（ego lite）：先运行 `ego-browser skill` 并遵循当前版本指南。日常网页操作、抓取、截图与 UI 验证不得默认调用 Chrome、内置 browser/chrome 插件或另起 Playwright 浏览器；仓库已有的自动化测试不在此限制内。
 - Chrome 专用入口默认关闭，仅在用户明确要求 Chrome 专项测试，或 ego 无法覆盖的 CDP 级调试且获用户确认后手动启用；完成后恢复关闭。ego 不可用或操作失败时先报告，不得静默切换其他浏览器。
 - 独立第二意见：需要跨家族第二/第三意见时加载 `agy-consult` skill（仅传需求原文与背景，不传己方草稿）；在 `agy` 内调用时须显式通过 `--model` 选择与当前会话**不同家族**的模型（如 Gemini 会话选 `claude-opus-5-5-high`），严禁同家族自审。
-- 临时目录用 `mktemp -d` + `trap 'rm -rf "$T"' EXIT`；任务在 linked worktree 收尾或用户要求归档退出时，优先加载 `worktree-archive` skill 并走 `kitto worktree archive`（先预览再 `--apply`，本地终端也可用 `kdone` / `kdone -q`）。
+- 临时目录用 `mktemp -d` + `trap 'rm -rf "$T"' EXIT`；任务在 linked worktree 收尾或用户要求归档退出时，使用 `/kdone`（`kdone` skill）走 `kitto worktree archive`（先预览再 `--apply`，本地终端也可用 `kdone` / `kdone -q`）。
 
 ## 编排与路由
 
