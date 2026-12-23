@@ -33,15 +33,16 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 
 角色：`方案/需求`（拆解、验收、风险）、`实现`（代码与测试）、`批量`（机械改动/扫描）、`验证`（复现与证据，不改产品代码）、`审查`（独立判断，不改代码）、`集成`（合 diff、验证、报告）。
 
-- **独立性**：按实际模型与家族核验；同家族复核不算独立审查，无法兑现时标「待外审」。单模型宿主（如 Codex）T2 只做实现与验证，保留「待外部审查」，不改全局配置绕过。
+- **独立性**：按实际模型与家族核验；同家族复核不算独立审查，无法兑现时标「待外审」。单模型宿主（如 Codex）T2 只做实现与验证，保留「待外部审查」，不改全局配置绕过。配额不足时**禁止静默降级为弱模型**顶替审查或最终把关，应暂停或标「待强模复核」。
 - **所有权**：同一文件同时仅一个写入者；并行写入者 ≤2 且 `inScope` 不相交。
 - **最小编排**：单轨 T0/T1 由当前会话主 agent 直接实现并验证；仅在并行拆分、上下文隔离或跨家族审查时派子代理。多写入者编排时队长专职调度与集成。
-- **路由与故障**：多角色派发/跨池切模按 `task-model-routing` skill 跑 `kitto route probe --allow-network` + `resolve`；配额/限流/上游故障立刻 `kitto route report-failure` 横向切同档可用池，质量连续失败才升级档位并重确认。热缓存长会话不在峰时中途换模。
+- **路由与故障**：多角色派发/跨池切模按 `task-model-routing` skill 跑 `kitto route probe --allow-network` + `resolve`；按**吞吐-杠杆倒置**选模（大吞吐实现/跑测/采集、协调与监控用中轻高配额模型或脚本；低吞吐审查/冷启动审计/最终把关用强推理异家族模型，顶级配额模型禁用于大吞吐写任务）。配额/限流/上游故障立刻 `kitto route report-failure` 横向切同档可用池，质量连续失败才升级档位并重确认。热缓存长会话不在峰时中途换模。
 
 ## 3. DAG 与任务合同
 
 - Feature：`requirements(T2) → implementation → verification → review → integration`（`review` 不通过则 `repair → review`，最多两轮）。
 - Bugfix：`reproduce → root-cause → implementation → verification → review → integration`（无法复现则停）。
+- 等价重构（Refactor）：`baseline-logic-map → countable-parity-ledger → safety-net → implementation → cold-start-bidirectional-audit(omission+excess) → verification → review → integration`（动手前先按第一性原理梳清现网分支与真实时序、建可数前后对照账本，防两头 Mock 自证；验收须冷启动双向检查「遗漏 + 过度」，能机械化的不变量优先下沉为 lint/单测而非长文档）。
 - 迁移/批量：`inventory → implementation(不相交目录并行) → verification → review → integration`。
 
 合同必填：
@@ -51,7 +52,7 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 
 ## 4. Antigravity (`agy`) 执行面与 Swarm
 
-- 定向委派用 `invoke_subagent` / `define_subagent`（只读验证设 `EnableWriteTools: false`，并行写用 `Workspace: "share"`/`"branch"`）；多阶段扇出用 `run_workflow`；推荐用户专属斜杠命令 `/boost`、`/goal`、`/teamwork`、`/grill-me`、`/browser`。
+- 定向委派用 `invoke_subagent` / `define_subagent`（只读验证设 `EnableWriteTools: false`，并行写用 `Workspace: "share"`/`"branch"`）；多阶段扇出用 `run_workflow`；推荐用户专属斜杠命令 `/boost`、`/goal`、`/teamwork`、`/grill-me`、`/browser`。`agy` 会话内写任务优先原生 `invoke_subagent` / `swarm`，避免套娃 `run-worker.ts --host agy` 触发权限拦截；跨家族只读审查再走 `run-worker.ts` 或异家族 `@verifier`。
 - **Swarm（`agy-swarm`）硬门禁**：仅在用户显式 `/swarm`、会话已有活跃 swarm 或 T2 计划获批时调用 `swarm{action:"add"}`，禁止私自拉起。
   - 每个 worker brief 含 `objective`、`inScope`/`outOfScope`、`verify`；多写者用 `workspace:"share"`，只读和 `@verifier` 用 `workspace:"inherit"`。
   - 独立 `@verifier` 须 pin 异家族模型（在计划中披露），不改产品代码，复审最多 2 轮。
@@ -60,6 +61,6 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 
 ## 5. 证据、升级与报告
 
-- 无命令证据（`commandsRun` + 退出码 + `changedPaths`）不算完成；集成前检查 diff 未越出 `inScope`。
+- 无命令证据（`commandsRun` + 退出码 + `changedPaths`）不算完成；集成前检查 diff 未越出 `inScope`。完成态汇报须明确区分「自动化单测 / 核心冒烟 / 全量实机 E2E」，不得笼统称「完成」；重复性实机/E2E 采集优先下沉给轻量模型 + 确定性脚本，主控负责核验。
 - 同一门禁连败 2 次、发现新风险面、需求冲突或 findings 冲突时升级；需追加预算、业务决策、删数据/发布/加依赖时停下交还用户。
 - 完成报告含：1) 一句话结果 + 改动文件；2) 验证命令与输出；3) 未覆盖风险/省略范围；4) 需用户决策项（如有）。
