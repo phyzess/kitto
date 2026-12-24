@@ -697,3 +697,74 @@ test('host-usage --memory-stats counts retrieval CLI calls across hosts, handles
   );
   assert.match(memHumanRes.stdout, /agy\s+sessions=1\/1\s+tools=\s*5\s+memory=\s*2\s+\(40\.0%\)/);
 });
+
+test('host-usage Codex parser skips duplicate snapshots, recovers on counter resets, and handles last_token_usage-only events', (t: TestContext) => {
+  const base = mkdtempSync(join(tmpdir(), 'kitto-host-usage-codex-edge-'));
+  t.onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+  mkdirSync(join(base, '.codex/sessions'), { recursive: true });
+
+  const nowIso = new Date().toISOString();
+  writeFileSync(
+    join(base, '.codex/sessions/rollout-edge.jsonl'),
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: nowIso, payload: { id: 'codex-edge-1', cwd: '/work/app' } }),
+      JSON.stringify({ type: 'turn_context', timestamp: nowIso, payload: { cwd: '/work/app', model: 'gpt-6.2-sol' } }),
+      // Turn 1: total 100k input (80k cached) -> non-cached 20k, cacheRead 80k, out 5k
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 100_000, cached_input_tokens: 80_000, output_tokens: 5_000 },
+            last_token_usage: { input_tokens: 100_000, cached_input_tokens: 80_000, output_tokens: 5_000 },
+          },
+        },
+      }),
+      // Duplicate snapshot: identical total_token_usage must not inflate calls
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 100_000, cached_input_tokens: 80_000, output_tokens: 5_000 },
+            last_token_usage: { input_tokens: 100_000, cached_input_tokens: 80_000, output_tokens: 5_000 },
+          },
+        },
+      }),
+      // Counter reset (e.g. post-compaction): total drops below prevRaw, fall back to last_token_usage
+      // non-cached 10k, cacheRead 30k, out 2k
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 40_000, cached_input_tokens: 30_000, output_tokens: 2_000 },
+            last_token_usage: { input_tokens: 40_000, cached_input_tokens: 30_000, output_tokens: 2_000 },
+          },
+        },
+      }),
+      // last_token_usage-only event without total_token_usage: non-cached 5k, cacheRead 15k, out 1k
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: {
+          type: 'token_count',
+          info: {
+            last_token_usage: { input_tokens: 20_000, cached_input_tokens: 15_000, output_tokens: 1_000 },
+          },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const res = spawnSync(process.execPath, [script, '--home', base, '--hosts', 'codex', '--days', '7', '--json'], { encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.byHost.codex.calls, 3);
+  assert.equal(parsed.byHost.codex.input, 35_000);
+  assert.equal(parsed.byHost.codex.cacheRead, 125_000);
+  assert.equal(parsed.byHost.codex.output, 8_000);
+});

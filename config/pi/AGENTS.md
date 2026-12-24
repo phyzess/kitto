@@ -20,3 +20,5 @@ Pi 的 `i-have-adhd` 默认常开（`$PI_CODING_AGENT_DIR/.i-have-adhd-always`�
 - **浏览器**：默认用 `ego-browser` skill，`chrome-devtools` 默认关闭，仅在用户确认的专项任务中手动启用。
 - **Plannotator**：写完方案/设计/规格文档（非草稿）或用户要求评审时直接调用 `plannotator`（`gate: true`），阻塞等待决定；不在工具列表时说明并停下；评审结论不替代命令验证证据。
 - **图片输入**：仅用用户消息明确给出的附件路径、`image="..."` 或 `<vision_proxy_*>` id，禁止扫描磁盘猜图。
+- **Nushell 避坑**：若默认 shell 为 Nushell，勿混用 Bash 操作符（`&&`/`||`/`2>&1` 改用 `;`/`try`/Nu 管道），用 `mktemp -d`（不带 `XXXXXX` 模板），覆写已有文件用 `save -f`；不确定时先查 `nushell` skill。
+- **编辑与参数校验**：批量编辑前先重读目标段落防行号/hash 过期；工具参数校验失败时先核对 schema 再重试，禁止盲猜参数名连撞。

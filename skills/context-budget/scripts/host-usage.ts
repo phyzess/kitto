@@ -850,14 +850,24 @@ function parseCodexSession(file: string, sinceMs: number | null, collectMemorySt
     } else if (row.type === 'event_msg' && payload.type === 'token_count') {
       const info = (payload.info ?? {}) as Record<string, unknown>;
       const total = info.total_token_usage as Record<string, unknown> | undefined;
-      if (!total) continue;
-      const now = rawCountersOf(total);
       const last = info.last_token_usage as Record<string, unknown> | undefined;
+      if (!total) {
+        if (!last) continue;
+        const lastRaw = rawCountersOf(last);
+        if (lastRaw.input === 0 && lastRaw.cached === 0 && lastRaw.cacheWrite === 0 && lastRaw.output === 0) continue;
+        if (recordBucket(eventsCube, sinceMs, iso, model, countersToUsage(lastRaw))) eventCalls += 1;
+        continue;
+      }
+      const now = rawCountersOf(total);
       if (prevRaw === null) {
         prevRaw = forked && last ? subtractRaw(now, rawCountersOf(last)) : { input: 0, cached: 0, cacheWrite: 0, output: 0 };
       }
-      const delta = countersToUsage(subtractRaw(now, prevRaw));
+      const reset =
+        now.input < prevRaw.input || now.cached < prevRaw.cached || now.cacheWrite < prevRaw.cacheWrite || now.output < prevRaw.output;
+      const rawDelta = reset ? (last ? rawCountersOf(last) : now) : subtractRaw(now, prevRaw);
       prevRaw = now;
+      if (rawDelta.input === 0 && rawDelta.cached === 0 && rawDelta.cacheWrite === 0 && rawDelta.output === 0) continue;
+      const delta = countersToUsage(rawDelta);
       if (recordBucket(eventsCube, sinceMs, iso, model, delta)) eventCalls += 1;
     } else if (
       collectMemoryStats &&

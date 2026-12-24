@@ -22,6 +22,12 @@ export interface WorktreeEntry {
   reason: string;
 }
 
+export interface ActiveWorktreeProcess {
+  pid: number;
+  command: string;
+  cwd: string;
+}
+
 export interface WorktreeActionItem {
   path: string;
   mainRepo: string;
@@ -31,6 +37,7 @@ export interface WorktreeActionItem {
   deleteBranch: boolean;
   force: boolean;
   isCurrentCwd: boolean;
+  activeProcesses?: ActiveWorktreeProcess[];
 }
 
 export interface WorktreePlan {
@@ -59,6 +66,7 @@ export interface WorktreeOptions {
   deleteBranch?: boolean;
   ageDays?: number;
   nowMs?: number;
+  listProcessCwds?: () => ActiveWorktreeProcess[];
 }
 
 const HELP = `kitto worktree — inspect, safely archive, and garbage-collect Git worktrees
@@ -89,6 +97,77 @@ function canonicalPath(p: string): string {
 export function isInsideLocation(child: string, parent: string): boolean {
   const rel = relative(canonicalPath(parent), canonicalPath(child));
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+export function parseLsofCwdOutput(raw: string): ActiveWorktreeProcess[] {
+  const results: ActiveWorktreeProcess[] = [];
+  let pid = 0;
+  let command = '';
+  let isCwd = false;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line) continue;
+    const tag = line[0];
+    const value = line.slice(1);
+    if (tag === 'p') {
+      pid = Number.parseInt(value, 10) || 0;
+      command = '';
+      isCwd = false;
+    } else if (tag === 'c') {
+      command = value;
+    } else if (tag === 'f') {
+      isCwd = value === 'cwd';
+    } else if (tag === 'n' && isCwd && pid > 0 && value) {
+      results.push({ pid, command: command || 'process', cwd: value });
+      isCwd = false;
+    }
+  }
+  return results;
+}
+
+function ancestorPids(startPid: number): Set<number> {
+  const pids = new Set<number>([startPid]);
+  if (process.ppid > 0) pids.add(process.ppid);
+  if (process.platform === 'win32') return pids;
+  let current = process.ppid;
+  for (let depth = 0; depth < 16 && current > 1; depth += 1) {
+    try {
+      const out = execFileSync('ps', ['-o', 'ppid=', '-p', String(current)], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 1_000,
+      }).trim();
+      const parent = Number.parseInt(out, 10);
+      if (!Number.isFinite(parent) || parent <= 1 || pids.has(parent)) break;
+      pids.add(parent);
+      current = parent;
+    } catch {
+      break;
+    }
+  }
+  return pids;
+}
+
+export function listActiveProcessCwds(excludePids: ReadonlySet<number> = ancestorPids(process.pid)): ActiveWorktreeProcess[] {
+  if (process.platform === 'win32') return [];
+  const args = ['-n', '-P', '-a', '-d', 'cwd', '-F', 'pcn'];
+  if (typeof process.getuid === 'function') args.unshift('-u', String(process.getuid()));
+  try {
+    const out = execFileSync('lsof', args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5_000,
+    });
+    return parseLsofCwdOutput(out).filter((proc) => !excludePids.has(proc.pid));
+  } catch {
+    return [];
+  }
+}
+
+function formatActiveProcessList(procs: readonly ActiveWorktreeProcess[]): string {
+  return procs
+    .slice(0, 3)
+    .map((p) => `${p.command}(${p.pid})`)
+    .join(', ');
 }
 
 function git(cwd: string, args: string[], allowFail = false): string {
@@ -258,6 +337,10 @@ export function buildWorktreePlan(options: WorktreeOptions): WorktreePlan {
 
   const { mainRepo, entries } = inspectWorktrees(probeDir, cwd, options.nowMs);
   const items: WorktreeActionItem[] = [];
+  const activeProcessCwds =
+    options.command === 'archive' || options.command === 'gc' ? (options.listProcessCwds ?? listActiveProcessCwds)() : [];
+  const activeProcessesIn = (wtPath: string): ActiveWorktreeProcess[] =>
+    activeProcessCwds.filter((proc) => isInsideLocation(proc.cwd, wtPath));
 
   if (options.command === 'archive') {
     const target = options.targetPath
@@ -275,16 +358,23 @@ export function buildWorktreePlan(options: WorktreeOptions): WorktreePlan {
       throw new Error(`Refusing to archive the primary worktree: ${target.path}`);
     }
 
-    const canArchive = target.safeToArchive || force;
+    const activeProcesses = activeProcessesIn(target.path);
+    const blockedByProcess = activeProcesses.length > 0;
+    const baseSafe = target.safeToArchive && !blockedByProcess;
+    const baseReason = blockedByProcess
+      ? `active process(es) using worktree CWD: ${formatActiveProcessList(activeProcesses)}`
+      : target.reason;
+    const canArchive = baseSafe || force;
     items.push({
       path: target.path,
       mainRepo: target.mainRepo,
       branch: target.branch,
       action: canArchive ? 'archive' : 'blocked',
-      reason: target.safeToArchive ? target.reason : force ? `forced (${target.reason})` : target.reason,
+      reason: baseSafe ? baseReason : force ? `forced (${baseReason})` : baseReason,
       deleteBranch: Boolean(deleteBranch && target.merged && target.branch),
       force,
       isCurrentCwd: target.isCurrentCwd,
+      ...(activeProcesses.length > 0 ? { activeProcesses } : {}),
     });
   } else if (options.command === 'gc') {
     for (const entry of entries) {
@@ -299,6 +389,21 @@ export function buildWorktreePlan(options: WorktreeOptions): WorktreePlan {
           deleteBranch: false,
           force: false,
           isCurrentCwd: true,
+        });
+        continue;
+      }
+      const activeProcesses = activeProcessesIn(entry.path);
+      if (activeProcesses.length > 0) {
+        items.push({
+          path: entry.path,
+          mainRepo: entry.mainRepo,
+          branch: entry.branch,
+          action: 'skip',
+          reason: `active process(es) using worktree CWD: ${formatActiveProcessList(activeProcesses)}`,
+          deleteBranch: false,
+          force: false,
+          isCurrentCwd: false,
+          activeProcesses,
         });
         continue;
       }

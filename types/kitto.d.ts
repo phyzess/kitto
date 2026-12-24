@@ -196,17 +196,43 @@ export interface DshPluginContext {
   profileContext: Record<string, unknown>;
 }
 
+export interface PiToolCallEvent {
+  toolName?: unknown;
+  toolCallId?: unknown;
+  input?: Record<string, unknown>;
+}
+
+export interface PiToolCallResult {
+  block: true;
+  reason?: string;
+  terminate?: boolean;
+}
+
+export interface PiContextUsage {
+  tokens?: number | null;
+}
+
 export interface PiSessionContext {
   hasUI?: boolean;
   cwd: string;
-  ui: { notify(message: string, level?: string): void; select?(...args: unknown[]): Promise<unknown> };
+  ui: {
+    notify(message: string, level?: string): void;
+    select?(...args: unknown[]): Promise<unknown>;
+    confirm?(title: string, message: string): Promise<boolean>;
+  };
   sessionManager?: { getSessionId?(): string | undefined };
+  getContextUsage?(): PiContextUsage | undefined;
   model?: unknown;
   thinkingLevel?: unknown;
 }
 
 export interface PiExtensionApi {
   on(event: 'session_start', handler: (event: unknown, ctx: PiSessionContext) => void): void;
+  on(
+    event: 'tool_call',
+    handler: (event: PiToolCallEvent, ctx: PiSessionContext) => PiToolCallResult | undefined | Promise<PiToolCallResult | undefined>,
+  ): void;
+  on(event: 'turn_end', handler: (event: unknown, ctx: PiSessionContext) => void): void;
   registerCommand?(name: string, definition: { description: string; handler(args: string, ctx: PiSessionContext): Promise<void> }): void;
   getThinkingLevel?(): unknown;
 }

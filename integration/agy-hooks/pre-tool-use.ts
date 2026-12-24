@@ -237,6 +237,25 @@ function checkSameFamilySegment(words: string[], sessionFamily: string): PreTool
     }
   }
 
+  if (words.length > 0 && (words[0].split('/').pop() ?? '') === 'agy') {
+    const rest = words.slice(1);
+    if (rest.some((word) => word === '-h' || word === '--help')) return null;
+    const hasPrint = rest.some((word) => word === '-p' || word === '--print' || word.startsWith('--print=') || word.startsWith('-p='));
+    if (!hasPrint) return null;
+    const mode = flagValue(rest, ['--mode']);
+    if (mode === 'accept-edits' || mode === 'bypass-permissions' || mode === 'write') return null;
+    const printPrompt = flagValue(rest, ['-p', '--print']);
+    if (printPrompt?.trim().startsWith('/')) return null;
+    const requestedModel = flagValue(rest, ['--model', '-m']);
+    const targetFamily = requestedModel ? inferFamily(requestedModel) : sessionFamily;
+    if (targetFamily && targetFamily === sessionFamily) {
+      return {
+        decision: 'deny',
+        reason: `Kitto policy guard: blocked same-family read-only agy CLI self-invocation (${sessionFamily}). Pass an explicit cross-family --model.`,
+      };
+    }
+  }
+
   return null;
 }
 

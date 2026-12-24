@@ -21,6 +21,9 @@ test('PreToolUse hook blocks same-family run-worker and prompts on destructive s
     'node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo "review"',
     'git commit -m "chore" && node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo "review"',
     'node skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo --model gemini-4-hydrogen "check"',
+    'agy -p "review this diff" --mode plan',
+    'agy --print "review this diff" --model gemini-4-neon-high',
+    '/usr/local/bin/agy -p "audit" -m gemini-4-carbon',
   ]) {
     assert.equal(evalCmd(cmd).decision, 'deny', cmd);
   }
@@ -33,6 +36,12 @@ test('PreToolUse hook blocks same-family run-worker and prompts on destructive s
     'node skills/dev-orchestration/scripts/run-worker.ts --host agy --mode write -C /repo --model gemini-4-hydrogen "implement"',
     'node skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo --model claude-opus-5-5-high "check"',
     'node skills/dev-orchestration/scripts/run-worker.ts --help',
+    'agy -p "review this diff" --model claude-opus-5-5-high',
+    'agy -p "edit files" --mode accept-edits',
+    'agy -p "/usage" --mode plan --output-format json',
+    'agy usage --json',
+    'agy models',
+    'agy --help',
     'npm test',
     'git add skills/dev-orchestration/scripts/run-worker.ts',
     'git diff skills/dev-orchestration/scripts/run-worker.ts',

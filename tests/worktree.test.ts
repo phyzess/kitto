@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'vitest';
 import { parseHostsArgs } from '../lib/hosts.ts';
 import { sameLocation } from '../lib/paths.ts';
-import { applyWorktreePlan, buildWorktreePlan, formatWorktreePlan, worktreeCommand } from '../lib/worktree.ts';
+import { applyWorktreePlan, buildWorktreePlan, formatWorktreePlan, parseLsofCwdOutput, worktreeCommand } from '../lib/worktree.ts';
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], {
@@ -207,4 +207,74 @@ test('worktreeCommand supports status --json, help, and returns exit code 1 when
 test('parseHostsArgs supports --json in check mode and rejects --apply --json', () => {
   assert.deepEqual(parseHostsArgs(['--check', '--json']), { json: true });
   assert.throws(() => parseHostsArgs(['--apply', '--json']), /only supported in check mode/);
+});
+
+test('worktree archive and gc guard against active processes with CWD inside target worktree (including symlinks)', () => {
+  const parsed = parseLsofCwdOutput('p4242\ncnode\nfcwd\nn/tmp/worktree-a\np5151\nczsh\nfcwd\nn/tmp/other\n');
+  assert.deepEqual(parsed, [
+    { pid: 4242, command: 'node', cwd: '/tmp/worktree-a' },
+    { pid: 5151, command: 'zsh', cwd: '/tmp/other' },
+  ]);
+
+  const { base, mainRepo, cleanup } = makeFixtureRepo();
+  const wt = join(base, 'wt-busy');
+  const wtLink = join(base, 'wt-busy-link');
+  try {
+    git(mainRepo, 'worktree', 'add', wt, '-b', 'feat/busy');
+    symlinkSync(wt, wtLink, 'dir');
+
+    const activeList = () => [{ pid: 99999, command: 'node', cwd: wtLink }];
+
+    // Clean merged worktree is blocked from archive while another process holds its CWD
+    const preview = buildWorktreePlan({
+      command: 'archive',
+      targetPath: wt,
+      cwd: mainRepo,
+      apply: false,
+      listProcessCwds: activeList,
+    });
+    assert.equal(preview.items[0]!.action, 'blocked');
+    assert.match(preview.items[0]!.reason, /active process.*node\(99999\)/);
+    assert.equal(preview.items[0]!.activeProcesses?.length, 1);
+
+    // Single-plan parity: apply plan matches preview
+    const applyPlan = buildWorktreePlan({
+      command: 'archive',
+      targetPath: wt,
+      cwd: mainRepo,
+      apply: true,
+      listProcessCwds: activeList,
+    });
+    assert.equal(applyPlan.items[0]!.action, 'blocked');
+    const applied = applyWorktreePlan(applyPlan);
+    assert.equal(applied.blocked.length, 1);
+    assert.equal(existsSync(wt), true);
+
+    // gc skips worktree with active process CWD even when old and merged
+    const gcPlan = buildWorktreePlan({
+      command: 'gc',
+      repoPath: mainRepo,
+      cwd: mainRepo,
+      ageDays: 7,
+      nowMs: Date.now() + 14 * 86_400_000,
+      listProcessCwds: activeList,
+    });
+    assert.equal(gcPlan.items[0]!.action, 'skip');
+    assert.match(gcPlan.items[0]!.reason, /active process.*node\(99999\)/);
+
+    // --force overrides active-process block
+    const forced = buildWorktreePlan({
+      command: 'archive',
+      targetPath: wt,
+      cwd: mainRepo,
+      apply: true,
+      force: true,
+      listProcessCwds: activeList,
+    });
+    assert.equal(forced.items[0]!.action, 'archive');
+    applyWorktreePlan(forced);
+    assert.equal(existsSync(wt), false);
+  } finally {
+    cleanup();
+  }
 });
