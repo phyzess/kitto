@@ -1,17 +1,19 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { dependencyPlan, executable, npmSpec, npxPackage, optionalJson, piServers } from './dependencies.ts';
 import { isDesktopProfile } from './dsh-profile.ts';
 import { HOST_SPECS } from './hosts/registry.ts';
+import { kittoHome } from './kitto-home.ts';
+import { sameLocation } from './paths.ts';
 import { listSharedPackages } from './pi-settings.ts';
 import { stateHome } from './state-homes.ts';
 import { compareVersions, readVersion } from './version-order.ts';
 import type { HostName, State } from '../types/kitto.d.ts';
 
-export type CapabilityCategory = 'hosts' | 'pi-packages' | 'mcp' | 'deps';
-export const CAPABILITY_CATEGORIES: readonly CapabilityCategory[] = ['hosts', 'pi-packages', 'mcp', 'deps'] as const;
+export type CapabilityCategory = 'hosts' | 'pi-packages' | 'mcp' | 'deps' | 'tools' | 'skills';
+export const CAPABILITY_CATEGORIES: readonly CapabilityCategory[] = ['hosts', 'pi-packages', 'mcp', 'deps', 'tools', 'skills'] as const;
 
 export type UpgradeActionKind = 'upgrade' | 'install' | 'delegated' | 'up-to-date' | 'manual' | 'unreadable';
 
@@ -33,6 +35,20 @@ export interface CapabilityProbeDeps {
   queryLatestNpm?: (pkg: string) => Promise<string | null>;
   probeCli?: (name: HostName) => HostCliProbe;
   hasExecutable?: (name: string) => boolean;
+  capabilitiesPath?: string;
+}
+
+export interface DeclaredTool {
+  name: string;
+  version?: string[];
+  check?: string[];
+  upgrade: string[];
+}
+
+export interface LocalCapabilitiesManifest {
+  tools: DeclaredTool[];
+  skillRepos: string[];
+  skillScanDirs: string[];
 }
 
 export interface CollectCapabilitiesOptions {
@@ -601,6 +617,333 @@ async function collectDeps(
   return actions;
 }
 
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string' && item.trim().length > 0);
+
+async function loadLocalCapabilities(
+  manifestPath: string,
+): Promise<{ ok: true; manifest: LocalCapabilitiesManifest } | { ok: false; error: string }> {
+  if (!existsSync(manifestPath)) {
+    return { ok: true, manifest: { tools: [], skillRepos: [], skillScanDirs: [] } };
+  }
+  let parsed: unknown;
+  try {
+    parsed = await optionalJson(manifestPath, null);
+  } catch (error) {
+    return { ok: false, error: `invalid JSON in ${manifestPath}: ${(error as Error).message}` };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: `${manifestPath} must contain a JSON object.` };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const tools: DeclaredTool[] = [];
+  if (obj.tools !== undefined) {
+    if (!Array.isArray(obj.tools)) return { ok: false, error: `${manifestPath}: "tools" must be an array.` };
+    for (const [index, entry] of obj.tools.entries()) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return { ok: false, error: `${manifestPath}: tools[${index}] must be an object.` };
+      }
+      const raw = entry as Record<string, unknown>;
+      if (typeof raw.name !== 'string' || !raw.name.trim()) {
+        return { ok: false, error: `${manifestPath}: tools[${index}].name must be a non-empty string.` };
+      }
+      if (!isStringArray(raw.upgrade)) {
+        return { ok: false, error: `${manifestPath}: tools[${index}].upgrade must be a non-empty string array.` };
+      }
+      if (raw.version !== undefined && !isStringArray(raw.version)) {
+        return { ok: false, error: `${manifestPath}: tools[${index}].version must be a non-empty string array.` };
+      }
+      if (raw.check !== undefined && !isStringArray(raw.check)) {
+        return { ok: false, error: `${manifestPath}: tools[${index}].check must be a non-empty string array.` };
+      }
+      tools.push({
+        name: raw.name.trim(),
+        upgrade: raw.upgrade,
+        ...(raw.version ? { version: raw.version } : {}),
+        ...(raw.check ? { check: raw.check } : {}),
+      });
+    }
+  }
+  const skillRepos: string[] = [];
+  if (obj.skillRepos !== undefined) {
+    if (!Array.isArray(obj.skillRepos) || !obj.skillRepos.every((item) => typeof item === 'string' && item.trim().length > 0)) {
+      return { ok: false, error: `${manifestPath}: "skillRepos" must be an array of non-empty paths.` };
+    }
+    skillRepos.push(...obj.skillRepos);
+  }
+  const skillScanDirs: string[] = [];
+  if (obj.skillScanDirs !== undefined) {
+    if (!Array.isArray(obj.skillScanDirs) || !obj.skillScanDirs.every((item) => typeof item === 'string' && item.trim().length > 0)) {
+      return { ok: false, error: `${manifestPath}: "skillScanDirs" must be an array of non-empty paths.` };
+    }
+    skillScanDirs.push(...obj.skillScanDirs);
+  }
+  return { ok: true, manifest: { tools, skillRepos, skillScanDirs } };
+}
+
+function collectTools(
+  manifest: LocalCapabilitiesManifest,
+  { target, offline }: { target?: string; offline?: boolean },
+  deps: Required<CapabilityProbeDeps>,
+): UpgradeAction[] {
+  const actions: UpgradeAction[] = [];
+  for (const tool of manifest.tools) {
+    if (target && target !== tool.name) continue;
+    const bin = tool.upgrade[0];
+    if (!deps.hasExecutable(bin)) {
+      actions.push({
+        category: 'tools',
+        name: tool.name,
+        channel: 'external-tool',
+        current: null,
+        target: null,
+        action: 'manual',
+        reason: `executable "${bin}" not found on PATH`,
+      });
+      continue;
+    }
+    let current: string | null = null;
+    if (tool.version) {
+      const [vCmd, ...vArgs] = tool.version;
+      const res = spawnSync(vCmd, vArgs, { encoding: 'utf8', timeout: 8000 });
+      if (!res.error && res.status === 0) {
+        const out = (res.stdout ?? '').trim();
+        current = readVersion(out) || out.split('\n')[0] || null;
+      }
+    }
+    if (tool.check && !offline) {
+      const [cCmd, ...cArgs] = tool.check;
+      const res = spawnSync(cCmd, cArgs, { encoding: 'utf8', timeout: 10_000 });
+      if (res.error) {
+        actions.push({
+          category: 'tools',
+          name: tool.name,
+          channel: 'external-tool',
+          current,
+          target: null,
+          action: 'manual',
+          reason: `${cCmd} check failed: ${res.error.message}`,
+        });
+        continue;
+      }
+      const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim();
+      const firstLine = combined.split('\n').find(Boolean) ?? '';
+      if (res.status === 0 && /up[- ]to[- ]date|already (?:at )?latest|no update/i.test(combined)) {
+        actions.push({
+          category: 'tools',
+          name: tool.name,
+          channel: 'external-tool',
+          current,
+          target: null,
+          action: 'up-to-date',
+          reason: firstLine || 'up to date',
+        });
+        continue;
+      }
+      actions.push({
+        category: 'tools',
+        name: tool.name,
+        channel: 'external-tool',
+        current,
+        target: null,
+        action: 'delegated',
+        command: tool.upgrade,
+        reason: firstLine ? `${firstLine} (delegated: ${tool.upgrade.join(' ')})` : `delegated: ${tool.upgrade.join(' ')}`,
+      });
+      continue;
+    }
+    actions.push({
+      category: 'tools',
+      name: tool.name,
+      channel: 'external-tool',
+      current,
+      target: null,
+      action: 'delegated',
+      command: tool.upgrade,
+      reason: `delegated: ${tool.upgrade.join(' ')}`,
+    });
+  }
+  return actions;
+}
+
+function collectSkills(manifest: LocalCapabilitiesManifest, { target, offline }: { target?: string; offline?: boolean }): UpgradeAction[] {
+  const actions: UpgradeAction[] = [];
+  const candidates: string[] = [...manifest.skillRepos];
+  for (const scanDir of manifest.skillScanDirs) {
+    let isDir = false;
+    try {
+      isDir = existsSync(scanDir) && statSync(scanDir).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) {
+      if (!target || target === basename(scanDir) || target === scanDir) {
+        actions.push({
+          category: 'skills',
+          name: basename(scanDir) || scanDir,
+          channel: 'git-repo',
+          current: null,
+          target: null,
+          action: 'manual',
+          reason: `scan directory not found: ${scanDir}`,
+        });
+      }
+      continue;
+    }
+    for (const entry of readdirSync(scanDir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isDirectory() || entry.isSymbolicLink()) {
+        const full = join(scanDir, entry.name);
+        try {
+          if (statSync(full).isDirectory()) candidates.push(full);
+        } catch {}
+      }
+    }
+  }
+
+  const deduped: string[] = [];
+  for (const dir of candidates) {
+    if (!deduped.some((existing) => sameLocation(existing, dir))) deduped.push(dir);
+  }
+
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  for (const dir of deduped) {
+    const name = basename(dir) || dir;
+    if (target && target !== name && target !== dir) continue;
+    if (!existsSync(dir)) {
+      actions.push({
+        category: 'skills',
+        name,
+        channel: 'git-repo',
+        current: null,
+        target: null,
+        action: 'manual',
+        reason: `directory not found: ${dir}`,
+      });
+      continue;
+    }
+    if (!existsSync(join(dir, '.git'))) {
+      actions.push({
+        category: 'skills',
+        name,
+        channel: 'git-repo',
+        current: null,
+        target: null,
+        action: 'manual',
+        reason: `not a git repository (${dir}); skipped`,
+      });
+      continue;
+    }
+    const status = spawnSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8', timeout: 8000, env: gitEnv });
+    if (status.error || status.status !== 0) {
+      actions.push({
+        category: 'skills',
+        name,
+        channel: 'git-repo',
+        current: null,
+        target: null,
+        action: 'unreadable',
+        reason: `git status failed for ${dir}`,
+      });
+      continue;
+    }
+    const head = spawnSync('git', ['-C', dir, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8', timeout: 8000, env: gitEnv });
+    const current = !head.error && head.status === 0 ? head.stdout.trim() : null;
+    if ((status.stdout ?? '').trim().length > 0) {
+      actions.push({
+        category: 'skills',
+        name,
+        channel: 'git-repo',
+        current,
+        target: null,
+        action: 'manual',
+        reason: `dirty working tree (${dir}); skipped`,
+      });
+      continue;
+    }
+    if (offline) {
+      actions.push({
+        category: 'skills',
+        name,
+        channel: 'git-repo',
+        current,
+        target: null,
+        action: 'delegated',
+        command: ['git', '-C', dir, 'pull', '--ff-only'],
+        reason: `delegated: git -C ${dir} pull --ff-only`,
+      });
+      continue;
+    }
+    const upstream = spawnSync('git', ['-C', dir, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
+      encoding: 'utf8',
+      timeout: 8000,
+      env: gitEnv,
+    });
+    if (upstream.error || upstream.status !== 0) {
+      actions.push({
+        category: 'skills',
+        name,
+        channel: 'git-repo',
+        current,
+        target: null,
+        action: 'manual',
+        reason: `no upstream tracking branch (${dir}); skipped`,
+      });
+      continue;
+    }
+    const fetched = spawnSync('git', ['-C', dir, 'fetch', '--quiet'], { encoding: 'utf8', timeout: 10_000, env: gitEnv });
+    if (fetched.error || fetched.status !== 0) {
+      actions.push({
+        category: 'skills',
+        name,
+        channel: 'git-repo',
+        current,
+        target: null,
+        action: 'manual',
+        reason: `git fetch failed (${dir}); offline or remote unreachable`,
+      });
+      continue;
+    }
+    const behind = spawnSync('git', ['-C', dir, 'rev-list', '--count', 'HEAD..@{u}'], { encoding: 'utf8', timeout: 8000, env: gitEnv });
+    const count = !behind.error && behind.status === 0 ? Number(behind.stdout.trim()) : Number.NaN;
+    if (Number.isNaN(count)) {
+      actions.push({
+        category: 'skills',
+        name,
+        channel: 'git-repo',
+        current,
+        target: null,
+        action: 'manual',
+        reason: `could not compare HEAD with upstream (${dir})`,
+      });
+      continue;
+    }
+    if (count === 0) {
+      actions.push({
+        category: 'skills',
+        name,
+        channel: 'git-repo',
+        current,
+        target: current,
+        action: 'up-to-date',
+        reason: `up to date (${current ?? 'HEAD'})`,
+      });
+    } else {
+      actions.push({
+        category: 'skills',
+        name,
+        channel: 'git-repo',
+        current,
+        target: null,
+        action: 'upgrade',
+        command: ['git', '-C', dir, 'pull', '--ff-only'],
+        reason: `${count} commit${count === 1 ? '' : 's'} behind upstream`,
+      });
+    }
+  }
+  return actions;
+}
+
 export async function collectCapabilities(
   state: State,
   options: CollectCapabilitiesOptions,
@@ -610,8 +953,14 @@ export async function collectCapabilities(
     queryLatestNpm: rawDeps.queryLatestNpm ?? defaultQueryLatestNpm,
     probeCli: rawDeps.probeCli ?? probeHostCli,
     hasExecutable: rawDeps.hasExecutable ?? ((name) => Boolean(executable(name))),
+    capabilitiesPath: rawDeps.capabilitiesPath ?? join(kittoHome(), 'capabilities.json'),
   };
   const actions: UpgradeAction[] = [];
+  let loadedLocal: Awaited<ReturnType<typeof loadLocalCapabilities>> | undefined;
+  const getLocal = async () => {
+    if (!loadedLocal) loadedLocal = await loadLocalCapabilities(deps.capabilitiesPath);
+    return loadedLocal;
+  };
   for (const category of options.categories) {
     if (category === 'hosts') {
       actions.push(...(await collectHosts(state, { target: options.target, version: options.version, offline: options.offline }, deps)));
@@ -621,6 +970,23 @@ export async function collectCapabilities(
       actions.push(...(await collectMcp(state, { target: options.target, offline: options.offline }, deps)));
     } else if (category === 'deps') {
       actions.push(...(await collectDeps(state, { target: options.target, offline: options.offline }, deps)));
+    } else if (category === 'tools' || category === 'skills') {
+      const local = await getLocal();
+      if (!local.ok) {
+        actions.push({
+          category,
+          name: 'capabilities.json',
+          channel: 'manifest',
+          current: null,
+          target: null,
+          action: 'unreadable',
+          reason: local.error,
+        });
+      } else if (category === 'tools') {
+        actions.push(...collectTools(local.manifest, { target: options.target, offline: options.offline }, deps));
+      } else {
+        actions.push(...collectSkills(local.manifest, { target: options.target, offline: options.offline }));
+      }
     }
   }
   return actions;

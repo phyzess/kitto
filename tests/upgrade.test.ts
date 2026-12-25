@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'vitest';
@@ -211,4 +212,131 @@ test('applyUpgrade respects --no-reconcile, reports partial failures without swa
   );
   assert.equal(reconciled, false);
   assert.ok(logs.some((l) => l.includes('Summary: succeeded pi, agy, claude; failed codex; skipped dsh.')));
+});
+
+test('declarative tools and skills via optional capabilities.json handle absent, clean, dirty, non-git, and invalid states', async (t) => {
+  const { base, home, state } = makeFixture(t);
+  const manifestPath = join(home, 'capabilities.json');
+
+  // 1. Absent capabilities.json is a zero-op
+  const emptyPlan = await planUpgrade(state, { only: ['tools', 'skills'], noReconcile: true }, { capabilitiesPath: manifestPath });
+  assert.deepEqual(emptyPlan.actions, []);
+
+  // 2. Build fake external tool + real git skill repos (clean behind, clean up-to-date, dirty) + non-git dir
+  const bin = join(base, 'tool-bin');
+  mkdirSync(bin, { recursive: true });
+  const fakeTool = join(bin, 'plannotator');
+  writeFileSync(
+    fakeTool,
+    `#!${process.execPath}\nif (process.argv[2] === '--version') { console.log('plannotator 0.29.53'); process.exit(0); }\nif (process.argv[2] === 'update' && process.argv[3] === '--check') { console.log('Update available: 0.30.0'); process.exit(0); }\nprocess.exit(0);\n`,
+    { mode: 0o755 },
+  );
+
+  const scanDir = join(base, 'external-skills');
+  mkdirSync(scanDir, { recursive: true });
+  const git = (cwd: string, args: string[]) =>
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    }).trim();
+
+  // Create bare origin + seed commit
+  const origin = join(base, 'origin.git');
+  mkdirSync(origin, { recursive: true });
+  git(origin, ['init', '--bare']);
+
+  const seed = join(base, 'seed');
+  git(base, ['clone', origin, seed]);
+  writeFileSync(join(seed, 'SKILL.md'), 'v1\n');
+  git(seed, ['add', '.']);
+  git(seed, ['commit', '-m', 'v1']);
+  git(seed, ['push', 'origin', 'HEAD']);
+
+  // Clone clean-behind and dirty-repo at v1
+  const cleanBehind = join(scanDir, 'clean-behind');
+  const dirtyRepo = join(scanDir, 'dirty-repo');
+  git(scanDir, ['clone', origin, cleanBehind]);
+  git(scanDir, ['clone', origin, dirtyRepo]);
+  writeFileSync(join(dirtyRepo, 'SKILL.md'), 'local dirty edit\n');
+
+  // Push v2 to origin, then clone clean-current at v2
+  writeFileSync(join(seed, 'SKILL.md'), 'v2\n');
+  git(seed, ['add', '.']);
+  git(seed, ['commit', '-m', 'v2']);
+  git(seed, ['push', 'origin', 'HEAD']);
+  const cleanCurrent = join(scanDir, 'clean-current');
+  git(scanDir, ['clone', origin, cleanCurrent]);
+
+  // Non-git directory under scanDir
+  const nonGit = join(scanDir, 'static-pack');
+  mkdirSync(nonGit, { recursive: true });
+  writeFileSync(join(nonGit, 'README.md'), 'not a git repo\n');
+
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({
+      tools: [
+        { name: 'plannotator', version: [fakeTool, '--version'], check: [fakeTool, 'update', '--check'], upgrade: [fakeTool, 'update'] },
+        { name: 'broken-check-tool', check: ['nonexistent-check-bin-xyz', '--check'], upgrade: [fakeTool, 'update'] },
+        { name: 'missing-tool', upgrade: ['definitely-not-installed-xyz', 'update'] },
+      ],
+      skillRepos: [cleanBehind],
+      skillScanDirs: [scanDir],
+    }),
+  );
+
+  const plan = await planUpgrade(
+    state,
+    { only: ['tools', 'skills'], noReconcile: true },
+    { capabilitiesPath: manifestPath, hasExecutable: (cmd) => cmd === fakeTool },
+  );
+
+  const planTool = plan.actions.find((a) => a.category === 'tools' && a.name === 'plannotator');
+  const brokenCheckTool = plan.actions.find((a) => a.category === 'tools' && a.name === 'broken-check-tool');
+  const missingTool = plan.actions.find((a) => a.category === 'tools' && a.name === 'missing-tool');
+  const behindSkills = plan.actions.filter((a) => a.category === 'skills' && a.name === 'clean-behind');
+  const behindSkill = behindSkills[0];
+  const currentSkill = plan.actions.find((a) => a.category === 'skills' && a.name === 'clean-current');
+  const dirtySkill = plan.actions.find((a) => a.category === 'skills' && a.name === 'dirty-repo');
+  const nonGitSkill = plan.actions.find((a) => a.category === 'skills' && a.name === 'static-pack');
+
+  assert.equal(planTool?.action, 'delegated');
+  assert.equal(planTool?.current, '0.29.53');
+  assert.deepEqual(planTool?.command, [fakeTool, 'update']);
+  assert.equal(brokenCheckTool?.action, 'manual');
+  assert.equal(brokenCheckTool?.command, undefined);
+  assert.match(brokenCheckTool?.reason ?? '', /check failed:/);
+  assert.equal(missingTool?.action, 'manual');
+
+  // clean-behind listed in both skillRepos and skillScanDirs must be deduplicated via sameLocation
+  assert.equal(behindSkills.length, 1);
+  assert.equal(behindSkill?.action, 'upgrade');
+  assert.deepEqual(behindSkill?.command, ['git', '-C', cleanBehind, 'pull', '--ff-only']);
+  assert.equal(currentSkill?.action, 'up-to-date');
+  assert.equal(dirtySkill?.action, 'manual');
+  assert.match(dirtySkill?.reason ?? '', /dirty working tree/);
+  assert.equal(nonGitSkill?.action, 'manual');
+  assert.match(nonGitSkill?.reason ?? '', /not a git repository/);
+
+  // Apply actually fast-forwards clean-behind and leaves dirty-repo untouched
+  const applyRes = await applyUpgrade(state, plan, { home, log: () => {} });
+  assert.deepEqual(applyRes.failed, []);
+  assert.ok(applyRes.succeeded.includes('plannotator'));
+  assert.ok(applyRes.succeeded.includes('clean-behind'));
+  assert.equal(readFileSync(join(cleanBehind, 'SKILL.md'), 'utf8'), 'v2\n');
+  assert.equal(readFileSync(join(dirtyRepo, 'SKILL.md'), 'utf8'), 'local dirty edit\n');
+
+  // 3. Invalid capabilities.json is reported as unreadable and blocks applyUpgrade
+  writeFileSync(manifestPath, '{ broken json');
+  const badPlan = await planUpgrade(state, { only: ['tools'], noReconcile: true }, { capabilitiesPath: manifestPath });
+  assert.equal(badPlan.actions.length, 1);
+  assert.equal(badPlan.actions[0].action, 'unreadable');
+  await assert.rejects(() => applyUpgrade(state, badPlan, { home, log: () => {} }), /Cannot read the current version/);
 });

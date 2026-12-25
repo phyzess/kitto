@@ -37,10 +37,11 @@ const help = `Kitto — portable personal agent configuration
   kitto maintain <operation> [flags]  Run any maintenance operation explicitly (same as top-level commands)
   kitto hosts [--check|--apply] [--host NAME] [--version VERSION] [--json]
                                       Alias for kitto upgrade --only hosts --no-reconcile
-  kitto upgrade [--check|--apply] [--only hosts,pi-packages,mcp,deps] [--target NAME]
+  kitto upgrade [--check|--apply] [--only hosts,pi-packages,mcp,deps,tools,skills] [--target NAME]
                 [--version VERSION] [--no-reconcile] [--json] [--verbose]
-                                      Check or upgrade host CLIs, Pi packages, MCP npx caches, and
-                                      managed dependencies, then reconcile local config via kitto sync --apply.
+                                      Check or upgrade host CLIs, Pi packages, MCP npx caches, managed
+                                      dependencies, and optional local tools/skill repos (capabilities.json),
+                                      then reconcile local config via kitto sync --apply.
   kitto memory init [--dir PATH] [--repo URL] [--branch NAME] [--apply] [--json]
                               Preview or initialize the Private Memory Vault and record state.json memory config
   kitto memory status [--check-remote] [--json]
