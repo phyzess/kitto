@@ -119,7 +119,8 @@ async function dependencyRules(state: State): Promise<DependencyRule[]> {
     if (!['mise', 'pip', 'brew'].includes(manager) || typeof spec !== 'string') throw invalid();
     const [pkg, target] = manager === 'mise' ? npmSpec(spec) : [spec, null];
     if (manager === 'mise') {
-      if (!spec.startsWith('npm:') || !npmName.test(pkg) || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(target || '')) throw invalid();
+      if (!spec.startsWith('npm:') || !npmName.test(pkg) || (target !== null && !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(target)))
+        throw invalid();
     } else if (!name.test(pkg)) throw invalid();
     if (manager !== 'pip' && !rule.executable) throw invalid();
     return { ...rule, package: pkg, target, manager: manager as InstallManager };
@@ -200,8 +201,8 @@ export async function installDependencies(state: State, apply: boolean): Promise
       continue;
     }
     const command = manager === 'pip' ? 'python3' : manager;
-    const args =
-      manager === 'mise' ? ['use', '-g', `npm:${name}@${target}`] : manager === 'pip' ? ['-m', 'pip', 'install', name] : ['install', name];
+    const miseSpec = target ? `npm:${name}@${target}` : `npm:${name}`;
+    const args = manager === 'mise' ? ['use', '-g', miseSpec] : manager === 'pip' ? ['-m', 'pip', 'install', name] : ['install', name];
     if (!executable(command)) {
       blocked.push(`${name} (missing ${command})`);
       console.log(`Missing installer ${command}: ${name} (${reason})`);

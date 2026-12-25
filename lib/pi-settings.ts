@@ -38,6 +38,13 @@ const SECRET_VALUE_PATTERNS = new Map([
 const isObject = (value: unknown): value is ConfigObject => value !== null && typeof value === 'object' && !Array.isArray(value);
 const own = (object: object, key: string) => Object.hasOwn(object, key);
 const contains = (list: unknown[], item: unknown) => list.some((entry) => isDeepStrictEqual(entry, item));
+const samePackage = (a: unknown, b: unknown): boolean => {
+  const ka = packageKey(a as PiPackageSpec);
+  const kb = packageKey(b as PiPackageSpec);
+  if (ka && kb) return ka === kb;
+  return isDeepStrictEqual(a, b);
+};
+const containsPackage = (list: unknown[], item: unknown): boolean => list.some((entry) => samePackage(entry, item));
 const truthy = (value: unknown) =>
   Array.isArray(value) ? value.length > 0 : isObject(value) ? Object.keys(value).length > 0 : Boolean(value);
 
@@ -55,6 +62,17 @@ export function unique<T>(items: T[]): T[] {
   const seen = new Set<string>();
   return items.filter((item) => {
     const key = canonical(item);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function uniquePackages<T>(items: T[]): T[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    const pk = packageKey(item as PiPackageSpec);
+    const key = pk ? `pkg:${pk}` : `val:${canonical(item)}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -186,14 +204,13 @@ export function mergeSettings(
   const skip = new Set(readList(join(localDir, 'packages.skip.txt')).map(packageKey));
   const repoPackages = repoConfig.packages ?? [];
   const machinePackages = machineConfig.packages ?? [];
-  const extra = unique([
-    ...readList(join(localDir, 'packages.txt')),
-    ...machinePackages.filter((item: unknown) => !contains(repoPackages, item) && !contains(previous, item)),
-  ]);
+  const localExtra = readList(join(localDir, 'packages.txt')).filter((item) => !containsPackage(repoPackages, item));
+  const machineExtra = machinePackages.filter((item: unknown) => !containsPackage(repoPackages, item) && !containsPackage(previous, item));
+  const extra = uniquePackages([...machineExtra, ...localExtra]);
   const overrides = loadJson(join(localDir, 'settings.json'), {}) || {};
   let result: ConfigObject = { ...machineConfig, ...repoConfig };
   result = deepMerge(result, overrides);
-  const packages = unique([...repoPackages, ...extra].filter((item) => !skip.has(packageKey(item))));
+  const packages = uniquePackages([...repoPackages, ...extra]).filter((item) => !skip.has(packageKey(item)));
   result.packages = packages;
   const changed = dumpJson(outPath, result);
   const lines = [`settings: ${changed ? 'updated' : 'unchanged'}`];
@@ -209,7 +226,9 @@ export function recordSettings(repoPath: string, machinePath: string, localDir: 
   const repo: PiPackageSpec[] = (loadJson(repoPath, {}) || {}).packages ?? [];
   const machine = (loadJson(machinePath, {}) || {}).packages ?? [];
   const extraPath = join(localDir, 'packages.txt');
-  const extra = unique([...readList(extraPath), ...machine.filter((item: unknown) => !contains(repo, item))]);
+  const localExtra = readList(extraPath).filter((item) => !containsPackage(repo, item));
+  const machineExtra = machine.filter((item: unknown) => !containsPackage(repo, item));
+  const extra = uniquePackages([...machineExtra, ...localExtra]);
   writeList(
     extraPath,
     extra.filter((item) => typeof item === 'string'),
@@ -238,11 +257,11 @@ export function sanitizeSettings(machinePath: string, repoPath: string, localDir
   const skip = readList(join(localDir, 'packages.skip.txt'));
   const repoPackages = [...(repo.packages ?? [])];
   const machinePackages = [...(machine.packages ?? [])];
-  const dropped = machinePackages.filter((item: string) => extra.includes(item) || skip.includes(item));
+  const dropped = machinePackages.filter((item: unknown) => containsPackage(extra, item) || containsPackage(skip, item));
   const additions = machinePackages.filter(
-    (item: string) => !contains(repoPackages, item) && !extra.includes(item) && !skip.includes(item),
+    (item: unknown) => !containsPackage(repoPackages, item) && !containsPackage(extra, item) && !containsPackage(skip, item),
   );
-  const packages = unique([...repoPackages, ...additions]);
+  const packages = uniquePackages([...repoPackages, ...additions]);
   let out: ConfigObject = {};
   for (const key of Object.keys(repo)) {
     if (VOLATILE_KEYS.includes(key)) continue;

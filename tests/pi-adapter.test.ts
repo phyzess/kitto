@@ -380,5 +380,53 @@ test('locking, install failure cleanup, package skip, and mise version check', a
     console.log = log;
     process.env.PATH = prev;
   }
-  assert(lines.some((l) => l.includes('mise use -g npm:dap-mcp-server@0.1.17')));
+  assert(lines.some((l) => l.includes('mise use -g npm:dap-mcp-server')));
+  assert(!lines.some((l) => l.includes('@null')));
+});
+
+test('packageKey deduplication supersedes pinned specs, prunes local packages.txt, and matches pi list', (t: TestContext) => {
+  const f = fixture(t);
+  put(f.shared, {
+    packages: ['npm:@plannotator/pi-extension', 'git:github.com/ayghri/i-have-adhd'],
+  });
+  put(f.machine, {
+    packages: [
+      'npm:@plannotator/pi-extension@0.29.0',
+      'git:github.com/ayghri/i-have-adhd@1ecea1993b7fce257ffbd686c070948b5e07eda6',
+      'npm:personal-ext@2.0.0',
+    ],
+  });
+  mkdirSync(f.local, { recursive: true });
+  writeFileSync(
+    join(f.local, 'packages.txt'),
+    '# stale pinned duplicate + older machine-only pin\nnpm:@plannotator/pi-extension@0.29.0\nnpm:personal-ext@1.0.0\n',
+  );
+
+  mergeSettings(f.shared, f.machine, f.local, f.machine, { previous: ['npm:@plannotator/pi-extension@0.29.0'] });
+  recordSettings(f.shared, f.machine, f.local);
+
+  assert.deepEqual(readJson(f.machine).packages, [
+    'npm:@plannotator/pi-extension',
+    'git:github.com/ayghri/i-have-adhd',
+    'npm:personal-ext@2.0.0',
+  ]);
+  assert.deepEqual(readList(join(f.local, 'packages.txt')), ['npm:personal-ext@2.0.0']);
+
+  // Externally upgraded pinned version on disk is not duplicated or exported as a new upstream addition
+  put(f.machine, {
+    packages: ['npm:@plannotator/pi-extension@0.29.53', 'git:github.com/ayghri/i-have-adhd@deadbeef', 'npm:personal-ext@2.0.0'],
+  });
+  const exported = join(f.base, 'exported-settings.json');
+  sanitizeSettings(f.machine, f.shared, f.local, exported);
+  assert.deepEqual(readJson(exported).packages, ['npm:@plannotator/pi-extension', 'git:github.com/ayghri/i-have-adhd']);
+
+  // stepPackages matches pinned entries reported by `pi list` against unpinned repo specs via packageKey
+  writeFileSync(
+    f.installLog,
+    'User packages:\n  npm:@plannotator/pi-extension@0.29.53\n  git:github.com/ayghri/i-have-adhd@1ecea1993b7fce257ffbd686c070948b5e07eda6\n',
+  );
+  const beforeLog = read(f.installLog);
+  const res = f.ok('pull', { verbose: true });
+  assert.equal(read(f.installLog), beforeLog);
+  assert.doesNotMatch(res.output, /pi install (npm:@plannotator\/pi-extension|git:github\.com\/ayghri\/i-have-adhd)/);
 });

@@ -2,7 +2,7 @@
   "mcpServers": {
     "context7": {
       "command": "npx",
-      "args": ["-y", "@upstash/context7-mcp@4.7.3"]
+      "args": ["-y", "@upstash/context7-mcp"]
     },
     "codegraph": {
       "command": "codegraph",
@@ -23,13 +23,13 @@
     },
     "ast-grep": {
       "command": "npx",
-      "args": ["-y", "ast-grep-mcp@0.0.2"],
+      "args": ["-y", "ast-grep-mcp"],
       "lifecycle": "lazy"
     },
     "chrome-devtools": {
       "enabled": false,
       "command": "npx",
-      "args": ["-y", "chrome-devtools-mcp@1.10.1"],
+      "args": ["-y", "chrome-devtools-mcp"],
       "lifecycle": "lazy"
     }
   }
