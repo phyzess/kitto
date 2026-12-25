@@ -78,7 +78,7 @@ async function inspectConfig(
   };
 }
 
-function formatOperation(operation: AgyMcpOperation): string {
+export function formatOperation(operation: AgyMcpOperation): string {
   const detail = operation.reason ? `: ${operation.reason}` : '';
   return `mcp ${operation.action}: ${operation.name} (agy)${detail}`;
 }

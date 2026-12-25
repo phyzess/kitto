@@ -122,6 +122,7 @@ export interface PiAdapterOptions {
   piHome: string;
   agentsHome: string;
   dryRun?: boolean;
+  verbose?: boolean;
   platform?: string;
   env?: NodeJS.ProcessEnv;
   home?: string;
@@ -138,6 +139,7 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     piHome,
     agentsHome,
     dryRun = false,
+    verbose = true,
     platform = process.platform,
     env = process.env,
     home = homedir(),
@@ -149,6 +151,8 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
   } = options;
   if (!['status', 'pull', 'push'].includes(command)) throw new Error(`unknown command: ${command}`);
   const dry = dryRun && command !== 'status';
+  let unchangedCount = 0;
+  let hasPullMutation = false;
   const local = join(root, 'config/pi/local');
   const commonAgents = join(root, 'config/instructions/common.md');
   const piAgents = join(root, 'config/pi/AGENTS.md');
@@ -157,6 +161,11 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
   const temp = mkdtempSync(join(tmpdir(), 'kitto-pi-'));
   let lock: string | null = null;
 
+  const recordSame = (message: string) => {
+    unchangedCount++;
+    if (verbose) same(message);
+  };
+
   const run = (label: string, action: () => void) => {
     if (dry) info(`[dry-run] ${label}`);
     else action();
@@ -164,9 +173,10 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
 
   const showJsonDiff = (current: string, next: string, label: string) => {
     if (jsonSame(current, next)) {
-      same(`${label}（内容一致，仅格式差异）`);
+      recordSame(`${label}（内容一致，仅格式差异）`);
       return;
     }
+    hasPullMutation = true;
     const result = spawnSync('diff', ['-u', current, next], { encoding: 'utf8' });
     const lines = (result.stdout ?? '').split('\n').slice(2, 60);
     if (lines.at(-1) === '') lines.pop();
@@ -175,9 +185,10 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
 
   const deployFile = (src: string, dst: string, label = dst) => {
     if (existsSync(dst) && statSync(dst).isFile() && sameFileBytes(src, dst)) {
-      same(label);
+      recordSame(label);
       return;
     }
+    hasPullMutation = true;
     info(`${existsSync(dst) && statSync(dst).isFile() ? 'update' : 'create'} ${label}`);
     run(`mkdir -p ${dirname(dst)}`, () => mkdirSync(dirname(dst), { recursive: true }));
     run(`cp -f ${src} ${dst}`, () => writeFileSync(dst, readFileSync(src), { mode: statSync(src).mode & 0o777 }));
@@ -190,9 +201,10 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     }
     const present = existsSync(dst) && statSync(dst).isDirectory();
     if (present && sameTree(src, dst)) {
-      same(label);
+      recordSame(label);
       return;
     }
+    hasPullMutation = true;
     info(`${present ? 'update' : 'create'} ${label}`);
     if (present) run(`rm -rf ${dst}`, () => rmSync(dst, { recursive: true, force: true }));
     run(`mkdir -p ${dirname(dst)}`, () => mkdirSync(dirname(dst), { recursive: true }));
@@ -210,8 +222,9 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
   };
 
   const stepPackages = () => {
-    info('pi 扩展包');
+    if (verbose) info('pi 扩展包');
     if (!executable('pi')) {
+      hasPullMutation = true;
       warn('pi 未安装，跳过（先装 @earendil-works/pi-coding-agent）');
       return;
     }
@@ -220,9 +233,10 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     for (const item of packages) {
       if (!item) continue;
       if (installed.includes(item)) {
-        same(item);
+        recordSame(item);
         continue;
       }
+      hasPullMutation = true;
       info(`pi install ${item}`);
       run(`pi install ${item}`, () => {
         const result = spawnSync('pi', ['install', item], { stdio: 'inherit', env: childEnv });
@@ -238,17 +252,22 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     const out = join(piHome, 'settings.json');
     const target = dry ? join(temp, 'settings.json') : out;
     const repo = join(root, 'config/pi/settings.json');
-    info('settings.json');
     const lines = mergeSettings(repo, out, local, target, { previous: ownedPackages });
-    if (dry && existsSync(out)) showJsonDiff(out, target, 'settings.json');
-    else for (const line of lines) console.log(line);
+    const unchanged = dry && existsSync(out) ? jsonSame(out, target) : lines.length === 1 && lines[0] === 'settings: unchanged';
+    if (unchanged && !verbose) {
+      unchangedCount++;
+    } else {
+      if (!unchanged) hasPullMutation = true;
+      info('settings.json');
+      if (dry && existsSync(out)) showJsonDiff(out, target, 'settings.json');
+      else for (const line of lines) console.log(line);
+    }
     if (!dry) onPackages?.(recordSettings(repo, out, local));
   };
 
   const stepMcp = () => {
     const out = join(piHome, 'mcp.json');
     const target = dry ? join(temp, 'mcp.json') : out;
-    info('mcp.json');
     const lines = mergeMcp(
       join(root, 'config/pi/mcp.json'),
       join(root, 'config/pi/platform', platformKey, 'mcp.json'),
@@ -256,16 +275,30 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
       out,
       target,
     );
-    for (const line of lines) console.log(line);
     const privatePath = join(root, 'config/pi/mcp.private.json');
-    if (existsSync(privatePath) && !readFileSync(privatePath, 'utf8').includes('YOUR_')) {
-      for (const line of indent(mergeMcp(target, privatePath, '', '', target))) console.log(line);
-    } else if (existsSync(privatePath)) warn('mcp.private.json 还含 YOUR_* 占位符，跳过');
-    if (dry && existsSync(out)) showJsonDiff(out, target, 'mcp.json');
+    const hasPrivateFile = existsSync(privatePath);
+    const hasPrivatePlaceholder = hasPrivateFile && readFileSync(privatePath, 'utf8').includes('YOUR_');
+    const privateLines = hasPrivateFile && !hasPrivatePlaceholder ? mergeMcp(target, privatePath, '', '', target) : [];
+    const baseUnchanged = lines[0]?.startsWith('mcp: unchanged') ?? false;
+    const privateUnchanged = !privateLines.length || (privateLines[0]?.startsWith('mcp: unchanged') ?? false);
+    const unchanged =
+      dry && existsSync(out)
+        ? jsonSame(out, target) && !hasPrivatePlaceholder
+        : baseUnchanged && privateUnchanged && !hasPrivatePlaceholder;
+    if (unchanged && !verbose) {
+      unchangedCount++;
+    } else {
+      if (!unchanged) hasPullMutation = true;
+      info('mcp.json');
+      for (const line of lines) console.log(line);
+      if (privateLines.length) for (const line of indent(privateLines)) console.log(line);
+      else if (hasPrivatePlaceholder) warn('mcp.private.json 还含 YOUR_* 占位符，跳过');
+      if (dry && existsSync(out)) showJsonDiff(out, target, 'mcp.json');
+    }
   };
 
   const stepEnv = () => {
-    info('环境变量');
+    if (verbose) info('环境变量');
     const envFile = join(home, '.pi-agent-env');
     let present = existsSync(envFile);
     if (!present)
@@ -273,7 +306,7 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
         lstatSync(envFile);
         present = true;
       } catch {}
-    if (present) same('~/.pi-agent-env（保留本机内容）');
+    if (present) recordSame('~/.pi-agent-env（保留本机内容）');
     else {
       deployFile(join(root, 'config/env.example'), envFile, '~/.pi-agent-env');
       run(`chmod 600 ${envFile}`, () => chmodSync(envFile, 0o600));
@@ -283,14 +316,16 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     if (shell === 'zsh') rc = join(env.ZDOTDIR || home, '.zshrc');
     else if (shell === 'bash') rc = join(home, '.bashrc');
     else {
-      warn('请在你的 shell 启动文件中加载 ~/.pi-agent-env');
+      if (verbose) warn('请在你的 shell 启动文件中加载 ~/.pi-agent-env');
       return;
     }
     if (!existsSync(rc) || !statSync(rc).isFile()) {
+      hasPullMutation = true;
       warn(`启动文件不存在，请手动配置 ${rc} 加载 ~/.pi-agent-env`);
       return;
     }
     if (!readFileSync(rc, 'utf8').includes('pi-agent-env')) {
+      hasPullMutation = true;
       info(`在 ${basename(rc)} 里加 source ~/.pi-agent-env`);
       if (dry) info(`[dry-run] append source line to ${rc}`);
       else appendFileSync(rc, '\n# pi-config: MCP / provider tokens\n[ -f "$HOME/.pi-agent-env" ] && . "$HOME/.pi-agent-env"\n');
@@ -298,7 +333,7 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
   };
 
   const pull = () => {
-    console.log(`\n${tag('cyan', '==> pull', `  仓库 ${root} -> 本机 ${piHome} (platform: ${platformKey})`)}\n`);
+    if (verbose) console.log(`\n${tag('cyan', '==> pull', `  仓库 ${root} -> 本机 ${piHome} (platform: ${platformKey})`)}\n`);
     run(`mkdir -p ${local}`, () => {
       mkdirSync(local, { recursive: true });
     });
@@ -308,11 +343,17 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     deployFile(composeSource(join(temp, 'AGENTS.md')), join(piHome, 'AGENTS.md'), '~/.pi/agent/AGENTS.md');
     deployFile(join(root, 'config/pi/i-have-adhd-always'), join(piHome, '.i-have-adhd-always'), '~/.pi/agent/.i-have-adhd-always');
     stepEnv();
-    console.log('');
-    if (dry) ok('dry-run 结束，未落盘');
-    else {
-      ok('pull 完成（新会话或 /reload 生效）');
-      if (executable('pi')) info('校验: pi list && pi mcp list');
+    if (verbose) {
+      console.log('');
+      if (dry) ok('dry-run 结束，未落盘');
+      else {
+        ok('pull 完成（新会话或 /reload 生效）');
+        if (executable('pi')) info('校验: pi list && pi mcp list');
+      }
+    } else if (!hasPullMutation) {
+      console.log(`pi: unchanged (${unchangedCount} items; --verbose to list).`);
+    } else if (unchangedCount > 0) {
+      console.log(`pi: ${unchangedCount} unchanged (--verbose to list).`);
     }
   };
 

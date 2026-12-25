@@ -174,7 +174,7 @@ test('kitto hosts leaves Desktop app-managed, newer hosts, build metadata, and u
   good(f.cli('setup', '--agents', 'codex', '--source', f.source));
   withRemote(f);
   const tools = hostsTools(f, { versions: { pi: '1.0.0', codex: '0.169.0', dsh: '0.1.0' } });
-  assert.match(f.cli('update', '--check').stdout, /Host CLIs \(Kitto never upgrades them/);
+  assert.doesNotMatch(f.cli('update', '--check').stdout, /Host CLIs \(Kitto never upgrades them/);
   good(tools.run('hosts', '--apply'));
   assert.deepEqual(
     tools.installs().map((c) => c.args[2]),

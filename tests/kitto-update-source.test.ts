@@ -27,7 +27,7 @@ test('update preview handles app-managed DSH desktop and writes nothing', (t) =>
     before = snapshot(home);
   const preview = f.cli('update', '--check');
   good(preview);
-  assert.match(preview.stdout, /dsh: app-managed .*upgrade through DeepSeek Harness Desktop/);
+  assert.doesNotMatch(preview.stdout, /Host CLIs/);
   assert.match(preview.stdout, /Preview only/);
   assert.deepEqual(snapshot(home), before);
 });

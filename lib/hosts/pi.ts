@@ -16,9 +16,15 @@ export interface PiAdapterDeps {
   home?: string;
   run?: RunFunction;
   sync?: typeof syncCommand;
+  verbose?: boolean;
 }
 
-export function createPiAdapter({ home = kittoHome(), run = defaultRun, sync = syncCommand }: PiAdapterDeps = {}): PiAdapter {
+export function createPiAdapter({
+  home = kittoHome(),
+  run = defaultRun,
+  sync = syncCommand,
+  verbose = true,
+}: PiAdapterDeps = {}): PiAdapter {
   const runtime = join(home, 'runtime');
   const piEnv = (state: State) => ({ ...process.env, PI_CODING_AGENT_DIR: state.piHome });
   return {
@@ -29,10 +35,10 @@ export function createPiAdapter({ home = kittoHome(), run = defaultRun, sync = s
       hostAction('pi', 'pi-pull', 'bash sync.sh pull', {
         phase: 'sync',
         preview: async () => {
-          sync(state, 'pull', false);
+          sync(state, 'pull', false, { verbose });
         },
         apply: async () => {
-          sync(state, 'pull', true);
+          sync(state, 'pull', true, { verbose });
         },
       }),
     ],

@@ -22,7 +22,7 @@ import { atomicJson, present, readJson, replaceDirectory, treeHash } from './fs-
 import { allowStaleLockBreak, locked } from './locks.ts';
 import { available, GIT_NETWORK_TIMEOUT_MS, git, run } from './process.ts';
 import { adapterFor, connectNative } from './hosts/index.ts';
-import { configurationPlan, deploy, sourceRevision } from './kitto-sync.ts';
+import { configurationPlan, deploy, renderConfigurationPlan, sourceRevision } from './kitto-sync.ts';
 import { SELF_UPDATE_HANDOFF_ENV, buildSourceRuntime, planSourceRuntimeBuild, type SourceRuntimePlan } from './source-runtime.ts';
 import {
   applyLauncherRemoval,
@@ -34,7 +34,7 @@ import {
   toolNodeStatus,
 } from './tool-node.ts';
 import { HOST_NAMES, HOST_SPECS, isHostName } from './hosts/registry.ts';
-import { availableHost, checkSelectedHosts, hostCliVersions, installMissingHosts } from './hosts/cli.ts';
+import { availableHost, checkSelectedHosts, installMissingHosts } from './hosts/cli.ts';
 import type { HostAction } from './hosts/action.ts';
 import type { HostName, RuntimeRecord, State } from '../types/kitto.d.ts';
 import { stateHome } from './state-homes.ts';
@@ -324,7 +324,7 @@ async function refreshRuntime(
   const home = kittoHome(),
     runtime = join(home, 'runtime');
   const fromInstalledRuntime = sameLocation(packageRoot, runtime);
-  const current = state.version;
+  const current = state.runtimeCommit?.slice(0, 7) ?? state.runtimeHash?.slice(0, 7) ?? 'installed';
   if (!apply) {
     if (fromInstalledRuntime) {
       if (sourcePlan?.isKittoSource) {
@@ -336,7 +336,7 @@ async function refreshRuntime(
         } else if (remoteAhead) {
           console.log(`Runtime: ${current} (source checkout will be checked and rebuilt if code changed after fast-forward).`);
         } else {
-          console.log(`Runtime: ${current} (source code unchanged; build skipped).`);
+          console.log(`Runtime: up to date (${current}; source code unchanged; build skipped).`);
         }
       } else {
         console.log(
@@ -344,18 +344,27 @@ async function refreshRuntime(
         );
       }
     } else {
-      const next = (await json(join(packageRoot, 'package.json'))).version;
-      console.log(
-        next === current
-          ? `Runtime: ${current} (re-synced from the executing package only if its files differ).`
-          : `Runtime: ${current} -> ${next} (the previous verified version stays recoverable).`,
-      );
+      const nextCommit = sourcePlan?.isKittoSource ? sourceRevision(state.source).commit.slice(0, 7) : null;
+      const nextVersion = (await json(join(packageRoot, 'package.json'))).version;
+      if (nextCommit) {
+        console.log(
+          nextCommit === current
+            ? `Runtime: ${current} (re-synced from the executing package only if its files differ).`
+            : `Runtime: ${current} -> ${nextCommit} (the previous verified runtime stays recoverable).`,
+        );
+      } else {
+        console.log(
+          nextVersion === state.version
+            ? `Runtime: ${current} (re-synced from the executing package only if its files differ).`
+            : `Runtime: ${current} -> executing package (the previous verified runtime stays recoverable).`,
+        );
+      }
     }
     return undefined;
   }
   if (fromInstalledRuntime) {
     if (sourcePlan?.isKittoSource && !sourcePlan.needsRefresh) {
-      console.log(`Runtime: ${current} (source code unchanged; build skipped).`);
+      console.log(`Runtime: up to date (${current}; source code unchanged; build skipped).`);
     } else {
       console.log(
         `Runtime: ${current} (the installed maintenance runner cannot replace itself; run update with the intended Kitto package to refresh the code copy).`,
@@ -367,10 +376,11 @@ async function refreshRuntime(
   const pending = { version: (await json(join(installed, 'package.json'))).version, hash: await treeHash(installed) };
   state.pendingRuntime = pending;
   await saveKittoState(home, state);
+  const nextLabel = sourcePlan?.isKittoSource ? sourceRevision(state.source).commit.slice(0, 7) : pending.hash.slice(0, 7);
   console.log(
-    pending.version === current
-      ? `Runtime: ${pending.version} (re-synced; verified after deployment)`
-      : `Runtime: ${current} -> ${pending.version} (verified after deployment; recover keeps ${current} until then)`,
+    pending.hash === state.runtimeHash
+      ? `Runtime: up to date (${nextLabel}; verified after deployment)`
+      : `Runtime: ${current} -> ${nextLabel} (verified after deployment; recover keeps ${current} until then)`,
   );
   return pending;
 }
@@ -547,12 +557,14 @@ export async function update(args: string[] = []): Promise<void> {
     '--no-dotfiles',
     '--rebuild',
     '--skip-pull',
+    '--verbose',
   ];
   const unknown = args.filter((flag: string) => !allowedFlags.includes(flag));
   if (unknown.length) throw new Error(`Unknown update option: ${unknown[0]}. Read the Kitto skill.`);
   const apply = args.includes('--apply');
   const forceRebuild = args.includes('--rebuild');
   const skipPull = args.includes('--skip-pull');
+  const verbose = args.includes('--verbose');
   const isHandoff = process.env[SELF_UPDATE_HANDOFF_ENV] === '1';
   const includePrivate = args.includes('--include-private') ? true : args.includes('--no-include-private') ? false : undefined;
   const dotfiles = args.includes('--dotfiles') ? true : args.includes('--no-dotfiles') ? false : undefined;
@@ -564,8 +576,13 @@ export async function update(args: string[] = []): Promise<void> {
   if (!state || !state.source) throw new Error(`Kitto is not set up in ${home}. Run kitto setup first.`);
   if (state.detached || state.removing)
     throw new Error('Kitto is detached or removal is incomplete. Use setup to reconnect, or finish remove.');
-  console.log(`Kitto ${state.version} update${apply ? '' : ' preview (no writes)'}.`);
-  hostCliVersions(state);
+  let sourceShort: string | null = null;
+  if (await present(state.source)) {
+    try {
+      sourceShort = sourceRevision(state.source).commit.slice(0, 7);
+    } catch {}
+  }
+  console.log(`Kitto update${sourceShort ? ` (source ${sourceShort})` : ''}${apply ? '' : ' preview (no writes)'}.`);
   let handoffEntry: string | undefined;
   const work = async () => {
     if (includePrivate !== undefined) state.includePrivate = includePrivate;
@@ -579,7 +596,7 @@ export async function update(args: string[] = []): Promise<void> {
       if (await present(state.source)) {
         await syncSourceLocation(state, false);
         const plan = await configurationPlan(state);
-        await deploy(state, false, plan);
+        await deploy(state, false, plan, { verbose });
         sourcePlan = await planSourceRuntimeBuild(state, { forceRebuild });
       }
       await refreshRuntime(state, false, sourcePlan, sourceResult.remoteAhead);
@@ -602,18 +619,18 @@ export async function update(args: string[] = []): Promise<void> {
     const plan = await configurationPlan(state);
     const pending = await refreshRuntime(state, true, sourcePlan);
     try {
-      await deploy(state, true, plan);
+      await deploy(state, true, plan, { verbose });
     } catch (error) {
       if (pending)
         console.error(
-          `kitto: runtime ${pending.version} stays unverified because the deployment did not finish. ` +
+          `kitto: runtime ${pending.hash.slice(0, 7)} stays unverified because the deployment did not finish. ` +
             'Rerun `kitto update --apply` to finish, or `kitto setup --recover` to return to the previous runtime.',
         );
       throw error;
     }
     await finalizeRuntime(state, pending, sourcePlan);
     const commit = sourceRevision(state.source).commit.slice(0, 7);
-    const runtimeLabel = state.runtimeCommit ? `${state.version} (${state.runtimeCommit.slice(0, 7)})` : state.version;
+    const runtimeLabel = state.runtimeCommit ? state.runtimeCommit.slice(0, 7) : (state.runtimeHash?.slice(0, 7) ?? 'installed');
     console.log(`Kitto update complete: runtime ${runtimeLabel}, configuration ${commit}. Restart native hosts to load new plugin code.`);
   };
   if (apply) await locked(home, work);
@@ -625,6 +642,7 @@ export async function update(args: string[] = []): Promise<void> {
     else if (includePrivate === false) forwardArgs.push('--no-include-private');
     if (dotfiles === true) forwardArgs.push('--dotfiles');
     else if (dotfiles === false) forwardArgs.push('--no-dotfiles');
+    if (verbose) forwardArgs.push('--verbose');
     const result = spawnSync(nodeBin, [handoffEntry, ...forwardArgs], {
       stdio: 'inherit',
       env: { ...process.env, [SELF_UPDATE_HANDOFF_ENV]: '1' },
@@ -864,8 +882,18 @@ export async function maintain(args: string[]): Promise<void> {
   const allowed: Record<string, string[]> = {
     status: [],
     versions: ['--online', '--json'],
-    sync: ['--apply', '--dotfiles', '--no-dotfiles'],
-    update: ['--check', '--apply', '--include-private', '--no-include-private', '--dotfiles', '--no-dotfiles', '--rebuild', '--skip-pull'],
+    sync: ['--apply', '--dotfiles', '--no-dotfiles', '--verbose'],
+    update: [
+      '--check',
+      '--apply',
+      '--include-private',
+      '--no-include-private',
+      '--dotfiles',
+      '--no-dotfiles',
+      '--rebuild',
+      '--skip-pull',
+      '--verbose',
+    ],
     export: ['--apply'],
     deps: ['--apply'],
     recover: ['--apply'],
@@ -937,7 +965,7 @@ export async function maintain(args: string[]): Promise<void> {
       console.log(
         `path node: v${pathNode} (below the Node ${engineFloor()} floor; kitto-node and the kitto entry use the recorded tool Node)`,
       );
-    await configurationPlan(state);
+    renderConfigurationPlan(await configurationPlan(state), { verbose: true });
     for (const tool of await dependencyPlan(state))
       console.log(`dependency ${tool.available ? 'available' : 'missing'}: ${tool.name} (${tool.reason})`);
     await reportCodeGraphIndexes(state);
@@ -958,7 +986,7 @@ export async function maintain(args: string[]): Promise<void> {
           throw new Error('Choose either --dotfiles or --no-dotfiles for sync.');
         if (flags.includes('--dotfiles')) state.dotfiles = true;
         else if (flags.includes('--no-dotfiles')) state.dotfiles = false;
-        await deploy(state, apply);
+        await deploy(state, apply, undefined, { verbose: flags.includes('--verbose') });
       }
     };
     if (apply) await locked(home, migrateThen(work));

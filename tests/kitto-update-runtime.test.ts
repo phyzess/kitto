@@ -30,7 +30,8 @@ test('kitto update refreshes runtime, checkpoints previous, and maintains self-u
   const before = snapshot(home);
   const preview = b('--check');
   good(preview);
-  assert.match(preview.stdout, /Runtime: 0\.1\.0-test\.1 -> 0\.1\.0-test\.2/);
+  assert.match(preview.stdout, /Runtime: [0-9a-f]{7} -> executing package/);
+  assert.doesNotMatch(preview.stdout, /0\.1\.0-test\.1/);
   assert.deepEqual(snapshot(home), before);
 
   good(b('--apply'));
