@@ -2,7 +2,16 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { dependencyPlan, executable, npmSpec, npxPackage, optionalJson, piServers } from './dependencies.ts';
+import {
+  dependencyPlan,
+  executable,
+  isPipExternallyManaged,
+  npmSpec,
+  npxPackage,
+  optionalJson,
+  pipInstallArgs,
+  piServers,
+} from './dependencies.ts';
 import { isDesktopProfile } from './dsh-profile.ts';
 import { HOST_SPECS } from './hosts/registry.ts';
 import { kittoHome } from './kitto-home.ts';
@@ -35,6 +44,7 @@ export interface CapabilityProbeDeps {
   queryLatestNpm?: (pkg: string) => Promise<string | null>;
   probeCli?: (name: HostName) => HostCliProbe;
   hasExecutable?: (name: string) => boolean;
+  isPipExternallyManaged?: () => boolean;
   capabilitiesPath?: string;
 }
 
@@ -536,7 +546,7 @@ async function collectDeps(
         tool.manager === 'mise'
           ? ['mise', 'use', '-g', tool.target ? `npm:${tool.name}@${tool.target}` : `npm:${tool.name}`]
           : tool.manager === 'pip'
-            ? ['python3', '-m', 'pip', 'install', tool.name]
+            ? ['python3', ...pipInstallArgs(tool.name, { externallyManaged: deps.isPipExternallyManaged() })]
             : ['brew', 'install', tool.name];
       actions.push({
         category: 'deps',
@@ -602,7 +612,10 @@ async function collectDeps(
       }
       continue;
     }
-    const command = tool.manager === 'pip' ? ['python3', '-m', 'pip', 'install', '--upgrade', tool.name] : ['brew', 'upgrade', tool.name];
+    const command =
+      tool.manager === 'pip'
+        ? ['python3', ...pipInstallArgs(tool.name, { upgrade: true, externallyManaged: deps.isPipExternallyManaged() })]
+        : ['brew', 'upgrade', tool.name];
     actions.push({
       category: 'deps',
       name: tool.name,
@@ -953,6 +966,7 @@ export async function collectCapabilities(
     queryLatestNpm: rawDeps.queryLatestNpm ?? defaultQueryLatestNpm,
     probeCli: rawDeps.probeCli ?? probeHostCli,
     hasExecutable: rawDeps.hasExecutable ?? ((name) => Boolean(executable(name))),
+    isPipExternallyManaged: rawDeps.isPipExternallyManaged ?? (() => isPipExternallyManaged()),
     capabilitiesPath: rawDeps.capabilitiesPath ?? join(kittoHome(), 'capabilities.json'),
   };
   const actions: UpgradeAction[] = [];

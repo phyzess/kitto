@@ -663,3 +663,28 @@ test('CLI setup, --include-private, scratch probes, missing MCP source, and main
   assert.match(res.stderr, /MCP sync requires a readable Pi MCP source/);
   assert.equal(existsSync(join(fMissing.kittoHome, 'state.json')), false);
 });
+
+test('legacy unowned pinned npx MCP entries in codex migrate cleanly while custom servers stay preserved', async (t) => {
+  const f = fixture(t);
+  f.writeSource({
+    context7: { command: 'npx', args: ['-y', '@upstash/context7-mcp'] },
+    custom: { command: 'npx', args: ['-y', 'custom-mcp'] },
+  });
+  f.run(['mcp', 'add', 'context7', '--', 'npx', '-y', '@upstash/context7-mcp@4.7.3']);
+  f.run(['mcp', 'add', 'custom', '--', 'my-custom-bin']);
+  // Empty ownership ledger (legacy install)
+  const state = f.state();
+  const plan = await f.plan(state);
+  assert.deepEqual(
+    plan.operations.map((o) => `${o.action}:${o.name}`),
+    ['update:context7', 'conflict:custom'],
+  );
+  await f.apply(state);
+  assert.deepEqual(f.codexState().mcpServers.context7.transport, {
+    type: 'stdio',
+    command: 'npx',
+    args: ['-y', '@upstash/context7-mcp'],
+  });
+  assert.equal(f.codexState().mcpServers.custom.transport.command, 'my-custom-bin');
+  assert.equal((await f.plan(state)).operations.find((o) => o.name === 'context7')?.action, 'same');
+});
