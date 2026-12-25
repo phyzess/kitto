@@ -1,7 +1,7 @@
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { sourceServers } from './codex-mcp.ts';
-import { canonicalHash, hasOwn, isObject, type ConfigObject } from './mcp-common.ts';
+import { canonicalHash, hasOwn, isLegacyPinnedNpxMatch, isObject, type ConfigObject } from './mcp-common.ts';
 import { list, record, release } from './ownership.ts';
 import { stateHome } from './state-homes.ts';
 import type { ReadSource, SourceServer, Transport } from './codex-mcp.ts';
@@ -123,6 +123,12 @@ export async function buildAgyMcpPlan(
       continue;
     }
     if (recorded === undefined) {
+      if (isObject(liveEntry) && isLegacyPinnedNpxMatch(liveEntry, desired)) {
+        nextServers[server.name] = desired;
+        nextOwned[server.name] = desiredHash;
+        operations.push({ name: server.name, action: 'update', hash: desiredHash });
+        continue;
+      }
       operations.push({
         name: server.name,
         action: 'conflict',

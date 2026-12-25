@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dependencyPlan, installDependencies, npxPackage } from '../lib/dependencies.ts';
+import { dependencyPlan, installDependencies, isPipExternallyManaged, npxPackage, pipInstallArgs } from '../lib/dependencies.ts';
 import type { State } from '../types/kitto.d.ts';
 
 test('dependency notes reflect the shared skill and MCP reasons for each executable', async (t) => {
@@ -101,4 +101,41 @@ test('unpinned mise specs and unversioned npx MCP specs never force downgrades o
     process.env.PATH = prevPath;
     console.log = origLog;
   }
+});
+
+test('PEP 668 externally-managed Python uses --user --break-system-packages for pip installs', (t) => {
+  assert.deepEqual(pipInstallArgs('debugpy', { externallyManaged: false }), ['-m', 'pip', 'install', 'debugpy']);
+  assert.deepEqual(pipInstallArgs('debugpy', { externallyManaged: false, upgrade: true }), [
+    '-m',
+    'pip',
+    'install',
+    '--upgrade',
+    'debugpy',
+  ]);
+  assert.deepEqual(pipInstallArgs('debugpy', { externallyManaged: true }), [
+    '-m',
+    'pip',
+    'install',
+    '--user',
+    '--break-system-packages',
+    'debugpy',
+  ]);
+  assert.deepEqual(pipInstallArgs('debugpy', { externallyManaged: true, upgrade: true }), [
+    '-m',
+    'pip',
+    'install',
+    '--user',
+    '--break-system-packages',
+    '--upgrade',
+    'debugpy',
+  ]);
+
+  const bin = mkdtempSync(join(tmpdir(), 'kitto-pep668-'));
+  t.onTestFinished(() => rmSync(bin, { recursive: true, force: true }));
+  const fakeManaged = join(bin, 'python-managed');
+  const fakeVenv = join(bin, 'python-venv');
+  writeFileSync(fakeManaged, `#!${process.execPath}\nconsole.log('1');\n`, { mode: 0o755 });
+  writeFileSync(fakeVenv, `#!${process.execPath}\nconsole.log('0');\n`, { mode: 0o755 });
+  assert.equal(isPipExternallyManaged(fakeManaged), true);
+  assert.equal(isPipExternallyManaged(fakeVenv), false);
 });

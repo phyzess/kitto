@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { npmSpec } from './dependencies.ts';
 import { literalSecretsIn, unresolvedPlaceholdersIn } from './mcp-credentials.ts';
 import { platformOverlay } from './platform.ts';
 
@@ -31,6 +32,30 @@ export function canonicalJson(value: unknown): string {
 
 export function canonicalHash(value: unknown): string {
   return createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+export function isLegacyPinnedNpxMatch(live: ConfigObject, desired: ConfigObject): boolean {
+  if (live.command !== 'npx' || desired.command !== 'npx') return false;
+  if (!Array.isArray(live.args) || !Array.isArray(desired.args) || live.args.length !== desired.args.length) return false;
+  const liveRest: ConfigObject = { ...live };
+  const desiredRest: ConfigObject = { ...desired };
+  delete liveRest.args;
+  delete desiredRest.args;
+  if (canonicalJson(liveRest) !== canonicalJson(desiredRest)) return false;
+
+  let migrated = 0;
+  for (let i = 0; i < live.args.length; i++) {
+    const liveArg = live.args[i];
+    const desiredArg = desired.args[i];
+    if (typeof liveArg !== 'string' || typeof desiredArg !== 'string') return false;
+    if (liveArg === desiredArg) continue;
+    if (liveArg.startsWith('-') || desiredArg.startsWith('-')) return false;
+    const [livePkg, liveVer] = npmSpec(liveArg);
+    const [desiredPkg, desiredVer] = npmSpec(desiredArg);
+    if (!livePkg || livePkg !== desiredPkg || !liveVer || desiredVer !== null) return false;
+    migrated++;
+  }
+  return migrated === 1;
 }
 
 export function scanLiteralCredentials(entry: unknown): string | null {

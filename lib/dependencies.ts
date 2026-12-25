@@ -71,6 +71,28 @@ export function npmSpec(source: string): [string, string | null] {
   return split > 0 ? [spec.slice(0, split), spec.slice(split + 1)] : [spec, null];
 }
 
+export function isPipExternallyManaged(pythonBin: string = 'python3'): boolean {
+  const output = query(pythonBin, [
+    '-c',
+    'import os, sys, sysconfig; print("1" if sys.prefix == sys.base_prefix and os.path.exists(os.path.join(sysconfig.get_path("stdlib") or "", "EXTERNALLY-MANAGED")) else "0")',
+  ]);
+  return output === '1';
+}
+
+export function pipInstallArgs(
+  name: string,
+  { upgrade = false, externallyManaged = isPipExternallyManaged() }: { upgrade?: boolean; externallyManaged?: boolean } = {},
+): string[] {
+  return [
+    '-m',
+    'pip',
+    'install',
+    ...(externallyManaged ? ['--user', '--break-system-packages'] : []),
+    ...(upgrade ? ['--upgrade'] : []),
+    name,
+  ];
+}
+
 export type PiServerEntry = McpServerEntry & { command: string };
 
 export async function piServers(state: State): Promise<Record<string, PiServerEntry>> {
@@ -202,7 +224,7 @@ export async function installDependencies(state: State, apply: boolean): Promise
     }
     const command = manager === 'pip' ? 'python3' : manager;
     const miseSpec = target ? `npm:${name}@${target}` : `npm:${name}`;
-    const args = manager === 'mise' ? ['use', '-g', miseSpec] : manager === 'pip' ? ['-m', 'pip', 'install', name] : ['install', name];
+    const args = manager === 'mise' ? ['use', '-g', miseSpec] : manager === 'pip' ? pipInstallArgs(name) : ['install', name];
     if (!executable(command)) {
       blocked.push(`${name} (missing ${command})`);
       console.log(`Missing installer ${command}: ${name} (${reason})`);

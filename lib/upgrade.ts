@@ -245,10 +245,14 @@ export async function applyUpgrade(state: State, plan: UpgradePlan, deps: ApplyU
     }
 
     let reconciled = false;
-    if (plan.reconcile && failed.length === 0) {
-      log('==> post-upgrade: reconciling local configuration (kitto sync --apply)');
-      await reconcileConfig(state, verbose);
-      reconciled = true;
+    if (plan.reconcile) {
+      if (succeeded.length > 0 || failed.length === 0) {
+        log('==> post-upgrade: reconciling local configuration (kitto sync --apply)');
+        await reconcileConfig(state, verbose);
+        reconciled = true;
+      } else {
+        log('==> post-upgrade: skipped reconciliation (no actions succeeded; run `kitto sync --apply` manually if needed)');
+      }
     }
 
     log(

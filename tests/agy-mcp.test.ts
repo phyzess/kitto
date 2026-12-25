@@ -128,3 +128,44 @@ test('empty and whitespace-only Antigravity configs count as an empty config', a
     assert.deepEqual(written.mcpServers, { codegraph: { command: 'codegraph', args: ['serve', '--mcp'] } });
   }
 });
+
+test('legacy unowned pinned npx MCP entries migrate to versionless while custom conflicts stay preserved', async (t) => {
+  const { source, agyHome } = await makeFixture(t);
+  await writeFile(
+    join(source, 'config/pi/mcp.json'),
+    JSON.stringify({
+      mcpServers: {
+        context7: { command: 'npx', args: ['-y', '@upstash/context7-mcp'] },
+        'ast-grep': { command: 'npx', args: ['-y', 'ast-grep-mcp'] },
+        custom: { command: 'npx', args: ['-y', 'custom-mcp'] },
+      },
+    }),
+  );
+  const mcpPath = join(agyHome, 'mcp_config.json');
+  await writeFile(
+    mcpPath,
+    JSON.stringify({
+      mcpServers: {
+        context7: { command: 'npx', args: ['-y', '@upstash/context7-mcp@4.7.3'] },
+        'ast-grep': { command: 'npx', args: ['-y', 'ast-grep-mcp@0.0.2'] },
+        custom: { command: 'npx', args: ['-y', 'custom-mcp@1.0.0'], env: { MY_KEY: '1' } },
+      },
+    }),
+  );
+  // Empty ownership ledger (legacy install before ownership tracking)
+  const state: State = { schema: 2, source, agents: ['agy'], agyHome };
+  const plan = await planAgyMcp(state, { log: () => {} });
+  assert.deepEqual(
+    plan.operations.map((op) => [op.name, op.action]),
+    [
+      ['context7', 'update'],
+      ['ast-grep', 'update'],
+      ['custom', 'conflict'],
+    ],
+  );
+  await applyAgyMcp(state, { log: () => {}, warn: () => {} });
+  const written = JSON.parse(await readFile(mcpPath, 'utf8'));
+  assert.deepEqual(written.mcpServers.context7, { command: 'npx', args: ['-y', '@upstash/context7-mcp'] });
+  assert.deepEqual(written.mcpServers['ast-grep'], { command: 'npx', args: ['-y', 'ast-grep-mcp'] });
+  assert.deepEqual(written.mcpServers.custom, { command: 'npx', args: ['-y', 'custom-mcp@1.0.0'], env: { MY_KEY: '1' } });
+});

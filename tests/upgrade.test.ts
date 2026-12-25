@@ -186,7 +186,7 @@ test('applyUpgrade respects --no-reconcile, reports partial failures without swa
   assert.equal(reconciled, false);
   assert.deepEqual(pinResult.succeeded, ['dsh']);
 
-  // Partial failure: runs remaining items, skips reconcile, and throws aggregated error
+  // Partial failure: runs remaining items, still reconciles succeeded items, and throws aggregated error
   const multiPlan = await planUpgrade(
     state,
     { only: ['hosts'] },
@@ -210,8 +210,29 @@ test('applyUpgrade respects --no-reconcile, reports partial failures without swa
       }),
     /codex: simulated codex failure/,
   );
-  assert.equal(reconciled, false);
+  assert.equal(reconciled, true);
+  assert.ok(logs.some((l) => l.includes('post-upgrade: reconciling local configuration')));
   assert.ok(logs.some((l) => l.includes('Summary: succeeded pi, agy, claude; failed codex; skipped dsh.')));
+
+  // Total failure: skips reconcile and logs explicit guidance
+  reconciled = false;
+  const allFailLogs: string[] = [];
+  await assert.rejects(
+    () =>
+      applyUpgrade(state, multiPlan, {
+        home,
+        runCommand: (cmd) => {
+          throw new Error(`simulated ${cmd[0]} failure`);
+        },
+        reconcileConfig: async () => {
+          reconciled = true;
+        },
+        log: (...a) => allFailLogs.push(a.join(' ')),
+      }),
+    /pi: simulated pi failure/,
+  );
+  assert.equal(reconciled, false);
+  assert.ok(allFailLogs.some((l) => l.includes('skipped reconciliation') && l.includes('kitto sync --apply')));
 });
 
 test('declarative tools and skills via optional capabilities.json handle absent, clean, dirty, non-git, and invalid states', async (t) => {

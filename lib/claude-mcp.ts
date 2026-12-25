@@ -2,7 +2,7 @@ import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { sourceServers } from './codex-mcp.ts';
-import { canonicalHash, hasOwn, isObject, type ConfigObject } from './mcp-common.ts';
+import { canonicalHash, hasOwn, isLegacyPinnedNpxMatch, isObject, type ConfigObject } from './mcp-common.ts';
 import { list, record, release } from './ownership.ts';
 import { sameLocation } from './paths.ts';
 import { stateHome } from './state-homes.ts';
@@ -136,6 +136,12 @@ export async function buildClaudeMcpPlan(
       continue;
     }
     if (recorded === undefined) {
+      if (isObject(liveEntry) && isLegacyPinnedNpxMatch(liveEntry, desired)) {
+        nextServers[server.name] = desired;
+        nextOwned[server.name] = desiredHash;
+        operations.push({ name: server.name, action: 'update', hash: desiredHash });
+        continue;
+      }
       operations.push({
         name: server.name,
         action: 'conflict',

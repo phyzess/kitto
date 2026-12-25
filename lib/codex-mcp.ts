@@ -4,7 +4,15 @@ import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bearerCredentialReference, transportCredentialProblem } from './mcp-credentials.ts';
-import { canonicalHash, hasOwn, isObject, loadMergedPiMcpServers, scanLiteralCredentials, type ConfigObject } from './mcp-common.ts';
+import {
+  canonicalHash,
+  hasOwn,
+  isLegacyPinnedNpxMatch,
+  isObject,
+  loadMergedPiMcpServers,
+  scanLiteralCredentials,
+  type ConfigObject,
+} from './mcp-common.ts';
 import { forgetPending as forgetPendingEntry, get, list as ledgerList, markPending, promote, recordedHash, release } from './ownership.ts';
 import type { State } from '../types/kitto.d.ts';
 
@@ -15,7 +23,7 @@ export type SourceServer = { name: string; skip: string } | { name: string; skip
 export type McpAction = 'add' | 'update' | 'same' | 'skip' | 'conflict' | 'remove' | 'adopt' | 'forget' | 'forgetPending';
 
 export type McpOperation =
-  | { name: string; action: 'add' | 'update'; transport: Transport; hash: string; reason?: string }
+  | { name: string; action: 'add' | 'update'; transport: Transport; hash: string; expectedHash?: string; reason?: string }
   | { name: string; action: 'adopt'; hash: string; reason?: string }
   | { name: string; action: Exclude<McpAction, 'add' | 'update' | 'adopt'>; reason?: string; hash?: string };
 
@@ -280,6 +288,16 @@ export function buildMcpPlan({
       continue;
     }
     if (!hasOwn(owned, server.name)) {
+      if (transport && extras.length === 0 && liveHash && isLegacyPinnedNpxMatch(transport, server.transport)) {
+        operations.push({
+          name: server.name,
+          action: 'update',
+          transport: server.transport,
+          hash: server.hash,
+          expectedHash: liveHash,
+        });
+        continue;
+      }
       operations.push({ name: server.name, action: 'conflict', reason: 'same-name MCP server is not owned by Kitto' });
       continue;
     }
@@ -595,7 +613,7 @@ export async function applyCodexMcp(
           continue;
         }
       } else {
-        const check = verifyLive(operation.name, confirmedHash(state, operation.name), run, env);
+        const check = verifyLive(operation.name, operation.expectedHash ?? confirmedHash(state, operation.name), run, env);
         if (check.problem) {
           warn(`mcp conflict: ${operation.name} (codex): ${check.problem}; preserved`);
           continue;
