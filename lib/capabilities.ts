@@ -714,9 +714,21 @@ function collectTools(
     if (tool.check && !offline) {
       const [cCmd, ...cArgs] = tool.check;
       const res = spawnSync(cCmd, cArgs, { encoding: 'utf8', timeout: 10_000 });
+      if (res.error) {
+        actions.push({
+          category: 'tools',
+          name: tool.name,
+          channel: 'external-tool',
+          current,
+          target: null,
+          action: 'manual',
+          reason: `${cCmd} check failed: ${res.error.message}`,
+        });
+        continue;
+      }
       const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim();
       const firstLine = combined.split('\n').find(Boolean) ?? '';
-      if (!res.error && res.status === 0 && /up[- ]to[- ]date|already (?:at )?latest|no update/i.test(combined)) {
+      if (res.status === 0 && /up[- ]to[- ]date|already (?:at )?latest|no update/i.test(combined)) {
         actions.push({
           category: 'tools',
           name: tool.name,
@@ -758,7 +770,13 @@ function collectSkills(manifest: LocalCapabilitiesManifest, { target, offline }:
   const actions: UpgradeAction[] = [];
   const candidates: string[] = [...manifest.skillRepos];
   for (const scanDir of manifest.skillScanDirs) {
-    if (!existsSync(scanDir) || !statSync(scanDir).isDirectory()) {
+    let isDir = false;
+    try {
+      isDir = existsSync(scanDir) && statSync(scanDir).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) {
       if (!target || target === basename(scanDir) || target === scanDir) {
         actions.push({
           category: 'skills',

@@ -284,8 +284,10 @@ test('declarative tools and skills via optional capabilities.json handle absent,
     JSON.stringify({
       tools: [
         { name: 'plannotator', version: [fakeTool, '--version'], check: [fakeTool, 'update', '--check'], upgrade: [fakeTool, 'update'] },
+        { name: 'broken-check-tool', check: ['nonexistent-check-bin-xyz', '--check'], upgrade: [fakeTool, 'update'] },
         { name: 'missing-tool', upgrade: ['definitely-not-installed-xyz', 'update'] },
       ],
+      skillRepos: [cleanBehind],
       skillScanDirs: [scanDir],
     }),
   );
@@ -297,8 +299,10 @@ test('declarative tools and skills via optional capabilities.json handle absent,
   );
 
   const planTool = plan.actions.find((a) => a.category === 'tools' && a.name === 'plannotator');
+  const brokenCheckTool = plan.actions.find((a) => a.category === 'tools' && a.name === 'broken-check-tool');
   const missingTool = plan.actions.find((a) => a.category === 'tools' && a.name === 'missing-tool');
-  const behindSkill = plan.actions.find((a) => a.category === 'skills' && a.name === 'clean-behind');
+  const behindSkills = plan.actions.filter((a) => a.category === 'skills' && a.name === 'clean-behind');
+  const behindSkill = behindSkills[0];
   const currentSkill = plan.actions.find((a) => a.category === 'skills' && a.name === 'clean-current');
   const dirtySkill = plan.actions.find((a) => a.category === 'skills' && a.name === 'dirty-repo');
   const nonGitSkill = plan.actions.find((a) => a.category === 'skills' && a.name === 'static-pack');
@@ -306,8 +310,13 @@ test('declarative tools and skills via optional capabilities.json handle absent,
   assert.equal(planTool?.action, 'delegated');
   assert.equal(planTool?.current, '0.29.53');
   assert.deepEqual(planTool?.command, [fakeTool, 'update']);
+  assert.equal(brokenCheckTool?.action, 'manual');
+  assert.equal(brokenCheckTool?.command, undefined);
+  assert.match(brokenCheckTool?.reason ?? '', /check failed:/);
   assert.equal(missingTool?.action, 'manual');
 
+  // clean-behind listed in both skillRepos and skillScanDirs must be deduplicated via sameLocation
+  assert.equal(behindSkills.length, 1);
   assert.equal(behindSkill?.action, 'upgrade');
   assert.deepEqual(behindSkill?.command, ['git', '-C', cleanBehind, 'pull', '--ff-only']);
   assert.equal(currentSkill?.action, 'up-to-date');
