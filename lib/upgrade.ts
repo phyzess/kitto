@@ -211,13 +211,18 @@ export async function applyUpgrade(state: State, plan: UpgradePlan, deps: ApplyU
       );
     }
 
+    const nameCounts = new Map<string, number>();
+    for (const item of plan.actions) nameCounts.set(item.name, (nameCounts.get(item.name) ?? 0) + 1);
+    const labelOf = (item: UpgradeAction) => ((nameCounts.get(item.name) ?? 0) > 1 ? `${item.category}/${item.name}` : item.name);
+
     const actionable = plan.actions.filter((item) => executableActions.has(item.action) && item.command?.length);
-    const skipped = plan.actions.filter((item) => !actionable.includes(item)).map((item) => item.name);
+    const skipped = plan.actions.filter((item) => !actionable.includes(item)).map(labelOf);
     const succeeded: string[] = [];
     const failed: Array<{ name: string; error: string }> = [];
 
     for (const item of actionable) {
       const cmd = item.command!;
+      const label = labelOf(item);
       log(`==> [${item.category}] ${item.name}: ${cmd.join(' ')}`);
       try {
         runCommand(cmd);
@@ -236,11 +241,11 @@ export async function applyUpgrade(state: State, plan: UpgradePlan, deps: ApplyU
           }
           log(`    verified ${item.name} ${verified.current}`);
         }
-        succeeded.push(item.name);
+        succeeded.push(label);
       } catch (error) {
         const message = (error as Error).message;
-        failed.push({ name: item.name, error: message });
-        log(`    failed ${item.name}: ${message}`);
+        failed.push({ name: label, error: message });
+        log(`    failed ${label}: ${message}`);
       }
     }
 

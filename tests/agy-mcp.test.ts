@@ -137,6 +137,7 @@ test('legacy unowned pinned npx MCP entries migrate to versionless while custom 
       mcpServers: {
         context7: { command: 'npx', args: ['-y', '@upstash/context7-mcp'] },
         'ast-grep': { command: 'npx', args: ['-y', 'ast-grep-mcp'] },
+        codegraph: { command: 'codegraph', args: ['serve', '--mcp'] },
         custom: { command: 'npx', args: ['-y', 'custom-mcp'] },
       },
     }),
@@ -148,6 +149,7 @@ test('legacy unowned pinned npx MCP entries migrate to versionless while custom 
       mcpServers: {
         context7: { command: 'npx', args: ['-y', '@upstash/context7-mcp@4.7.3'] },
         'ast-grep': { command: 'npx', args: ['-y', 'ast-grep-mcp@0.0.2'] },
+        codegraph: { command: 'codegraph', args: ['serve', '--mcp'] },
         custom: { command: 'npx', args: ['-y', 'custom-mcp@1.0.0'], env: { MY_KEY: '1' } },
       },
     }),
@@ -160,6 +162,7 @@ test('legacy unowned pinned npx MCP entries migrate to versionless while custom 
     [
       ['context7', 'update'],
       ['ast-grep', 'update'],
+      ['codegraph', 'same'],
       ['custom', 'conflict'],
     ],
   );

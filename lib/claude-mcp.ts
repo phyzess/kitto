@@ -136,6 +136,11 @@ export async function buildClaudeMcpPlan(
       continue;
     }
     if (recorded === undefined) {
+      if (liveHash === desiredHash) {
+        nextOwned[server.name] = desiredHash;
+        operations.push({ name: server.name, action: 'same', hash: desiredHash });
+        continue;
+      }
       if (isObject(liveEntry) && isLegacyPinnedNpxMatch(liveEntry, desired)) {
         nextServers[server.name] = desired;
         nextOwned[server.name] = desiredHash;

@@ -51,7 +51,7 @@ export function createCodexAdapter({
       hostAction('codex', 'sync-mcp', 'sync Kitto MCP servers into the Codex config', {
         phase: 'post-skills',
         apply: async () => {
-          await syncMcp(state, { save: () => atomicJson(statePath, state) });
+          await syncMcp(state, { save: () => atomicJson(statePath, state), warn: () => {} });
         },
       }),
     ],

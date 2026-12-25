@@ -360,4 +360,40 @@ test('declarative tools and skills via optional capabilities.json handle absent,
   assert.equal(badPlan.actions.length, 1);
   assert.equal(badPlan.actions[0].action, 'unreadable');
   await assert.rejects(() => applyUpgrade(state, badPlan, { home, log: () => {} }), /Cannot read the current version/);
+
+  // 4. Colliding names across categories are disambiguated as category/name in Summary
+  const collidingPlan = {
+    categories: ['mcp' as const, 'deps' as const],
+    actions: [
+      {
+        category: 'mcp' as const,
+        name: 'ast-grep',
+        channel: 'npx',
+        current: null,
+        target: null,
+        action: 'delegated' as const,
+        command: ['echo', 'mcp'],
+        reason: 'refresh',
+      },
+      {
+        category: 'deps' as const,
+        name: 'ast-grep',
+        channel: 'brew',
+        current: null,
+        target: null,
+        action: 'delegated' as const,
+        command: ['echo', 'deps'],
+        reason: 'upgrade',
+      },
+    ],
+    reconcile: false,
+  };
+  const collidingLogs: string[] = [];
+  const collidingRes = await applyUpgrade(state, collidingPlan, {
+    home,
+    runCommand: () => {},
+    log: (...a) => collidingLogs.push(a.join(' ')),
+  });
+  assert.deepEqual(collidingRes.succeeded, ['mcp/ast-grep', 'deps/ast-grep']);
+  assert.ok(collidingLogs.some((l) => l.includes('Summary: succeeded mcp/ast-grep, deps/ast-grep;')));
 });
