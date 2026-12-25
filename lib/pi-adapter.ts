@@ -19,7 +19,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { executable } from './dependencies.ts';
 import { processAlive } from './process-alive.ts';
 import { platformOverlay } from './platform.ts';
-import type { PiPackageSpec } from './package-key.ts';
+import { packageKey, type PiPackageSpec } from './package-key.ts';
 import {
   type ConfigObject,
   composeAgents,
@@ -229,10 +229,17 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
       return;
     }
     const packages = listSharedPackages(join(root, 'config/pi/settings.json'), join(local, 'packages.skip.txt'));
-    const installed = spawnSync('pi', ['list'], { encoding: 'utf8', env: childEnv }).stdout ?? '';
+    const installedOutput = spawnSync('pi', ['list'], { encoding: 'utf8', env: childEnv }).stdout ?? '';
+    const installedKeys = new Set(
+      installedOutput
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => packageKey(line)),
+    );
     for (const item of packages) {
       if (!item) continue;
-      if (installed.includes(item)) {
+      if (installedKeys.has(packageKey(item))) {
         recordSame(item);
         continue;
       }

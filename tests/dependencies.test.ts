@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dependencyPlan } from '../lib/dependencies.ts';
+import { dependencyPlan, installDependencies, npxPackage } from '../lib/dependencies.ts';
+import type { State } from '../types/kitto.d.ts';
 
 test('dependency notes reflect the shared skill and MCP reasons for each executable', async (t) => {
   const source = mkdtempSync(join(tmpdir(), 'kitto-dependencies-'));
@@ -37,4 +38,67 @@ test('dependency notes reflect the shared skill and MCP reasons for each executa
       ['plain-tool', undefined],
     ],
   );
+});
+
+test('unpinned mise specs and unversioned npx MCP specs never force downgrades or emit @null', async (t) => {
+  assert.deepEqual(npxPackage({ command: 'npx', args: ['-y', '@upstash/context7-mcp'] }), ['@upstash/context7-mcp', null]);
+  assert.deepEqual(npxPackage({ command: 'npx', args: ['-y', 'ast-grep-mcp'] }), ['ast-grep-mcp', null]);
+
+  const base = mkdtempSync(join(tmpdir(), 'kitto-dependencies-unpinned-'));
+  t.onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+  const source = join(base, 'repo');
+  const bin = join(base, 'bin');
+  mkdirSync(join(source, 'config/pi'), { recursive: true });
+  mkdirSync(bin, { recursive: true });
+
+  writeFileSync(
+    join(source, 'config/dependencies.json'),
+    JSON.stringify([
+      { piCommand: 'dap-mcp-server', executable: 'dap-mcp-server', install: { mise: 'npm:dap-mcp-server' } },
+      { piNpx: 'ast-grep-mcp', executable: 'ast-grep', install: { mise: 'npm:@ast-grep/cli' } },
+    ]),
+  );
+  writeFileSync(
+    join(source, 'config/pi/mcp.json'),
+    JSON.stringify({
+      mcpServers: {
+        'dap-debug': { command: 'dap-mcp-server', args: [] },
+        'ast-grep': { command: 'npx', args: ['-y', 'ast-grep-mcp'] },
+      },
+    }),
+  );
+  writeFileSync(join(bin, 'mise'), `#!${process.execPath}\nif (process.argv[2] === 'current') console.log('9.9.9');\n`, { mode: 0o755 });
+  // Only ast-grep is installed on PATH (at a newer version 9.9.9); dap-mcp-server is missing
+  writeFileSync(join(bin, 'ast-grep'), `#!${process.execPath}\n`, { mode: 0o755 });
+
+  const prevPath = process.env.PATH;
+  const origLog = console.log;
+  const lines: string[] = [];
+  process.env.PATH = `${bin}`;
+  console.log = (...args: unknown[]) => lines.push(args.join(' '));
+  try {
+    const state: State = { schema: 2, source, agents: ['pi'], piHome: join(base, 'pi-home') };
+    const plan = await dependencyPlan(state);
+    const astGrep = plan.find((item) => item.name === '@ast-grep/cli');
+    const dap = plan.find((item) => item.name === 'dap-mcp-server');
+    assert.equal(astGrep?.target, null);
+    assert.equal(astGrep?.available, true);
+    assert.equal(dap?.target, null);
+    assert.equal(dap?.available, false);
+
+    await installDependencies(state, false);
+    assert.ok(lines.some((line) => line.includes('Available: @ast-grep/cli')));
+    assert.ok(lines.some((line) => line.includes('Would run: mise use -g npm:dap-mcp-server (Pi MCP dap-debug)')));
+    assert.ok(!lines.some((line) => line.includes('@null')));
+
+    // Invalid mise version spec is still rejected
+    writeFileSync(
+      join(source, 'config/dependencies.json'),
+      JSON.stringify([{ piCommand: 'dap-mcp-server', executable: 'dap-mcp-server', install: { mise: 'npm:dap-mcp-server@not-a-semver' } }]),
+    );
+    await assert.rejects(() => dependencyPlan(state), /Invalid dependency declaration/);
+  } finally {
+    process.env.PATH = prevPath;
+    console.log = origLog;
+  }
 });
