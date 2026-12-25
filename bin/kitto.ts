@@ -36,9 +36,11 @@ const help = `Kitto — portable personal agent configuration
   kitto recover [--apply]             Preview or restore the last working Kitto runtime
   kitto maintain <operation> [flags]  Run any maintenance operation explicitly (same as top-level commands)
   kitto hosts [--check|--apply] [--host NAME] [--version VERSION] [--json]
-                                      Inspect selected host CLIs, their upgrade channels, and optionally
-                                      install a missing npm host or pin one host to an exact --version.
-                                      --check (the default) is read-only; --apply executes planned installs.
+                                      Alias for kitto upgrade --only hosts --no-reconcile
+  kitto upgrade [--check|--apply] [--only hosts,pi-packages,mcp,deps] [--target NAME]
+                [--version VERSION] [--no-reconcile] [--json] [--verbose]
+                                      Check or upgrade host CLIs, Pi packages, MCP npx caches, and
+                                      managed dependencies, then reconcile local config via kitto sync --apply.
   kitto memory init [--dir PATH] [--repo URL] [--branch NAME] [--apply] [--json]
                               Preview or initialize the Private Memory Vault and record state.json memory config
   kitto memory status [--check-remote] [--json]
@@ -79,7 +81,7 @@ const MAINTAIN_COMMANDS = new Set(['status', 'versions', 'sync', 'export', 'deps
 try {
   const [command, ...args] = process.argv.slice(2);
   if (
-    (['setup', 'update'].includes(command) || (command === 'memory' && ['init', 'sync'].includes(args[0] ?? ''))) &&
+    (['setup', 'update', 'upgrade'].includes(command) || (command === 'memory' && ['init', 'sync'].includes(args[0] ?? ''))) &&
     args.includes('--break-lock')
   ) {
     const stderrNotice = command === 'memory' && args.includes('--json');
@@ -109,6 +111,12 @@ try {
   } else if (command === 'hosts') {
     if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) console.log(help);
     else await hostsCommand(args);
+  } else if (command === 'upgrade') {
+    if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) console.log(help);
+    else {
+      const { upgradeCommand } = await import('../lib/upgrade.ts');
+      await upgradeCommand(args);
+    }
   } else if (MAINTAIN_COMMANDS.has(command)) {
     if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) console.log(help);
     else await maintain([command, ...args]);

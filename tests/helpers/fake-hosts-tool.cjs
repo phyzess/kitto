@@ -16,6 +16,9 @@ if (logFile) fs.appendFileSync(logFile, JSON.stringify({ command: name, args }) 
 
 const packages = { pi: '@earendil-works/pi-coding-agent', codex: '@openai/codex', dsh: '@deepseek-ai/dsh' };
 if (name === 'npm') {
+  if (args[0] === 'update') {
+    process.exit(0);
+  }
   if (args.includes('--version')) {
     console.log('11.20.0');
     process.exit(0);
@@ -57,6 +60,9 @@ if (name === 'npm') {
   process.exit(0);
 }
 
+if (args[0] === 'update') {
+  process.exit(0);
+}
 if (args.includes('--version')) {
   const data = read();
   const version = data.installed?.[packages[name]] ?? data[name];
