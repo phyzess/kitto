@@ -92,7 +92,7 @@ test('kitto setup, sync, hosts, and remove manage agy rules and preserve local c
 
   const hostsCheck = f.cli('hosts', '--check', '--host', 'agy');
   good(hostsCheck);
-  assert.match(hostsCheck.stdout, /agy: natively managed/);
+  assert.match(hostsCheck.stdout, /\[hosts\] agy .*delegated: agy update/);
 
   const pinRefused = f.cli('hosts', '--check', '--host', 'agy', '--version', '1.5.22');
   assert.notEqual(pinRefused.status, 0);

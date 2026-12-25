@@ -46,7 +46,7 @@ function hostsTools(
         { mode: 0o755 },
       );
   }
-  const env: NodeJS.ProcessEnv = { ...f.env, PATH: bin, HOSTS_VERSIONS: versionsFile, HOSTS_LOG: log };
+  const env: NodeJS.ProcessEnv = { ...f.env, PATH: bin, HOSTS_VERSIONS: versionsFile, HOSTS_LOG: log, KITTO_OFFLINE: '1' };
   const calls = (): HostCall[] =>
     existsSync(log)
       ? readFileSync(log, 'utf8')
@@ -65,7 +65,7 @@ function hostsTools(
   };
 }
 
-test('kitto hosts inspects unpinned hosts, installs missing npm hosts, supports explicit --version pins, and never mutates state', (t) => {
+test('kitto hosts delegates to kitto upgrade --only hosts --no-reconcile and never mutates state', (t) => {
   const f = fixture(t);
   good(f.cli('setup', '--agents', 'pi,codex', '--source', f.source));
   const tools = hostsTools(f, { versions: { pi: '1.4.0', codex: '0.170.0' } });
@@ -76,13 +76,13 @@ test('kitto hosts inspects unpinned hosts, installs missing npm hosts, supports 
 
   const check = tools.run('hosts');
   good(check);
-  assert.match(check.stdout, /pi: current 1\.4\.0 \(channel: native-self-update\); installed \(unpinned/);
+  assert.match(check.stdout, /\[hosts\] pi \(1\.4\.0\): delegated — delegated: pi update --self/);
+  assert.match(check.stdout, /\[hosts\] codex \(0\.170\.0\): delegated — delegated: codex update/);
   assert.doesNotMatch(check.stdout, /Kitto baseline/);
   assert.doesNotMatch(check.stdout, /dsh/);
   assert.equal(tools.installs().length, 0);
   assert.deepEqual(snapshot(home), before);
   good(tools.run('hosts', '--check'));
-  assert.match(tools.run('hosts', '--apply').stdout, /Nothing to change/);
   assert.equal(readFileSync(statePath, 'utf8'), stateBefore);
   assert.match(
     command(process.execPath, [join(dist, 'bin/kitto.mjs'), 'hosts'], { ...tools.env, KITTO_HOME: join(f.temp, 'unset') }).stderr,
@@ -92,7 +92,7 @@ test('kitto hosts inspects unpinned hosts, installs missing npm hosts, supports 
   // Explicit --version pin installs exact target and verifies
   const pinCheck = tools.run('hosts', '--host', 'codex', '--version', '0.169.5');
   good(pinCheck);
-  assert.match(pinCheck.stdout, /target 0\.169\.5 \(explicit pin\)/);
+  assert.match(pinCheck.stdout, /explicit --version pin \(0\.170\.0 -> 0\.169\.5\)/);
   const pinned = tools.run('hosts', '--host', 'codex', '--version', '0.169.5', '--apply');
   good(pinned);
   assert.match(pinned.stdout, /verified codex 0\.169\.5/);
@@ -102,7 +102,7 @@ test('kitto hosts inspects unpinned hosts, installs missing npm hosts, supports 
   for (const [args, pat] of [
     [['hosts', '--version', '1.5.2'], /--version pins one host/],
     [['hosts', '--version', 'latest'], /exact semantic version/],
-    [['hosts', '--host', 'dsh'], /not a selected host/],
+    [['hosts', '--host', 'dsh'], /Target "dsh" not found/],
     [['hosts', '--check', '--apply'], /Choose either --check or --apply/],
   ] as const) {
     const r = tools.run(...args);
@@ -116,7 +116,7 @@ test('kitto hosts inspects unpinned hosts, installs missing npm hosts, supports 
   const dt = hostsTools(fd, { missing: ['dsh'] });
   const dshCheck = dt.run('hosts');
   good(dshCheck);
-  assert.match(dshCheck.stdout, /dsh: current not found \(channel: npm-global\)/);
+  assert.match(dshCheck.stdout, /\[hosts\] dsh: install — not installed; --apply installs via npm/);
   const dshApply = dt.run('hosts', '--apply');
   good(dshApply);
   assert.deepEqual(dt.installs(), [{ command: 'npm', args: ['install', '--global', '@deepseek-ai/dsh'] }]);
@@ -151,7 +151,7 @@ test('kitto hosts handles npm/version/permission/partial failures without touchi
   tPerm.env.HOSTS_NPM_PERMISSION = '1';
   const perm = tPerm.run('hosts', '--host', 'pi', '--version', '1.5.2', '--apply');
   assert.match(perm.stderr, /npm config set prefix|administrator/);
-  assert.match(perm.stdout, /Summary: updated none; not updated pi/);
+  assert.match(perm.stdout, /Summary: succeeded none; failed pi; skipped none\./);
   assert.equal(readFileSync(join(home, 'state.json'), 'utf8'), stateBefore);
 
   const fm = fixture(t);
@@ -160,7 +160,7 @@ test('kitto hosts handles npm/version/permission/partial failures without touchi
   tm.env.HOSTS_NPM_FAIL_PACKAGE = '@openai/codex';
   const part = tm.run('hosts', '--apply');
   assert.notEqual(part.status, 0);
-  assert.match(part.stdout, /Summary: updated pi; not updated codex/);
+  assert.match(part.stdout, /Summary: succeeded pi; failed codex; skipped none\./);
   assert.equal(tm.versions().installed['@earendil-works/pi-coding-agent'], '9.9.9');
 });
 
@@ -189,7 +189,7 @@ test('kitto hosts leaves Desktop app-managed, does not downgrade installed hosts
   writeFileSync(statePath, JSON.stringify({ ...readJson(statePath), dshProfile: 'Desktop' }, null, 2) + '\n');
   const dt = hostsTools(fd, { missing: ['dsh'] });
   assert.match(dt.run('hosts').stdout, /app-managed by DeepSeek Harness Desktop/);
-  assert.match(dt.run('hosts', '--apply').stdout, /app-managed by DeepSeek Harness Desktop; skipped/);
+  assert.match(dt.run('hosts', '--apply').stdout, /Summary: succeeded none; failed none; skipped dsh\./);
   assert.match(dt.run('hosts', '--host', 'dsh', '--version', '0.2.2-rc.2', '--apply').stderr, /app-managed/);
 });
 

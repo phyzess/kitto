@@ -12,6 +12,7 @@ import { desktopProfileNotice, isDesktopProfile, probeDesktopProfile, reportDesk
 import { versionReport } from './versions.ts';
 
 import { hostsCommand } from './hosts.ts';
+import { upgradeCommand } from './upgrade.ts';
 import { kittoHome, packageRoot } from './kitto-home.ts';
 import { meetsBaseline } from './version-order.ts';
 import { setRoutingBoundary } from './routing-policy.ts';
@@ -870,6 +871,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
 export async function maintain(args: string[]): Promise<void> {
   const [operation = 'status', ...flags] = args;
   if (operation === 'hosts') return hostsCommand(flags);
+  if (operation === 'upgrade') return upgradeCommand(flags);
   const allowed: Record<string, string[]> = {
     status: [],
     versions: ['--online', '--json'],

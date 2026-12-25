@@ -91,7 +91,7 @@ test('kitto setup, sync, hosts, and remove manage claude rules, skills, and MCP 
 
   const hostCheck = f.cli('hosts', '--check', '--host', 'claude');
   good(hostCheck);
-  assert.match(hostCheck.stdout, /claude: natively managed \(channel: native-self-update\)/);
+  assert.match(hostCheck.stdout, /\[hosts\] claude .*delegated: claude update/);
 
   const pinRefused = f.cli('hosts', '--check', '--host', 'claude', '--version', '2.1.347');
   assert.notEqual(pinRefused.status, 0);
