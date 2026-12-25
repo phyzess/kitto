@@ -43,7 +43,7 @@ export function createClaudeAdapter({
       hostAction('claude', 'sync-mcp', 'sync Kitto MCP servers into Claude Code user config (.claude.json)', {
         phase: 'post-skills',
         apply: async () => {
-          await syncMcp(state, { plan: mcpPlan, save: () => atomicJson(statePath, state) });
+          await syncMcp(state, { plan: mcpPlan, save: () => atomicJson(statePath, state), warn: () => {} });
         },
       }),
       hostAction('claude', 'sync-hooks', 'sync Kitto guard hooks into Claude Code settings.json', {

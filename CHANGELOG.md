@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Adopt identical unowned legacy MCP entries across Codex/Agy/Claude without false conflicts, remove duplicate `mcp conflict` warnings during `deploy`, and disambiguate colliding capability names (`category/name`) in `kitto upgrade` summary output.
+
 - Handle PEP 668 externally-managed Python environments in `pip` dependency installs and `kitto upgrade` (`--user --break-system-packages`), auto-migrate legacy unowned pinned `npx` MCP entries across Codex/Agy/Claude, and still run post-upgrade config reconciliation on partial upgrade success (or log explicitly when skipped) (#164).
 
 - Declarative Local Tools/Skills Upgrade & Plannotator 5-Host Parity (`lib/capabilities.ts`, `bin/kitto.ts`, `config/instructions/common.md`, `config/dotfiles/shell/zshrc`): add opt-in `tools` and `skills` categories to `kitto upgrade` driven by optional `$KITTO_HOME/capabilities.json` (zero-op when absent; validates schema; runs `git pull --ff-only` only on clean repos and reports dirty/non-git directories as `manual`); add shared Plannotator remote-review guidance to `config/instructions/common.md` and SSH remote-mode env defaults to `config/dotfiles/shell/zshrc`.

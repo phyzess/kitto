@@ -288,6 +288,15 @@ export function buildMcpPlan({
       continue;
     }
     if (!hasOwn(owned, server.name)) {
+      if (transport && extras.length === 0 && liveHash === server.hash) {
+        operations.push({
+          name: server.name,
+          action: 'adopt',
+          hash: liveHash,
+          reason: 'adopted identical legacy MCP server',
+        });
+        continue;
+      }
       if (transport && extras.length === 0 && liveHash && isLegacyPinnedNpxMatch(transport, server.transport)) {
         operations.push({
           name: server.name,

@@ -40,7 +40,7 @@ export function createAgyAdapter({
       hostAction('agy', 'sync-mcp', 'sync Kitto MCP servers into Antigravity mcp_config.json', {
         phase: 'post-skills',
         apply: async () => {
-          await syncMcp(state, { save: () => atomicJson(statePath, state) });
+          await syncMcp(state, { save: () => atomicJson(statePath, state), warn: () => {} });
         },
       }),
       hostAction('agy', 'sync-hooks', 'sync Kitto guard hooks into Antigravity hooks.json', {
