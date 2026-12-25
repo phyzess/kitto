@@ -152,11 +152,9 @@ export interface HostCapabilities {
 
 export interface HostReport {
   name: string;
-  baseline: string;
   actual: string | null;
   status: string;
   detail: string;
-  meetsBaseline: boolean;
   capabilities: HostCapabilities;
 }
 

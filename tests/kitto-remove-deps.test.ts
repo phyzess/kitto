@@ -93,7 +93,7 @@ for (const agent of ['codex', 'dsh']) {
     assert.match(readFileSync(instructions, 'utf8'), /My local rules\n[\s\S]*Portable rules/);
     assert.equal(readFileSync(join(home, 'skills/host-example/SKILL.md'), 'utf8'), 'Host only');
     const report = JSON.parse(f.maintain('versions').stdout);
-    assert(report.components.some((r: ComponentRow) => r.owner === agent && r.tested));
+    assert(report.components.some((r: ComponentRow) => r.owner === agent && Boolean(r.channel)));
     assert(!report.components.some((r: ComponentRow) => r.owner === 'pi'));
     good(f.maintain('deps', '--apply'));
     writeFileSync(source, 'Updated portable rules');

@@ -31,8 +31,8 @@ if (name === 'npm') {
     process.exit(2);
   }
   const split = spec.lastIndexOf('@');
-  const pkg = spec.slice(0, split),
-    version = spec.slice(split + 1);
+  const pkg = split > 0 ? spec.slice(0, split) : spec,
+    version = split > 0 ? spec.slice(split + 1) : '9.9.9';
   if (process.env.HOSTS_NPM_PERMISSION === '1') {
     console.error('npm ERR! code EACCES');
     console.error('npm ERR! syscall mkdir');
@@ -44,7 +44,16 @@ if (name === 'npm') {
     process.exit(9);
   }
   const data = read();
-  if (process.env.HOSTS_NPM_NOOP !== '1') save({ ...data, installed: { ...(data.installed || {}), [pkg]: version } });
+  if (process.env.HOSTS_NPM_NOOP !== '1') {
+    save({ ...data, installed: { ...(data.installed || {}), [pkg]: version } });
+    const binName = Object.keys(packages).find((key) => packages[key] === pkg);
+    if (binName) {
+      const target = path.join(path.dirname(process.argv[1]), binName);
+      if (!fs.existsSync(target)) {
+        fs.writeFileSync(target, `#!${process.execPath}\nrequire(${JSON.stringify(__filename)});\n`, { mode: 0o755 });
+      }
+    }
+  }
   process.exit(0);
 }
 

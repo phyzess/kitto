@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { probeDesktopProfile } from '../lib/dsh-profile.ts';
 import { composeInstructions } from '../lib/host-config.ts';
-import { hosts, meetsBaseline, parseOptions, pnpmVersion, replaceDirectory } from '../lib/kitto.ts';
+import { HOST_SPECS } from '../lib/hosts/registry.ts';
+import { meetsBaseline, parseOptions, replaceDirectory } from '../lib/kitto.ts';
 import { newerStable, updateNotice } from '../lib/update-notice.ts';
 import { skillNames, root, command, fixture, good, readJson } from './helpers/kitto-fixture.ts';
 import { requireEnv, hostCallsOf } from './helpers/kitto-suite.ts';
@@ -27,7 +28,6 @@ test('options, baselines, Node preflight, atomic directory replace, and shared r
   assert.equal(parseOptions(['--no-include-private'])['no-include-private'], true);
 
   for (const [v, exp] of [
-    [hosts.dsh.version, true],
     ['0.2.2-rc.2', true],
     ['0.2.2-rc.1', false],
     ['0.2.2-rc.10', true],
@@ -53,7 +53,7 @@ test('options, baselines, Node preflight, atomic directory replace, and shared r
       ],
       { HOME: emptyPath, PATH: emptyPath },
     );
-  const min = hosts.pi.node!;
+  const min = HOST_SPECS.pi.node!;
   assert.equal(probe(`${min}-rc.1`).status, 1);
   good(probe(min));
 
@@ -174,7 +174,7 @@ test('setup preview, pnpm preflight, DSH desktop profile detection/probing, and 
   assert.ok(
     f
       .cli('setup', '--agents', 'dsh', '--source', f.source, '--install-agents', '--dry-run')
-      .stdout.includes(`Install missing DSH prerequisite: pnpm@${pnpmVersion}`),
+      .stdout.includes('Install missing DSH prerequisite: pnpm'),
   );
 
   mkdirSync(join(f.source, 'config/dsh/skills/desktop-example'), { recursive: true });

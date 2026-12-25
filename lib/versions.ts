@@ -7,8 +7,7 @@ import { isDesktopProfile } from './dsh-profile.ts';
 import { hostSkillRoots } from './host-config.ts';
 
 import { readVersion } from './version-order.ts';
-import type { HostName, State } from '../types/kitto.d.ts';
-import type { HostPin } from './host-pins.ts';
+import type { State } from '../types/kitto.d.ts';
 import { stateHome } from './state-homes.ts';
 import { HOST_SPECS } from './hosts/registry.ts';
 
@@ -159,8 +158,6 @@ function gitUpstream(source: string): Record<string, unknown> {
 
 export async function versionReport(
   state: State,
-  hosts: Record<HostName, HostPin>,
-  pnpmVersion: string,
   online: boolean,
   hashTree: (path: string, flag?: boolean) => Promise<string>,
 ): Promise<{ checkedAt: string; online: boolean; components: VersionRow[] }> {
@@ -176,12 +173,13 @@ export async function versionReport(
     },
   ];
   for (const name of state.agents) {
+    const spec = HOST_SPECS[name];
     rows.push({
       kind: 'npm',
       owner: name,
-      name: hosts[name].package,
+      name: spec.package,
+      channel: spec.channel,
       installed: readVersion(query(name, ['--version'])),
-      tested: hosts[name].version,
     });
   }
   if (state.agents.includes(HOST_SPECS.dsh.name) && !isDesktopProfile(state.dshProfile))
@@ -190,7 +188,6 @@ export async function versionReport(
       owner: HOST_SPECS.dsh.name,
       name: 'pnpm',
       installed: readVersion(query('pnpm', ['--version'])),
-      tested: pnpmVersion,
     });
   if (state.agents.includes(HOST_SPECS.pi.name)) rows.push(...(await piVersions(state, revision)));
   if (state.agents.includes(HOST_SPECS.codex.name)) rows.push(...(await codexVersions(state)));

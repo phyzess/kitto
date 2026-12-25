@@ -3,9 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { compareVersions } from '../lib/hosts.ts';
-import { hosts, meetsBaseline } from '../lib/kitto.ts';
+import { meetsBaseline } from '../lib/kitto.ts';
 import {
-  re,
   root,
   dist,
   command,
@@ -66,10 +65,10 @@ function hostsTools(
   };
 }
 
-test('kitto hosts check/apply manages outdated selected hosts, prereleases, pins, and never mutates state', (t) => {
+test('kitto hosts inspects unpinned hosts, installs missing npm hosts, supports explicit --version pins, and never mutates state', (t) => {
   const f = fixture(t);
   good(f.cli('setup', '--agents', 'pi,codex', '--source', f.source));
-  const tools = hostsTools(f, { versions: { pi: '1.4.0', codex: hosts.codex.version } });
+  const tools = hostsTools(f, { versions: { pi: '1.4.0', codex: '0.170.0' } });
   const home = requireEnv(f.env, 'KITTO_HOME'),
     statePath = join(home, 'state.json');
   const before = snapshot(home),
@@ -77,40 +76,31 @@ test('kitto hosts check/apply manages outdated selected hosts, prereleases, pins
 
   const check = tools.run('hosts');
   good(check);
-  assert.match(
-    check.stdout,
-    new RegExp(String.raw`pi: current 1\.4\.0; Kitto baseline ${re(hosts.pi.version)}; target ${re(hosts.pi.version)}; upgrade needed`),
-  );
-  assert.match(
-    check.stdout,
-    new RegExp(String.raw`native manager: npm install --global @earendil-works\/pi-coding-agent@${re(hosts.pi.version)}`),
-  );
+  assert.match(check.stdout, /pi: current 1\.4\.0 \(channel: native-self-update\); installed \(unpinned/);
+  assert.doesNotMatch(check.stdout, /Kitto baseline/);
   assert.doesNotMatch(check.stdout, /dsh/);
   assert.equal(tools.installs().length, 0);
   assert.deepEqual(snapshot(home), before);
   good(tools.run('hosts', '--check'));
+  assert.match(tools.run('hosts', '--apply').stdout, /Nothing to change/);
+  assert.equal(readFileSync(statePath, 'utf8'), stateBefore);
   assert.match(
     command(process.execPath, [join(dist, 'bin/kitto.mjs'), 'hosts'], { ...tools.env, KITTO_HOME: join(f.temp, 'unset') }).stderr,
     /not set up/,
   );
 
-  const applied = tools.run('hosts', '--apply');
-  good(applied);
-  assert.match(applied.stdout, new RegExp(String.raw`verified pi ${re(hosts.pi.version)}`));
-  assert.deepEqual(tools.installs(), [
-    { command: 'npm', args: ['install', '--global', `@earendil-works/pi-coding-agent@${hosts.pi.version}`] },
-  ]);
-  assert.equal(readFileSync(statePath, 'utf8'), stateBefore);
-  assert.match(tools.run('hosts', '--apply').stdout, /Nothing to change/);
-
-  const warnCheck = tools.run('hosts', '--host', 'codex', '--version', '0.169.5');
-  good(warnCheck);
-  assert.match(warnCheck.stdout, /WARNING: 0\.169\.5 is an explicit --version pin/);
+  // Explicit --version pin installs exact target and verifies
+  const pinCheck = tools.run('hosts', '--host', 'codex', '--version', '0.169.5');
+  good(pinCheck);
+  assert.match(pinCheck.stdout, /target 0\.169\.5 \(explicit pin\)/);
   const pinned = tools.run('hosts', '--host', 'codex', '--version', '0.169.5', '--apply');
   good(pinned);
   assert.match(pinned.stdout, /verified codex 0\.169\.5/);
+  assert.deepEqual(tools.installs(), [{ command: 'npm', args: ['install', '--global', '@openai/codex@0.169.5'] }]);
+  assert.equal(readFileSync(statePath, 'utf8'), stateBefore);
+
   for (const [args, pat] of [
-    [['hosts', '--version', hosts.pi.version], /--version pins one host/],
+    [['hosts', '--version', '1.5.2'], /--version pins one host/],
     [['hosts', '--version', 'latest'], /exact semantic version/],
     [['hosts', '--host', 'dsh'], /not a selected host/],
     [['hosts', '--check', '--apply'], /Choose either --check or --apply/],
@@ -120,11 +110,16 @@ test('kitto hosts check/apply manages outdated selected hosts, prereleases, pins
     assert.match(r.stderr, pat);
   }
 
+  // Missing npm-managed host is installed unpinned when --apply is run
   const fd = fixture(t);
   good(fd.cli('setup', '--agents', 'dsh', '--source', fd.source));
-  const dt = hostsTools(fd, { versions: { dsh: '0.2.2-rc.0' } });
-  good(dt.run('hosts', '--apply'));
-  assert.deepEqual(dt.installs(), [{ command: 'npm', args: ['install', '--global', `@deepseek-ai/dsh@${hosts.dsh.version}`] }]);
+  const dt = hostsTools(fd, { missing: ['dsh'] });
+  const dshCheck = dt.run('hosts');
+  good(dshCheck);
+  assert.match(dshCheck.stdout, /dsh: current not found \(channel: npm-global\)/);
+  const dshApply = dt.run('hosts', '--apply');
+  good(dshApply);
+  assert.deepEqual(dt.installs(), [{ command: 'npm', args: ['install', '--global', '@deepseek-ai/dsh'] }]);
 });
 
 test('kitto hosts handles npm/version/permission/partial failures without touching Kitto state', (t) => {
@@ -135,7 +130,7 @@ test('kitto hosts handles npm/version/permission/partial failures without touchi
 
   const tFail = hostsTools(f, { versions: { pi: '1.4.0' }, id: 't-fail' });
   tFail.env.HOSTS_NPM_FAIL = '1';
-  assert.match(tFail.run('hosts', '--apply').stderr, /exit 9/);
+  assert.match(tFail.run('hosts', '--host', 'pi', '--version', '1.5.2', '--apply').stderr, /exit 9/);
   assert.equal(tFail.versions().pi, '1.4.0');
 
   const tBroken = hostsTools(f, { versions: { pi: 'garbage' }, id: 't-broken' });
@@ -146,39 +141,39 @@ test('kitto hosts handles npm/version/permission/partial failures without touchi
   assert.match(tMalformed.run('hosts', '--apply').stderr, /Cannot read the current version/);
 
   const tNoNpm = hostsTools(f, { versions: { pi: '1.4.0' }, missing: ['npm'], id: 't-nonpm' });
-  assert.match(tNoNpm.run('hosts', '--apply').stderr, /npm was not found on PATH/);
+  assert.match(tNoNpm.run('hosts', '--host', 'pi', '--version', '1.5.2', '--apply').stderr, /npm was not found on PATH/);
 
   const tNoop = hostsTools(f, { versions: { pi: '1.4.0' }, id: 't-noop' });
   tNoop.env.HOSTS_NPM_NOOP = '1';
-  assert.match(tNoop.run('hosts', '--apply').stderr, /Kitto wrote no state/);
+  assert.match(tNoop.run('hosts', '--host', 'pi', '--version', '1.5.2', '--apply').stderr, /Kitto wrote no state/);
 
   const tPerm = hostsTools(f, { versions: { pi: '1.4.0' }, id: 't-perm' });
   tPerm.env.HOSTS_NPM_PERMISSION = '1';
-  const perm = tPerm.run('hosts', '--apply');
+  const perm = tPerm.run('hosts', '--host', 'pi', '--version', '1.5.2', '--apply');
   assert.match(perm.stderr, /npm config set prefix|administrator/);
   assert.match(perm.stdout, /Summary: updated none; not updated pi/);
   assert.equal(readFileSync(join(home, 'state.json'), 'utf8'), stateBefore);
 
   const fm = fixture(t);
   good(fm.cli('setup', '--agents', 'pi,codex', '--source', fm.source));
-  const tm = hostsTools(fm, { versions: { pi: '1.4.0', codex: '0.169.0' } });
+  const tm = hostsTools(fm, { missing: ['pi', 'codex'] });
   tm.env.HOSTS_NPM_FAIL_PACKAGE = '@openai/codex';
   const part = tm.run('hosts', '--apply');
   assert.notEqual(part.status, 0);
   assert.match(part.stdout, /Summary: updated pi; not updated codex/);
-  assert.equal(tm.versions().installed['@earendil-works/pi-coding-agent'], hosts.pi.version);
+  assert.equal(tm.versions().installed['@earendil-works/pi-coding-agent'], '9.9.9');
 });
 
-test('kitto hosts leaves Desktop app-managed, newer hosts, build metadata, and update --check untouched', (t) => {
+test('kitto hosts leaves Desktop app-managed, does not downgrade installed hosts, and keeps update --check clean', (t) => {
   const f = fixture(t);
   good(f.cli('setup', '--agents', 'codex', '--source', f.source));
   withRemote(f);
   const tools = hostsTools(f, { versions: { pi: '1.0.0', codex: '0.169.0', dsh: '0.1.0' } });
-  assert.doesNotMatch(f.cli('update', '--check').stdout, /Host CLIs \(Kitto never upgrades them/);
-  good(tools.run('hosts', '--apply'));
+  assert.doesNotMatch(f.cli('update', '--check').stdout, /Host CLIs/);
+  good(tools.run('hosts', '--host', 'codex', '--version', '0.170.0', '--apply'));
   assert.deepEqual(
     tools.installs().map((c) => c.args[2]),
-    [`@openai/codex@${hosts.codex.version}`],
+    ['@openai/codex@0.170.0'],
   );
   assert(!tools.calls().some((c) => c.command === 'pi' || c.command === 'dsh'));
   const maintainHosts = command(process.execPath, [join(requireEnv(f.env, 'KITTO_HOME'), 'runtime/bin/maintain.mjs'), 'hosts'], tools.env);
@@ -195,30 +190,10 @@ test('kitto hosts leaves Desktop app-managed, newer hosts, build metadata, and u
   const dt = hostsTools(fd, { missing: ['dsh'] });
   assert.match(dt.run('hosts').stdout, /app-managed by DeepSeek Harness Desktop/);
   assert.match(dt.run('hosts', '--apply').stdout, /app-managed by DeepSeek Harness Desktop; skipped/);
-  assert.match(dt.run('hosts', '--host', 'dsh', '--version', hosts.dsh.version, '--apply').stderr, /app-managed/);
-
-  const fn = fixture(t);
-  good(fn.cli('setup', '--agents', 'pi', '--source', fn.source));
-  const tn = hostsTools(fn, { versions: { pi: '9.9.9' } });
-  assert.match(tn.run('hosts').stdout, /newer than the baseline; Kitto does not downgrade/);
-  assert.match(tn.run('hosts', '--apply').stdout, /Summary: updated none; unchanged pi/);
-  assert.match(tn.run('hosts', '--version', '9.9.9', '--apply').stdout, /WARNING: 9\.9\.9 is an explicit --version pin/);
-  assert.equal(tn.installs().length, 0);
-
-  const tb = hostsTools(fn, { versions: { pi: '1.5.2+local' }, id: 't-build' });
-  const maintain = (...args: string[]) =>
-    command(process.execPath, [join(requireEnv(fn.env, 'KITTO_HOME'), 'runtime/bin/maintain.mjs'), ...args], tb.env);
-  for (const run of [tb.run, maintain]) {
-    assert.match(run('hosts', '--check').stdout, /same precedence as the baseline, but different build metadata/);
-    assert.match(run('hosts', '--apply').stdout, /Summary: updated none; unchanged pi/);
-  }
-  tb.env.HOSTS_NPM_NOOP = '1';
-  assert.match(maintain('hosts', '--version', hosts.pi.version, '--apply').stderr, /reports 1\.5\.2\+local/);
-  delete tb.env.HOSTS_NPM_NOOP;
-  good(tb.run('hosts', '--version', hosts.pi.version, '--apply'));
+  assert.match(dt.run('hosts', '--host', 'dsh', '--version', '0.2.2-rc.2', '--apply').stderr, /app-managed/);
 });
 
-test('version comparison, pinned install verification, baseline warnings, and --require-baseline', (t) => {
+test('version comparison, unpinned install verification, and capability probing without baseline gates', (t) => {
   for (const [a, b, exp] of [
     ['1.0.0-alpha-2', '1.0.0-alpha-10', 1],
     ['1.0.0-rc.1', '1.0.0-rc.2', -1],
@@ -234,16 +209,16 @@ test('version comparison, pinned install verification, baseline warnings, and --
     assert.equal(meetsBaseline(bad, '1.0.0'), false);
   }
 
-  const fPin = fixture(t);
-  const tPin = hostsTools(fPin, { missing: ['pi', 'npm'] });
-  const marker = join(tPin.bin, 'installed');
+  const fInstall = fixture(t);
+  const tInstall = hostsTools(fInstall, { missing: ['pi', 'npm'] });
+  const marker = join(tInstall.bin, 'installed');
   writeFileSync(
-    join(tPin.bin, 'pi'),
+    join(tInstall.bin, 'pi'),
     `#!${process.execPath}\nif (!require('node:fs').existsSync(${JSON.stringify(marker)})) process.exit(1);\nconsole.log('pi 1.5.3');\n`,
     { mode: 0o755 },
   );
   writeFileSync(
-    join(tPin.bin, 'npm'),
+    join(tInstall.bin, 'npm'),
     `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(' '));\n`,
     { mode: 0o755 },
   );
@@ -252,16 +227,18 @@ test('version comparison, pinned install verification, baseline warnings, and --
     command(
       process.execPath,
       ['--input-type=module', '-e', `import { checkSelectedHosts, installMissingHosts } from ${JSON.stringify(mod)}; ${body}`],
-      tPin.env,
+      tInstall.env,
     );
-  assert.match(invoke("installMissingHosts(['pi'])").stderr, new RegExp(String.raw`reports 1\.5\.3 instead of ${re(hosts.pi.version)}`));
+  good(invoke("installMissingHosts(['pi'])"));
+  assert.equal(readFileSync(marker, 'utf8'), 'install --global @earendil-works/pi-coding-agent');
   good(invoke("checkSelectedHosts(['pi'], false)"));
 
+  // Older version does not emit baseline warning; capability probe drives plugin registration
   const fOld = fixture(t);
   fOld.env.FAKE_HOST_VERSIONS = JSON.stringify({ codex: '0.167.1' });
-  const warnRes = fOld.cli('setup', '--agents', 'pi,codex', '--source', fOld.source);
-  good(warnRes);
-  assert.match(warnRes.stderr, /older than the tested baseline/);
+  const oldRes = fOld.cli('setup', '--agents', 'pi,codex', '--source', fOld.source);
+  good(oldRes);
+  assert.doesNotMatch(oldRes.stderr, /older than the tested baseline/);
   assert(hostCallsOf(fOld).some((c) => c.command === 'codex' && c.args[0] === 'plugin' && c.args.includes('add')));
 
   const fNoHelp = fixture(t);
@@ -270,10 +247,4 @@ test('version comparison, pinned install verification, baseline warnings, and --
   good(noHelp);
   assert.match(noHelp.stderr, /no plugin subcommand/);
   assert(!hostCallsOf(fNoHelp).some((c) => c.command === 'codex' && c.args[0] === 'plugin' && !c.args.includes('--help')));
-
-  const fReq = fixture(t);
-  fReq.env.FAKE_HOST_VERSIONS = JSON.stringify({ codex: '0.167.1' });
-  const req = fReq.cli('setup', '--agents', 'pi,codex', '--source', fReq.source, '--require-baseline');
-  assert.notEqual(req.status, 0);
-  assert.equal(existsSync(join(requireEnv(fReq.env, 'KITTO_HOME'), 'state.json')), false);
 });
