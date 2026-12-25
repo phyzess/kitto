@@ -180,5 +180,12 @@ fi
 # Ensure ~/.local/bin wins for personal CLIs
 path=("$HOME/.local/bin" $path)
 
+# Plannotator remote-mode defaults for SSH/headless sessions (respects existing overrides)
+if [[ -n "${SSH_CONNECTION:-}" || -n "${SSH_TTY:-}" ]]; then
+  : "${PLANNOTATOR_REMOTE:=1}"
+  : "${PLANNOTATOR_PORT:=19432}"
+  export PLANNOTATOR_REMOTE PLANNOTATOR_PORT
+fi
+
 # Machine-local overrides (never synced)
 [[ -f "$HOME/.zshrc.local" ]] && source "$HOME/.zshrc.local"
