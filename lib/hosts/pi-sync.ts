@@ -30,13 +30,14 @@ export function recordPiPackages(state: State, specs: PiPackageSpec[]): void {
   for (const [name, spec] of keys) if (name && name !== '__proto__') record(state, 'pi-package', 'pi', name, packageHash(spec), { spec });
 }
 
-export function syncCommand(state: State, command: PiCommand, apply = false): void {
+export function syncCommand(state: State, command: PiCommand, apply = false, options: { verbose?: boolean } = {}): void {
   if (breakStaleLocks) breakStaleSyncLock(state);
   piAdapter(command, {
     source: state.source,
     piHome: stateHome(state, 'piHome'),
     agentsHome: stateHome(state, 'agentsHome'),
     dryRun: !apply && command !== 'status',
+    verbose: options.verbose,
     ownedPackages: ownedPiPackages(state),
     onPackages: (specs: PiPackageSpec[]) => recordPiPackages(state, specs),
     onLock: (lock: string) => ownedLocks.add(lock),

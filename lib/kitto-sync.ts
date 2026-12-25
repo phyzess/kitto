@@ -2,11 +2,11 @@ import { existsSync } from 'node:fs';
 import { lstat, readlink, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { applyInstructions, hostSkillRoots, instructionPlan } from './host-config.ts';
-import { planAgyHooks } from './agy-hooks.ts';
-import { planAgyMcp } from './agy-mcp.ts';
-import { planClaudeHooks } from './claude-hooks.ts';
-import { planClaudeMcp } from './claude-mcp.ts';
-import { planCodexMcp } from './codex-mcp.ts';
+import { formatPlan as formatAgyHookPlan, planAgyHooks } from './agy-hooks.ts';
+import { formatOperation as formatAgyMcpOperation, planAgyMcp } from './agy-mcp.ts';
+import { formatPlan as formatClaudeHookPlan, planClaudeHooks } from './claude-hooks.ts';
+import { formatOperation as formatClaudeMcpOperation, planClaudeMcp } from './claude-mcp.ts';
+import { formatOperation as formatCodexMcpOperation, planCodexMcp } from './codex-mcp.ts';
 import { present, replaceDirectory, treeHash } from './fs-atomic.ts';
 import { connectNative, planConnect, planDeploy } from './hosts/index.ts';
 import { HOST_SPECS } from './hosts/registry.ts';
@@ -119,6 +119,16 @@ async function skillPlan(root: string, destination: string, state: State, group:
   return plans;
 }
 
+export interface RenderConfigurationOptions {
+  verbose?: boolean;
+  log?: (...data: unknown[]) => void;
+  warn?: (...data: unknown[]) => void;
+}
+
+export interface DeployOptions {
+  verbose?: boolean;
+}
+
 export async function configurationPlan(state: State): Promise<ConfigurationPlan> {
   const roots: SkillRoot[] = [
     { name: 'shared', source: join(state.source, 'skills'), target: join(stateHome(state, 'agentsHome'), 'skills') },
@@ -146,33 +156,103 @@ export async function configurationPlan(state: State): Promise<ConfigurationPlan
         }
         plannedTargets.set(plan.target, root.name);
       }
-      console.log(`skill ${plan.action}: ${plan.name} (${root.name})`);
     }
     groups.push({ ...root, plans });
   }
   const instructions = await instructionPlan(state);
-  for (const plan of instructions) console.log(`instructions ${plan.before === plan.after ? 'same' : 'sync'}: ${plan.target}`);
-  const mcp = state.agents.includes(HOST_SPECS.codex.name) ? await planCodexMcp(state) : undefined;
-  const agyMcp = state.agents.includes(HOST_SPECS.agy.name) ? await planAgyMcp(state) : undefined;
-  const claudeMcp = state.agents.includes(HOST_SPECS.claude.name) ? await planClaudeMcp(state) : undefined;
+  const silent = () => {};
+  const mcp = state.agents.includes(HOST_SPECS.codex.name) ? await planCodexMcp(state, { log: silent }) : undefined;
+  const agyMcp = state.agents.includes(HOST_SPECS.agy.name) ? await planAgyMcp(state, { log: silent }) : undefined;
+  const claudeMcp = state.agents.includes(HOST_SPECS.claude.name) ? await planClaudeMcp(state, { log: silent }) : undefined;
   const toolNode = await planToolNode(state);
   const agyHooks = state.agents.includes(HOST_SPECS.agy.name)
-    ? await planAgyHooks(state, { runtime: join(kittoHome(), 'runtime'), nodePath: toolNode.toolNode.path })
+    ? await planAgyHooks(state, { runtime: join(kittoHome(), 'runtime'), nodePath: toolNode.toolNode.path, log: silent })
     : undefined;
   const claudeHooks = state.agents.includes(HOST_SPECS.claude.name)
-    ? await planClaudeHooks(state, { runtime: join(kittoHome(), 'runtime'), nodePath: toolNode.toolNode.path })
+    ? await planClaudeHooks(state, { runtime: join(kittoHome(), 'runtime'), nodePath: toolNode.toolNode.path, log: silent })
     : undefined;
-  describeToolNode(toolNode);
   const dotfiles = state.dotfiles === true ? await planDotfiles(state) : undefined;
-  if (dotfiles) describeDotfilesPlan(dotfiles);
   return { groups, instructions, mcp, agyMcp, agyHooks, claudeMcp, claudeHooks, toolNode, dotfiles };
 }
 
-export async function deploy(state: State, apply: boolean, plan: ConfigurationPlan | undefined = undefined): Promise<void> {
-  const { groups, instructions, agyHooks, claudeMcp, claudeHooks, toolNode, dotfiles } = plan ?? (await configurationPlan(state));
+export function renderConfigurationPlan(
+  plan: ConfigurationPlan,
+  { verbose = false, log = console.log, warn = console.warn }: RenderConfigurationOptions = {},
+): void {
+  const unchanged = { skills: 0, instructions: 0, mcp: 0, hooks: 0, launchers: 0, dotfiles: 0 };
+  for (const group of plan.groups) {
+    for (const item of group.plans) {
+      if (!verbose && (item.action === 'same' || item.action === 'linked')) {
+        unchanged.skills++;
+        continue;
+      }
+      log(`skill ${item.action}: ${item.name} (${group.name})`);
+    }
+  }
+  for (const item of plan.instructions) {
+    const isSame = item.before === item.after;
+    if (!verbose && isSame) {
+      unchanged.instructions++;
+      continue;
+    }
+    log(`instructions ${isSame ? 'same' : 'sync'}: ${item.target}`);
+  }
+  for (const op of plan.mcp ?? []) {
+    if (!verbose && op.action === 'same') {
+      unchanged.mcp++;
+      continue;
+    }
+    log(formatCodexMcpOperation(op));
+  }
+  for (const op of plan.agyMcp?.operations ?? []) {
+    if (!verbose && op.action === 'same') {
+      unchanged.mcp++;
+      continue;
+    }
+    log(formatAgyMcpOperation(op));
+  }
+  for (const op of plan.claudeMcp?.operations ?? []) {
+    if (!verbose && op.action === 'same') {
+      unchanged.mcp++;
+      continue;
+    }
+    log(formatClaudeMcpOperation(op));
+  }
+  if (plan.agyHooks) {
+    if (!verbose && plan.agyHooks.action === 'same') unchanged.hooks++;
+    else log(formatAgyHookPlan(plan.agyHooks));
+  }
+  if (plan.claudeHooks) {
+    if (!verbose && plan.claudeHooks.action === 'same') unchanged.hooks++;
+    else log(formatClaudeHookPlan(plan.claudeHooks));
+  }
+  unchanged.launchers += describeToolNode(plan.toolNode, { verbose, log, warn });
+  if (plan.dotfiles) unchanged.dotfiles += describeDotfilesPlan(plan.dotfiles, { verbose, log });
+
+  if (!verbose) {
+    const parts: string[] = [];
+    if (unchanged.skills) parts.push(`${unchanged.skills} skill${unchanged.skills === 1 ? '' : 's'}`);
+    if (unchanged.instructions) parts.push(`${unchanged.instructions} instruction${unchanged.instructions === 1 ? '' : 's'}`);
+    if (unchanged.mcp) parts.push(`${unchanged.mcp} MCP`);
+    if (unchanged.hooks) parts.push(`${unchanged.hooks} hook${unchanged.hooks === 1 ? '' : 's'}`);
+    if (unchanged.launchers) parts.push(`${unchanged.launchers} launcher${unchanged.launchers === 1 ? '' : 's'}`);
+    if (unchanged.dotfiles) parts.push(`${unchanged.dotfiles} dotfile${unchanged.dotfiles === 1 ? '' : 's'}`);
+    if (parts.length) log(`Unchanged: ${parts.join(', ')} (--verbose to list).`);
+  }
+}
+
+export async function deploy(
+  state: State,
+  apply: boolean,
+  plan: ConfigurationPlan | undefined = undefined,
+  { verbose = false }: DeployOptions = {},
+): Promise<void> {
+  const resolved = plan ?? (await configurationPlan(state));
+  renderConfigurationPlan(resolved, { verbose });
+  const { groups, instructions, agyHooks, claudeMcp, claudeHooks, toolNode, dotfiles } = resolved;
   const deployment = apply ? sourceRevision(state.source) : undefined;
   const { sync, postSkills } = planDeploy(state, {
-    deps: { agy: { hooksPlan: agyHooks }, claude: { mcpPlan: claudeMcp, hooksPlan: claudeHooks } },
+    deps: { pi: { verbose }, agy: { hooksPlan: agyHooks }, claude: { mcpPlan: claudeMcp, hooksPlan: claudeHooks } },
   });
   for (const action of sync) await (apply ? action.apply() : action.preview());
   if (!apply) {

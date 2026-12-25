@@ -383,15 +383,28 @@ export async function planDotfiles(state: State, options: DotfileEnvOptions = {}
   return { platform: ctx.platform, files, blocks };
 }
 
-export function describeDotfilesPlan(plan: DotfilesPlan): void {
+export function describeDotfilesPlan(
+  plan: DotfilesPlan,
+  { verbose = true, log = console.log }: { verbose?: boolean; log?: (...data: unknown[]) => void } = {},
+): number {
+  let unchanged = 0;
   for (const item of plan.files) {
+    if (!verbose && (item.action === 'same' || item.action === 'linked')) {
+      unchanged++;
+      continue;
+    }
     const detail = item.reason ? ` (${item.reason})` : '';
-    console.log(`dotfile ${item.action}: ${item.id} -> ${item.target}${detail}`);
+    log(`dotfile ${item.action}: ${item.id} -> ${item.target}${detail}`);
   }
   for (const item of plan.blocks) {
+    if (!verbose && item.action === 'same') {
+      unchanged++;
+      continue;
+    }
     const detail = item.reason ? ` (${item.reason})` : '';
-    console.log(`dotfile-block ${item.action}: ${item.id} -> ${item.target}${detail}`);
+    log(`dotfile-block ${item.action}: ${item.id} -> ${item.target}${detail}`);
   }
+  return unchanged;
 }
 
 async function atomicWriteText(target: string, content: string, mode?: number): Promise<void> {

@@ -97,7 +97,7 @@ async function inspectConfig(
   };
 }
 
-function formatOperation(operation: ClaudeMcpOperation): string {
+export function formatOperation(operation: ClaudeMcpOperation): string {
   const detail = operation.reason ? `: ${operation.reason}` : '';
   return `mcp ${operation.action}: ${operation.name} (claude)${detail}`;
 }

@@ -354,21 +354,41 @@ export async function planToolNode(
   return { toolNode, target, content, hash: hashOf(content), action, cli: await planCliEntries(state, toolNode, { env }) };
 }
 
-export function describeToolNode(plan: ToolNodePlan): void {
+export function describeToolNode(
+  plan: ToolNodePlan,
+  {
+    verbose = true,
+    log = console.log,
+    warn = console.warn,
+  }: { verbose?: boolean; log?: (...data: unknown[]) => void; warn?: (...data: unknown[]) => void } = {},
+): number {
   const { toolNode, target, action } = plan;
-  console.log(`tool node: ${toolNode.path} (v${toolNode.version}, ${toolNode.source})`);
-  console.log(`launcher ${action}: ${target}`);
-  if (action === 'keep')
-    console.warn(
-      `Warning: ${target} exists and is not an unmodified Kitto launcher. Preserved; commands that use it will not follow Kitto's tool Node.`,
-    );
-  for (const entry of plan.cli) {
-    console.log(`cli ${entry.action}: ${entry.target}`);
-    if (entry.action === 'keep')
-      console.warn(
-        `Warning: ${entry.target} exists and is not an unmodified Kitto CLI entry. Preserved; that PATH entry will not follow Kitto's tool Node.`,
-      );
+  const hasChange = action !== 'same' || plan.cli.some((entry) => entry.action !== 'same');
+  let unchanged = 0;
+  if (verbose || hasChange) {
+    log(`tool node: ${toolNode.path} (v${toolNode.version}, ${toolNode.source})`);
   }
+  if (verbose || action !== 'same') {
+    log(`launcher ${action}: ${target}`);
+    if (action === 'keep')
+      warn(
+        `Warning: ${target} exists and is not an unmodified Kitto launcher. Preserved; commands that use it will not follow Kitto's tool Node.`,
+      );
+  } else {
+    unchanged++;
+  }
+  for (const entry of plan.cli) {
+    if (verbose || entry.action !== 'same') {
+      log(`cli ${entry.action}: ${entry.target}`);
+      if (entry.action === 'keep')
+        warn(
+          `Warning: ${entry.target} exists and is not an unmodified Kitto CLI entry. Preserved; that PATH entry will not follow Kitto's tool Node.`,
+        );
+    } else {
+      unchanged++;
+    }
+  }
+  return unchanged;
 }
 
 export async function applyToolNode(state: State, plan: ToolNodePlan): Promise<void> {

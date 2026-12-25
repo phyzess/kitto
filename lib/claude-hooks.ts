@@ -79,7 +79,7 @@ async function inspectSettingsFile(path: string): Promise<{ beforeText: string |
   return { beforeText, root: parsed, mode: info.mode & 0o777 };
 }
 
-function formatPlan(plan: ClaudeHooksPlan): string {
+export function formatPlan(plan: ClaudeHooksPlan): string {
   const detail = plan.reason ? `: ${plan.reason}` : '';
   return `hook ${plan.action}: ${plan.name} (claude)${detail}`;
 }

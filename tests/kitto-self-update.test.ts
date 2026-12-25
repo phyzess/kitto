@@ -174,6 +174,7 @@ test('kitto update preview reports source build when --rebuild is requested', (t
   const before = snapshot(home);
   const preview = command(process.execPath, [runtimeCli, 'update', '--check', '--rebuild'], f.env);
   good(preview);
-  assert.match(preview.stdout, /Runtime: 0\.12\.1-self\.1 -> source build \(build \+ refresh runtime\)/);
+  assert.match(preview.stdout, /Runtime: [0-9a-f]{7} -> source build \(build \+ refresh runtime\)/);
+  assert.doesNotMatch(preview.stdout, /0\.12\.1-self\.1/);
   assert.deepEqual(snapshot(home), before);
 });

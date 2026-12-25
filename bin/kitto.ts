@@ -22,13 +22,13 @@ const help = `Kitto — portable personal agent configuration
                                Clear a recorded failure hold from the local health ledger
   kitto setup --break-lock            Continue after a provably abandoned lock (setup/update)
   kitto setup --recover [--dry-run]   Restore the last working Kitto code
-  kitto update [--check|--apply] [--rebuild] [--include-private|--no-include-private] [--dotfiles|--no-dotfiles]
+  kitto update [--check|--apply] [--rebuild] [--verbose] [--include-private|--no-include-private] [--dotfiles|--no-dotfiles]
                                       Preview (the default; --check makes it explicit) or apply:
                                       fetch and fast-forward the source branch, rebuild and refresh
                                       the installed runtime copy when Kitto source code changed,
                                       then deploy configuration, skills and MCP
   kitto status                        Show deployed state, kitto-node launcher health and CodeGraph indexes
-  kitto sync [--apply] [--dotfiles|--no-dotfiles]
+  kitto sync [--apply] [--verbose] [--dotfiles|--no-dotfiles]
                                       Preview or apply local configuration, skills, MCP, and optional dotfiles deployment
   kitto deps [--apply]                Check or install missing skill and MCP executables
   kitto versions [--online] [--json]  Inspect local (or online with --online) tool versions (JSON)
