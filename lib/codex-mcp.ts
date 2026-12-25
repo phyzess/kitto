@@ -14,7 +14,7 @@ import {
   type ConfigObject,
 } from './mcp-common.ts';
 import { forgetPending as forgetPendingEntry, get, list as ledgerList, markPending, promote, recordedHash, release } from './ownership.ts';
-import type { State } from '../types/kitto.d.ts';
+import type { HostName, State } from '../types/kitto.d.ts';
 
 export type Transport = { type: 'stdio'; command: string; args: string[] } | { type: 'http'; url: string; bearerTokenEnvVar?: string };
 
@@ -45,7 +45,11 @@ export interface CodexRunOptions {
 }
 
 export type CodexRun = (args: string[], options?: CodexRunOptions) => string;
-export type ReadSource = (source: string, platform?: string, options?: { includePrivate?: boolean }) => Promise<SourceServer[]>;
+export type ReadSource = (
+  source: string,
+  platform?: string,
+  options?: { includePrivate?: boolean; host?: HostName },
+) => Promise<SourceServer[]>;
 type ListLive = () => Promise<LiveEntry[]> | LiveEntry[];
 
 export interface CodexMcpOptions {
@@ -165,10 +169,11 @@ export function sourceTransport(entry: unknown): { skip: string } | { skip?: und
 export async function sourceServers(
   source: string,
   platform: string = process.platform,
-  { includePrivate = false }: { includePrivate?: boolean } = {},
+  { includePrivate = false, host }: { includePrivate?: boolean; host?: HostName } = {},
 ): Promise<SourceServer[]> {
   const merged = await loadMergedPiMcpServers(source, platform, {
     includePrivate,
+    host,
     requireBase: true,
     missingBaseMessage: `Codex MCP sync needs ${join(source, 'config/pi/mcp.json')}, but the Pi MCP source is missing.`,
   });
@@ -521,7 +526,7 @@ async function collectPlan(
 ): Promise<PlanContext> {
   const owned = confirmedOf(state);
   const pending = pendingOf(state);
-  const servers = await readSource(state.source, platform, { includePrivate: state.includePrivate === true });
+  const servers = await readSource(state.source, platform, { includePrivate: state.includePrivate === true, host: 'codex' });
   return withLive({ run, env, home, list, readOnly }, ({ live, env: liveEnv, verified }) => ({
     servers,
     owned,

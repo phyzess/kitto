@@ -312,6 +312,23 @@ test('settings, packages, MCP merge/export, env file, and subagent isolation wor
   const badMcp = put(join(b, 'bad.json'), { mcpServers: { bad: { command: 'x', args: ['sk-this-should-not-travel'] } } });
   assert.throws(() => exportMcp(badMcp, badMcp, '', '', '', join(b, 'nope.json')), /literal secret/);
 
+  // hostOverrides is stripped from live Pi mcp.json on mergeMcp and preserved from repo on exportMcp
+  const ovRepo = put(join(b, 'ov-repo.json'), {
+    mcpServers: {
+      serena: {
+        command: 'serena',
+        args: ['start-mcp-server', '--context=agent'],
+        hostOverrides: { claude: { args: ['start-mcp-server', '--context=claude-code'] } },
+      },
+    },
+  });
+  const ovLive = join(b, 'ov-live.json');
+  const ovExp = join(b, 'ov-exp.json');
+  mergeMcp(ovRepo, '', '', ovLive, ovLive);
+  assert.deepEqual(readJson(ovLive).mcpServers.serena, { command: 'serena', args: ['start-mcp-server', '--context=agent'] });
+  exportMcp(ovRepo, ovLive, '', '', '', ovExp);
+  assert.deepEqual(readJson(ovExp).mcpServers.serena.hostOverrides, { claude: { args: ['start-mcp-server', '--context=claude-code'] } });
+
   const fEnv = fixture(t);
   writeFileSync(join(fEnv.home, '.pi-agent-env'), 'SYNTHETIC_TOKEN=keep-me\n');
   fEnv.ok('pull');

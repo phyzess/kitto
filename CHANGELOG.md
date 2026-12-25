@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `uv` tool (`serena-agent`, verified on `uv 0.5.29` via `uv tool list` / `uv tool upgrade`) and native self-update (`codegraph upgrade --check` / `codegraph upgrade`, verified read-only check on `codegraph 1.4.1`) support to `kitto upgrade` (`config/dependencies.json`, `lib/dependencies.ts`, `lib/capabilities.ts`), replace the single-line `kitto upgrade` summary with a multi-line breakdown (`succeeded`, `up-to-date`, `manual` with reasons, `failed`), support per-host MCP `hostOverrides` in `config/pi/mcp.json` (`serena` uses `--context=claude-code` on Claude and `--context=codex` on Codex while stripping `hostOverrides` from live Pi `mcp.json` and preserving it on `pi push`), and upstream the Nushell `mise activate nu` `--no-infer` compatibility filter in `config/dotfiles/nushell/{env,config}.nu`.
+
 - Adopt identical unowned legacy MCP entries across Codex/Agy/Claude without false conflicts, remove duplicate `mcp conflict` warnings during `deploy`, and disambiguate colliding capability names (`category/name`) in `kitto upgrade` summary output.
 
 - Handle PEP 668 externally-managed Python environments in `pip` dependency installs and `kitto upgrade` (`--user --break-system-packages`), auto-migrate legacy unowned pinned `npx` MCP entries across Codex/Agy/Claude, and still run post-upgrade config reconciliation on partial upgrade success (or log explicitly when skipped) (#164).

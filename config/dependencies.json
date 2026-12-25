@@ -1,8 +1,18 @@
 [
   { "skill": "agy-consult", "executable": "agy" },
-  { "skill": "codegraph", "executable": "codegraph" },
-  { "piCommand": "codegraph", "executable": "codegraph" },
-  { "piCommand": "serena", "executable": "serena" },
+  {
+    "skill": "codegraph",
+    "executable": "codegraph",
+    "check": ["codegraph", "upgrade", "--check"],
+    "upgrade": ["codegraph", "upgrade"]
+  },
+  {
+    "piCommand": "codegraph",
+    "executable": "codegraph",
+    "check": ["codegraph", "upgrade", "--check"],
+    "upgrade": ["codegraph", "upgrade"]
+  },
+  { "piCommand": "serena", "executable": "serena", "install": { "uv": "serena-agent" } },
   { "piCommand": "dap-mcp-server", "executable": "dap-mcp-server", "install": { "mise": "npm:dap-mcp-server" } },
   { "piCommand": "dap-mcp-server", "install": { "pip": "debugpy" } },
   { "piNpx": "ast-grep-mcp", "platform": "darwin", "executable": "ast-grep", "install": { "brew": "ast-grep" } },

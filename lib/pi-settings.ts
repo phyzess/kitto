@@ -291,6 +291,12 @@ export function mergeMcp(repoPath: string, platformPath: string, localPath: stri
       merged[name] = deepMerge(merged[name] ?? {}, entry);
     }
   }
+  for (const [name, entry] of Object.entries(merged)) {
+    if (!isObject(entry) || !own(entry, 'hostOverrides')) continue;
+    const { hostOverrides, ...rest } = entry;
+    const override = isObject(hostOverrides) && isObject(hostOverrides.pi) ? hostOverrides.pi : null;
+    merged[name] = override ? deepMerge(rest, override) : rest;
+  }
   const machine = loadJson(machinePath, {}) || {};
   const local = servers(localPath);
   for (const [name, entry] of Object.entries(machine.mcpServers ?? {})) {
@@ -339,8 +345,13 @@ export function exportMcp(
         out[name] = repo[name];
         replaced.push(name);
       } else dropped.push(name);
-    } else if (own(repo, name)) out[name] = entry;
-    else dropped.push(name);
+    } else if (own(repo, name)) {
+      const repoEntry = repo[name];
+      out[name] =
+        isObject(entry) && isObject(repoEntry) && own(repoEntry, 'hostOverrides')
+          ? { ...entry, hostOverrides: repoEntry.hostOverrides }
+          : entry;
+    } else dropped.push(name);
   }
   const scanned = scanSecrets(out);
   refuseSecrets(scanned.found);

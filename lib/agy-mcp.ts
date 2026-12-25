@@ -220,7 +220,7 @@ export async function planAgyMcp(
   state: State,
   { home = stateHome(state, 'agyHome'), platform = process.platform, readSource = sourceServers, log = console.log }: AgyMcpOptions = {},
 ): Promise<AgyMcpPlan> {
-  const servers = await readSource(state.source, platform, { includePrivate: state.includePrivate === true });
+  const servers = await readSource(state.source, platform, { includePrivate: state.includePrivate === true, host: 'agy' });
   const plan = await buildAgyMcpPlan(state, servers, { home });
   for (const operation of plan.operations) log(formatOperation(operation));
   return plan;
@@ -237,7 +237,7 @@ export async function applyAgyMcp(
     warn = console.warn,
   }: AgyMcpOptions = {},
 ): Promise<AgyMcpPlan> {
-  const servers = await readSource(state.source, platform, { includePrivate: state.includePrivate === true });
+  const servers = await readSource(state.source, platform, { includePrivate: state.includePrivate === true, host: 'agy' });
   const plan = await buildAgyMcpPlan(state, servers, { home });
   for (const operation of plan.operations) {
     if (operation.action === 'skip' || operation.action === 'conflict') warn(formatOperation(operation));

@@ -517,6 +517,60 @@ async function collectDeps(
   for (const tool of plans) {
     if (target && target !== tool.name) continue;
     if (!tool.manager) {
+      if (tool.available && tool.upgrade?.length) {
+        if (tool.check?.length && !offline) {
+          const [cCmd, ...cArgs] = tool.check;
+          const res = spawnSync(cCmd, cArgs, { encoding: 'utf8', timeout: 10_000 });
+          if (res.error) {
+            actions.push({
+              category: 'deps',
+              name: tool.name,
+              channel: 'self-update',
+              current: tool.installed,
+              target: tool.target,
+              action: 'manual',
+              reason: `${cCmd} check failed: ${res.error.message}`,
+            });
+            continue;
+          }
+          const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim();
+          const firstLine = combined.split('\n').find(Boolean) ?? '';
+          if (res.status === 0 && /(?<!\bnot\s+)(?:up[- ]to[- ]date|already (?:at )?latest|no update)/i.test(combined)) {
+            actions.push({
+              category: 'deps',
+              name: tool.name,
+              channel: 'self-update',
+              current: tool.installed,
+              target: tool.target,
+              action: 'up-to-date',
+              reason: firstLine || 'up to date',
+            });
+            continue;
+          }
+          actions.push({
+            category: 'deps',
+            name: tool.name,
+            channel: 'self-update',
+            current: tool.installed,
+            target: tool.target,
+            action: 'delegated',
+            command: tool.upgrade,
+            reason: firstLine ? `${firstLine} (delegated: ${tool.upgrade.join(' ')})` : `delegated: ${tool.upgrade.join(' ')}`,
+          });
+          continue;
+        }
+        actions.push({
+          category: 'deps',
+          name: tool.name,
+          channel: 'self-update',
+          current: tool.installed,
+          target: tool.target,
+          action: 'delegated',
+          command: tool.upgrade,
+          reason: `delegated: ${tool.upgrade.join(' ')}`,
+        });
+        continue;
+      }
       actions.push({
         category: 'deps',
         name: tool.name,
@@ -547,7 +601,9 @@ async function collectDeps(
           ? ['mise', 'use', '-g', tool.target ? `npm:${tool.name}@${tool.target}` : `npm:${tool.name}`]
           : tool.manager === 'pip'
             ? ['python3', ...pipInstallArgs(tool.name, { externallyManaged: deps.isPipExternallyManaged() })]
-            : ['brew', 'install', tool.name];
+            : tool.manager === 'uv'
+              ? ['uv', 'tool', 'install', tool.name]
+              : ['brew', 'install', tool.name];
       actions.push({
         category: 'deps',
         name: tool.name,
@@ -612,10 +668,24 @@ async function collectDeps(
       }
       continue;
     }
+    if (tool.manager === 'uv' && !tool.installed) {
+      actions.push({
+        category: 'deps',
+        name: tool.name,
+        channel: 'uv',
+        current: null,
+        target: null,
+        action: 'manual',
+        reason: 'available on PATH but not managed by uv; upgrade via its own installer',
+      });
+      continue;
+    }
     const command =
       tool.manager === 'pip'
         ? ['python3', ...pipInstallArgs(tool.name, { upgrade: true, externallyManaged: deps.isPipExternallyManaged() })]
-        : ['brew', 'upgrade', tool.name];
+        : tool.manager === 'uv'
+          ? ['uv', 'tool', 'upgrade', tool.name]
+          : ['brew', 'upgrade', tool.name];
     actions.push({
       category: 'deps',
       name: tool.name,

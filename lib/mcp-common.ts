@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { npmSpec } from './dependencies.ts';
 import { literalSecretsIn, unresolvedPlaceholdersIn } from './mcp-credentials.ts';
 import { platformOverlay } from './platform.ts';
+import type { HostName } from '../types/kitto.d.ts';
 
 export type ConfigObject = Record<string, unknown>;
 
@@ -88,7 +89,8 @@ export async function loadMergedPiMcpServers(
     includePrivate = false,
     requireBase = false,
     missingBaseMessage,
-  }: { includePrivate?: boolean; requireBase?: boolean; missingBaseMessage?: string } = {},
+    host,
+  }: { includePrivate?: boolean; requireBase?: boolean; missingBaseMessage?: string; host?: HostName } = {},
 ): Promise<Map<string, ConfigObject>> {
   const basePath = join(source, 'config/pi/mcp.json');
   const base = await optionalJson(basePath);
@@ -116,6 +118,12 @@ export async function loadMergedPiMcpServers(
       if (name.startsWith('_') || !isObject(entry)) continue;
       merged.set(name, deepMerge(merged.get(name) ?? {}, entry));
     }
+  }
+  for (const [name, entry] of merged) {
+    if (!hasOwn(entry, 'hostOverrides')) continue;
+    const { hostOverrides, ...rest } = entry;
+    const override = host && isObject(hostOverrides) && isObject(hostOverrides[host]) ? hostOverrides[host] : null;
+    merged.set(name, override ? deepMerge(rest, override) : rest);
   }
   return merged;
 }

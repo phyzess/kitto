@@ -13,7 +13,7 @@ export interface McpServerEntry {
   [key: string]: unknown;
 }
 
-type InstallManager = 'mise' | 'pip' | 'brew';
+type InstallManager = 'mise' | 'pip' | 'brew' | 'uv';
 
 interface DependencyRule {
   agent?: string;
@@ -23,6 +23,8 @@ interface DependencyRule {
   piNpx?: string;
   executable?: string;
   install?: Record<string, string>;
+  check?: string[];
+  upgrade?: string[];
   package?: string;
   target?: string | null;
   manager?: InstallManager;
@@ -34,6 +36,8 @@ export interface DependencyPlanItem {
   target: string | null;
   installed: string | null;
   manager: InstallManager | undefined;
+  check?: string[];
+  upgrade?: string[];
   note: string | undefined;
   available: boolean;
   reason: string;
@@ -117,17 +121,23 @@ async function dependencyRules(state: State): Promise<DependencyRule[]> {
   if (!Array.isArray(entries)) throw new Error('config/dependencies.json must contain an array.');
   return entries.map((rule: DependencyRule, index: number) => {
     const invalid = () => new Error(`Invalid dependency declaration at config/dependencies.json entry ${index + 1}.`);
-    const fields = ['agent', 'platform', 'skill', 'piCommand', 'piNpx', 'executable', 'install'];
+    const fields = ['agent', 'platform', 'skill', 'piCommand', 'piNpx', 'executable', 'install', 'check', 'upgrade'];
     const name = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/;
     const npmName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/;
     if (!rule || typeof rule !== 'object' || Object.keys(rule).some((key) => !fields.includes(key))) throw invalid();
-    for (const key of fields.filter((key) => key !== 'install')) {
+    for (const key of fields.filter((key) => !['install', 'check', 'upgrade'].includes(key))) {
       if (
         key in rule &&
         (typeof rule[key as keyof DependencyRule] !== 'string' ||
           !(key === 'piNpx' ? npmName : name).test(rule[key as keyof DependencyRule] as string))
       )
         throw invalid();
+    }
+    for (const key of ['check', 'upgrade'] as const) {
+      if (key in rule) {
+        const value = rule[key];
+        if (!Array.isArray(value) || value.length === 0 || value.some((item) => typeof item !== 'string' || !item.trim())) throw invalid();
+      }
     }
     if (!rule.agent && !rule.skill && !rule.piCommand && !rule.piNpx) throw invalid();
     if (rule.agent && !isHostName(rule.agent)) throw invalid();
@@ -138,7 +148,7 @@ async function dependencyRules(state: State): Promise<DependencyRule[]> {
     }
     if (!rule.install || typeof rule.install !== 'object' || Object.keys(rule.install).length !== 1) throw invalid();
     const [[manager, spec]] = Object.entries(rule.install);
-    if (!['mise', 'pip', 'brew'].includes(manager) || typeof spec !== 'string') throw invalid();
+    if (!['mise', 'pip', 'brew', 'uv'].includes(manager) || typeof spec !== 'string') throw invalid();
     const [pkg, target] = manager === 'mise' ? npmSpec(spec) : [spec, null];
     if (manager === 'mise') {
       if (!spec.startsWith('npm:') || !npmName.test(pkg) || (target !== null && !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(target)))
@@ -172,6 +182,9 @@ export async function dependencyPlan(state: State): Promise<DependencyPlanItem[]
       if (active) installed = active.replace(/^v/, '');
     } else if (rule.manager === 'pip') {
       installed = query('python3', ['-m', 'pip', 'show', name])?.match(/^Version: (.+)$/m)?.[1] || null;
+    } else if (rule.manager === 'uv') {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      installed = query('uv', ['tool', 'list'])?.match(new RegExp(`^${escaped}\\s+v?([^\\s]+)`, 'm'))?.[1] || null;
     }
     const key = rule.executable ? `executable:${rule.executable}` : `package:${name}`;
     const previous = plans.get(key);
@@ -184,6 +197,8 @@ export async function dependencyPlan(state: State): Promise<DependencyPlanItem[]
       target,
       installed,
       manager: rule.manager,
+      ...(rule.check ? { check: rule.check } : {}),
+      ...(rule.upgrade ? { upgrade: rule.upgrade } : {}),
       note: undefined,
       available: rule.manager === 'pip' ? Boolean(installed) : Boolean(path) && (!target || installed === target),
       reason: reasons.join(', '),
@@ -191,6 +206,8 @@ export async function dependencyPlan(state: State): Promise<DependencyPlanItem[]
     const selected = previous?.manager || !rule.manager ? previous || plan : plan;
     if (previous) {
       selected.reason = [...new Set([...previous.reason.split(', '), ...reasons])].join(', ');
+      if (!selected.check && plan.check) selected.check = plan.check;
+      if (!selected.upgrade && plan.upgrade) selected.upgrade = plan.upgrade;
     }
     plans.set(key, selected);
   }
@@ -224,7 +241,14 @@ export async function installDependencies(state: State, apply: boolean): Promise
     }
     const command = manager === 'pip' ? 'python3' : manager;
     const miseSpec = target ? `npm:${name}@${target}` : `npm:${name}`;
-    const args = manager === 'mise' ? ['use', '-g', miseSpec] : manager === 'pip' ? pipInstallArgs(name) : ['install', name];
+    const args =
+      manager === 'mise'
+        ? ['use', '-g', miseSpec]
+        : manager === 'pip'
+          ? pipInstallArgs(name)
+          : manager === 'uv'
+            ? ['tool', 'install', name]
+            : ['install', name];
     if (!executable(command)) {
       blocked.push(`${name} (missing ${command})`);
       console.log(`Missing installer ${command}: ${name} (${reason})`);

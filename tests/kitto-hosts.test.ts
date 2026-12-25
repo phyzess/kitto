@@ -151,7 +151,7 @@ test('kitto hosts handles npm/version/permission/partial failures without touchi
   tPerm.env.HOSTS_NPM_PERMISSION = '1';
   const perm = tPerm.run('hosts', '--host', 'pi', '--version', '1.5.2', '--apply');
   assert.match(perm.stderr, /npm config set prefix|administrator/);
-  assert.match(perm.stdout, /Summary: succeeded none; failed pi; skipped none\./);
+  assert.match(perm.stdout, /Summary:\n  succeeded \(0\): none\n  failed \(1\): pi/);
   assert.equal(readFileSync(join(home, 'state.json'), 'utf8'), stateBefore);
 
   const fm = fixture(t);
@@ -160,7 +160,7 @@ test('kitto hosts handles npm/version/permission/partial failures without touchi
   tm.env.HOSTS_NPM_FAIL_PACKAGE = '@openai/codex';
   const part = tm.run('hosts', '--apply');
   assert.notEqual(part.status, 0);
-  assert.match(part.stdout, /Summary: succeeded pi; failed codex; skipped none\./);
+  assert.match(part.stdout, /Summary:\n  succeeded \(1\): pi\n  failed \(1\): codex/);
   assert.equal(tm.versions().installed['@earendil-works/pi-coding-agent'], '9.9.9');
 });
 
@@ -189,7 +189,7 @@ test('kitto hosts leaves Desktop app-managed, does not downgrade installed hosts
   writeFileSync(statePath, JSON.stringify({ ...readJson(statePath), dshProfile: 'Desktop' }, null, 2) + '\n');
   const dt = hostsTools(fd, { missing: ['dsh'] });
   assert.match(dt.run('hosts').stdout, /app-managed by DeepSeek Harness Desktop/);
-  assert.match(dt.run('hosts', '--apply').stdout, /Summary: succeeded none; failed none; skipped dsh\./);
+  assert.match(dt.run('hosts', '--apply').stdout, /Summary:\n  succeeded \(0\): none\n  manual \(1\): dsh \(/);
   assert.match(dt.run('hosts', '--host', 'dsh', '--version', '0.2.2-rc.2', '--apply').stderr, /app-managed/);
 });
 

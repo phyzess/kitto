@@ -128,7 +128,7 @@ export async function piMcpServers(
   platform: string = process.platform,
   { includePrivate = false }: { includePrivate?: boolean } = {},
 ): Promise<{ servers: DshServer[]; skipped: Array<{ name: string; reason: string }> }> {
-  const merged = await loadMergedPiMcpServers(source, platform, { includePrivate });
+  const merged = await loadMergedPiMcpServers(source, platform, { includePrivate, host: 'dsh' });
   const servers: DshServer[] = [],
     skipped: Array<{ name: string; reason: string }> = [];
   for (const [name, entry] of merged) {

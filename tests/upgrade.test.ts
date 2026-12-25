@@ -212,7 +212,10 @@ test('applyUpgrade respects --no-reconcile, reports partial failures without swa
   );
   assert.equal(reconciled, true);
   assert.ok(logs.some((l) => l.includes('post-upgrade: reconciling local configuration')));
-  assert.ok(logs.some((l) => l.includes('Summary: succeeded pi, agy, claude; failed codex; skipped dsh.')));
+  assert.ok(logs.includes('Summary:'));
+  assert.ok(logs.some((l) => l === '  succeeded (3): pi, agy, claude'));
+  assert.ok(logs.some((l) => l === '  up-to-date (1): dsh'));
+  assert.ok(logs.some((l) => l === '  failed (1): codex'));
 
   // Total failure: skips reconcile and logs explicit guidance
   reconciled = false;
@@ -395,5 +398,87 @@ test('declarative tools and skills via optional capabilities.json handle absent,
     log: (...a) => collidingLogs.push(a.join(' ')),
   });
   assert.deepEqual(collidingRes.succeeded, ['mcp/ast-grep', 'deps/ast-grep']);
-  assert.ok(collidingLogs.some((l) => l.includes('Summary: succeeded mcp/ast-grep, deps/ast-grep;')));
+  assert.ok(collidingLogs.some((l) => l === '  succeeded (2): mcp/ast-grep, deps/ast-grep'));
+
+  // 5. deps support uv tool upgrades and native self-update check/upgrade commands, and manual items include reasons in Summary
+  const depBin = join(base, 'dep-bin');
+  mkdirSync(depBin, { recursive: true });
+  const fakeCodegraph = join(depBin, 'codegraph');
+  writeFileSync(
+    fakeCodegraph,
+    `#!${process.execPath}\nif (process.argv[2] === 'upgrade' && process.argv[3] === '--check') { console.log('Update available: 1.5.0'); process.exit(0); }\nprocess.exit(0);\n`,
+    { mode: 0o755 },
+  );
+  const fakeUv = join(depBin, 'uv');
+  writeFileSync(
+    fakeUv,
+    `#!${process.execPath}\nif (process.argv[2] === 'tool' && process.argv[3] === 'list') console.log('serena-agent v1.7.0');\n`,
+    {
+      mode: 0o755,
+    },
+  );
+  writeFileSync(join(depBin, 'serena'), `#!${process.execPath}\n`, { mode: 0o755 });
+  writeFileSync(
+    join(state.source, 'config/pi/mcp.json'),
+    JSON.stringify({
+      mcpServers: {
+        codegraph: { command: 'codegraph', args: ['serve', '--mcp'] },
+        serena: { command: 'serena', args: ['start-mcp-server'] },
+      },
+    }),
+  );
+  writeFileSync(
+    join(state.source, 'config/dependencies.json'),
+    JSON.stringify([
+      {
+        piCommand: 'codegraph',
+        executable: 'codegraph',
+        check: [fakeCodegraph, 'upgrade', '--check'],
+        upgrade: [fakeCodegraph, 'upgrade'],
+      },
+      { piCommand: 'serena', executable: 'serena', install: { uv: 'serena-agent' } },
+      { piCommand: 'codegraph', executable: 'missing-manual-tool' },
+    ]),
+  );
+  const prevPath = process.env.PATH;
+  process.env.PATH = depBin;
+  try {
+    const depPlan = await planUpgrade(
+      state,
+      { only: ['deps'], noReconcile: true },
+      { hasExecutable: (name) => name === 'uv' || name === fakeCodegraph },
+    );
+    const cg = depPlan.actions.find((a) => a.name === 'codegraph');
+    const sr = depPlan.actions.find((a) => a.name === 'serena-agent');
+    const mm = depPlan.actions.find((a) => a.name === 'missing-manual-tool');
+    assert.equal(cg?.action, 'delegated');
+    assert.deepEqual(cg?.command, [fakeCodegraph, 'upgrade']);
+    assert.equal(sr?.action, 'delegated');
+    assert.equal(sr?.current, '1.7.0');
+    assert.deepEqual(sr?.command, ['uv', 'tool', 'upgrade', 'serena-agent']);
+    assert.equal(mm?.action, 'manual');
+
+    const depLogs: string[] = [];
+    const depRes = await applyUpgrade(state, depPlan, {
+      home,
+      runCommand: () => {},
+      log: (...a) => depLogs.push(a.join(' ')),
+    });
+    assert.deepEqual(depRes.succeeded, ['codegraph', 'serena-agent']);
+    assert.equal(depRes.manual.length, 1);
+    assert.equal(depRes.manual[0].name, 'missing-manual-tool');
+    assert.ok(depLogs.some((l) => l.startsWith('  manual (1): missing-manual-tool (')));
+
+    // uv-declared binary present on PATH but not installed via `uv tool` falls back to manual instead of failing uv tool upgrade
+    writeFileSync(fakeUv, `#!${process.execPath}\nconsole.log('');\n`, { mode: 0o755 });
+    const nonUvPlan = await planUpgrade(
+      state,
+      { only: ['deps'], target: 'serena-agent', noReconcile: true },
+      { hasExecutable: (name) => name === 'uv' },
+    );
+    assert.equal(nonUvPlan.actions[0]?.action, 'manual');
+    assert.match(nonUvPlan.actions[0]?.reason ?? '', /not managed by uv/);
+  } finally {
+    process.env.PATH = prevPath;
+  }
 });

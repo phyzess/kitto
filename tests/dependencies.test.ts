@@ -139,3 +139,59 @@ test('PEP 668 externally-managed Python uses --user --break-system-packages for 
   assert.equal(isPipExternallyManaged(fakeManaged), true);
   assert.equal(isPipExternallyManaged(fakeVenv), false);
 });
+
+test('uv tool manager and self-update check/upgrade fields are validated and merged', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'kitto-dependencies-uv-'));
+  t.onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+  const source = join(base, 'repo');
+  const bin = join(base, 'bin');
+  mkdirSync(join(source, 'config/pi'), { recursive: true });
+  mkdirSync(bin, { recursive: true });
+
+  writeFileSync(
+    join(source, 'config/dependencies.json'),
+    JSON.stringify([
+      { piCommand: 'serena', executable: 'serena', install: { uv: 'serena-agent' } },
+      { piCommand: 'codegraph', executable: 'codegraph', check: ['codegraph', 'upgrade', '--check'], upgrade: ['codegraph', 'upgrade'] },
+    ]),
+  );
+  writeFileSync(
+    join(source, 'config/pi/mcp.json'),
+    JSON.stringify({
+      mcpServers: {
+        serena: { command: 'serena', args: [] },
+        codegraph: { command: 'codegraph', args: [] },
+      },
+    }),
+  );
+  writeFileSync(
+    join(bin, 'uv'),
+    `#!${process.execPath}\nif (process.argv[2] === 'tool' && process.argv[3] === 'list') console.log('serena-agent v1.7.0');\n`,
+    {
+      mode: 0o755,
+    },
+  );
+
+  const prevPath = process.env.PATH;
+  const origLog = console.log;
+  const lines: string[] = [];
+  process.env.PATH = bin;
+  console.log = (...args: unknown[]) => lines.push(args.join(' '));
+  try {
+    const state: State = { schema: 2, source, agents: ['pi'], piHome: join(base, 'pi-home') };
+    const plan = await dependencyPlan(state);
+    const serena = plan.find((item) => item.name === 'serena-agent');
+    const codegraph = plan.find((item) => item.name === 'codegraph');
+    assert.equal(serena?.manager, 'uv');
+    assert.equal(serena?.installed, '1.7.0');
+    assert.equal(serena?.available, false);
+    assert.deepEqual(codegraph?.check, ['codegraph', 'upgrade', '--check']);
+    assert.deepEqual(codegraph?.upgrade, ['codegraph', 'upgrade']);
+
+    await installDependencies(state, false);
+    assert.ok(lines.some((line) => line.includes('Would run: uv tool install serena-agent (Pi MCP serena)')));
+  } finally {
+    process.env.PATH = prevPath;
+    console.log = origLog;
+  }
+});

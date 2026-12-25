@@ -13,6 +13,14 @@
     "serena": {
       "command": "serena",
       "args": ["start-mcp-server", "--context=agent", "--project-from-cwd"],
+      "hostOverrides": {
+        "claude": {
+          "args": ["start-mcp-server", "--context=claude-code", "--project-from-cwd"]
+        },
+        "codex": {
+          "args": ["start-mcp-server", "--context=codex", "--project-from-cwd"]
+        }
+      },
       "directTools": true,
       "lifecycle": "lazy"
     },

@@ -75,5 +75,5 @@ if (which atuin | is-not-empty) and not ($atuin_file | path exists) {
 
 let mise_file = ($autoload_dir | path join "23-mise.nu")
 if (which mise | is-not-empty) and not ($mise_file | path exists) {
-  ^mise activate nu | save -f $mise_file
+  ^mise activate nu | str replace --all ' --no-infer' '' | save -f $mise_file
 }

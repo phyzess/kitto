@@ -239,7 +239,7 @@ export async function planClaudeMcp(
     log = console.log,
   }: ClaudeMcpOptions = {},
 ): Promise<ClaudeMcpPlan> {
-  const servers = await readSource(state.source, platform, { includePrivate: state.includePrivate === true });
+  const servers = await readSource(state.source, platform, { includePrivate: state.includePrivate === true, host: 'claude' });
   const plan = await buildClaudeMcpPlan(state, servers, { home, homeDir });
   for (const operation of plan.operations) log(formatOperation(operation));
   return plan;
@@ -260,10 +260,14 @@ export async function applyClaudeMcp(
 ): Promise<ClaudeMcpPlan> {
   const resolved =
     plan ??
-    (await buildClaudeMcpPlan(state, await readSource(state.source, platform, { includePrivate: state.includePrivate === true }), {
-      home,
-      homeDir,
-    }));
+    (await buildClaudeMcpPlan(
+      state,
+      await readSource(state.source, platform, { includePrivate: state.includePrivate === true, host: 'claude' }),
+      {
+        home,
+        homeDir,
+      },
+    ));
   for (const operation of resolved.operations) {
     if (operation.action === 'skip' || operation.action === 'conflict') warn(formatOperation(operation));
     else log(formatOperation(operation));

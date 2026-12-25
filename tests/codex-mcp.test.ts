@@ -207,6 +207,36 @@ test('source servers merge platform overlay and skip unsupported fields', async 
   }
   assert.match(skipOf(byName.get('bad name')), /name contains characters/);
   assert.deepEqual(sourceTransport({ command: 'npx', args: [] }), { transport: { type: 'stdio', command: 'npx', args: [] } });
+
+  // hostOverrides applies per-host args and strips hostOverrides from resolved entries
+  f.writeSource({
+    serena: {
+      command: 'serena',
+      args: ['start-mcp-server', '--context=agent', '--project-from-cwd'],
+      hostOverrides: {
+        claude: { args: ['start-mcp-server', '--context=claude-code', '--project-from-cwd'] },
+        codex: { args: ['start-mcp-server', '--context=codex', '--project-from-cwd'] },
+      },
+    },
+  });
+  const codexSerena = (await sourceServers(f.source, 'darwin', { host: 'codex' })).find((s) => s.name === 'serena');
+  const claudeSerena = (await sourceServers(f.source, 'darwin', { host: 'claude' })).find((s) => s.name === 'serena');
+  const agySerena = (await sourceServers(f.source, 'darwin', { host: 'agy' })).find((s) => s.name === 'serena');
+  assert.deepEqual(supported(codexSerena).transport, {
+    type: 'stdio',
+    command: 'serena',
+    args: ['start-mcp-server', '--context=codex', '--project-from-cwd'],
+  });
+  assert.deepEqual(supported(claudeSerena).transport, {
+    type: 'stdio',
+    command: 'serena',
+    args: ['start-mcp-server', '--context=claude-code', '--project-from-cwd'],
+  });
+  assert.deepEqual(supported(agySerena).transport, {
+    type: 'stdio',
+    command: 'serena',
+    args: ['start-mcp-server', '--context=agent', '--project-from-cwd'],
+  });
 });
 
 test('add, idempotent re-sync, update, dotted names, missing CODEX_HOME, and scratch preview', async (t) => {

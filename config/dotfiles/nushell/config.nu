@@ -176,6 +176,6 @@ def kitto-nu-refresh [] {
   if (which starship | is-not-empty) { ^starship init nu | save -f ($autoload_dir | path join "20-starship.nu") }
   if (which zoxide | is-not-empty) { ^zoxide init nushell | save -f ($autoload_dir | path join "21-zoxide.nu") }
   if (which atuin | is-not-empty) { ^atuin init nu --disable-up-arrow | save -f ($autoload_dir | path join "22-atuin.nu") }
-  if (which mise | is-not-empty) { ^mise activate nu | save -f ($autoload_dir | path join "23-mise.nu") }
+  if (which mise | is-not-empty) { ^mise activate nu | str replace --all ' --no-infer' '' | save -f ($autoload_dir | path join "23-mise.nu") }
   print "Refreshed Nushell tool integrations. Restart nu to apply."
 }

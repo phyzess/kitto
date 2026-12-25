@@ -39,6 +39,8 @@ export interface RenderUpgradeOptions {
 export interface ApplyUpgradeResult {
   succeeded: string[];
   failed: Array<{ name: string; error: string }>;
+  upToDate: string[];
+  manual: Array<{ name: string; reason: string }>;
   skipped: string[];
   reconciled: boolean;
 }
@@ -216,7 +218,12 @@ export async function applyUpgrade(state: State, plan: UpgradePlan, deps: ApplyU
     const labelOf = (item: UpgradeAction) => ((nameCounts.get(item.name) ?? 0) > 1 ? `${item.category}/${item.name}` : item.name);
 
     const actionable = plan.actions.filter((item) => executableActions.has(item.action) && item.command?.length);
-    const skipped = plan.actions.filter((item) => !actionable.includes(item)).map(labelOf);
+    const nonActionable = plan.actions.filter((item) => !actionable.includes(item));
+    const upToDate = nonActionable.filter((item) => item.action === 'up-to-date').map(labelOf);
+    const manual = nonActionable
+      .filter((item) => item.action !== 'up-to-date')
+      .map((item) => ({ name: labelOf(item), reason: item.reason }));
+    const skipped = nonActionable.map(labelOf);
     const succeeded: string[] = [];
     const failed: Array<{ name: string; error: string }> = [];
 
@@ -260,15 +267,17 @@ export async function applyUpgrade(state: State, plan: UpgradePlan, deps: ApplyU
       }
     }
 
-    log(
-      `Summary: succeeded ${succeeded.join(', ') || 'none'}; failed ${failed.map((f) => f.name).join(', ') || 'none'}; skipped ${skipped.join(', ') || 'none'}.`,
-    );
+    log('Summary:');
+    log(`  succeeded (${succeeded.length}): ${succeeded.join(', ') || 'none'}`);
+    if (upToDate.length) log(`  up-to-date (${upToDate.length}): ${upToDate.join(', ')}`);
+    if (manual.length) log(`  manual (${manual.length}): ${manual.map((m) => `${m.name} (${m.reason})`).join('; ')}`);
+    if (failed.length) log(`  failed (${failed.length}): ${failed.map((f) => f.name).join(', ')}`);
 
     if (failed.length) {
       throw new Error(failed.map((f) => `${f.name}: ${f.error}`).join('\n'));
     }
 
-    return { succeeded, failed, skipped, reconciled };
+    return { succeeded, failed, upToDate, manual, skipped, reconciled };
   });
 }
 
