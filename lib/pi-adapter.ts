@@ -253,7 +253,7 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     const target = dry ? join(temp, 'settings.json') : out;
     const repo = join(root, 'config/pi/settings.json');
     const lines = mergeSettings(repo, out, local, target, { previous: ownedPackages });
-    const unchanged = dry && existsSync(out) ? jsonSame(out, target) : lines.length === 1 && lines[0] === 'settings: unchanged';
+    const unchanged = dry && existsSync(out) ? jsonSame(out, target) : lines[0] === 'settings: unchanged';
     if (unchanged && !verbose) {
       unchangedCount++;
     } else {
@@ -334,9 +334,11 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
 
   const pull = () => {
     if (verbose) console.log(`\n${tag('cyan', '==> pull', `  仓库 ${root} -> 本机 ${piHome} (platform: ${platformKey})`)}\n`);
-    run(`mkdir -p ${local}`, () => {
-      mkdirSync(local, { recursive: true });
-    });
+    if (!existsSync(local)) {
+      run(`mkdir -p ${local}`, () => {
+        mkdirSync(local, { recursive: true });
+      });
+    }
     stepPackages();
     stepSettings();
     stepMcp();
