@@ -2,14 +2,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const name = path.basename(process.argv[1]),
   args = process.argv.slice(2);
-const { hosts, pnpmVersion } = require('../../lib/host-pins.ts');
 const versions = {
-  pi: hosts.pi.version,
-  codex: hosts.codex.version,
-  dsh: hosts.dsh.version,
-  agy: hosts.agy.version,
-  claude: hosts.claude.version,
-  pnpm: pnpmVersion,
+  pi: '1.5.2',
+  codex: '0.170.0',
+  dsh: '0.2.2-rc.2',
+  agy: '1.5.22',
+  claude: '2.1.347',
+  pnpm: '12.21.0',
   codegraph: '1.6.4',
   ...JSON.parse(process.env.FAKE_HOST_VERSIONS || '{}'),
 };

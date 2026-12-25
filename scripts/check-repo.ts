@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hosts, pnpmVersion, routingHostVersion } from '../lib/host-pins.ts';
+import { CI_HOST_PINS, CI_PNPM_VERSION } from './ci-install-native.ts';
 import { sameLocation } from '../lib/paths.ts';
 
 const defaultRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -109,16 +109,15 @@ export function checkDocsDrift(rootDir: string): string[] {
 
 function checkVersions(rootDir: string): void {
   const pinned = new Map<string, string>([
-    ...Object.entries(hosts).map(([name, host]): [string, string] => [`hosts.${name}.version`, host.version]),
-    ['pnpmVersion', pnpmVersion],
-    ['routingHostVersion', routingHostVersion],
+    ...Object.entries(CI_HOST_PINS).map(([name, host]): [string, string] => [`CI_HOST_PINS.${name}.version`, host.version]),
+    ['CI_PNPM_VERSION', CI_PNPM_VERSION],
   ]);
   const failures: string[] = [];
   for (const dir of ['lib', 'integration', 'bin', 'scripts', '.github']) {
     const base = join(rootDir, dir);
     if (!statSync(base, { throwIfNoEntry: false })?.isDirectory()) continue;
     for (const rel of walkFiles(base, () => true, rootDir)) {
-      if (rel === 'lib/host-pins.ts') continue;
+      if (rel === 'scripts/ci-install-native.ts') continue;
       const text = readFileSync(join(rootDir, rel), 'utf8');
       for (const [label, version] of pinned) {
         const pattern = new RegExp(`(?<![\\w.])${version.replace(/[.+]/g, '\\$&')}(?!\\w|\\.\\d)`, 'g');
@@ -129,22 +128,11 @@ function checkVersions(rootDir: string): void {
       }
     }
   }
-  const docsDir = join(rootDir, 'docs');
-  if (statSync(docsDir, { throwIfNoEntry: false })?.isDirectory()) {
-    for (const entry of readdirSync(docsDir).filter((f) => f.endsWith('.md'))) {
-      const text = readFileSync(join(docsDir, entry), 'utf8');
-      for (const version of new Set(text.match(/\d+\.\d+\.\d+-rc\.\d+/g) ?? [])) {
-        if (version !== hosts.dsh.version && version !== routingHostVersion) {
-          console.warn(`warning: docs/${entry} mentions DSH ${version}, which is neither the baseline nor the routing version.`);
-        }
-      }
-    }
-  }
   if (failures.length) {
-    console.error(`Version literals must be imported from lib/host-pins.ts:\n${failures.join('\n')}`);
+    console.error(`CI host version literals must stay in scripts/ci-install-native.ts:\n${failures.join('\n')}`);
     process.exit(1);
   }
-  console.log('No pinned host version literals outside lib/host-pins.ts.');
+  console.log('No pinned host version literals outside scripts/ci-install-native.ts.');
 }
 
 async function checkTestWiring(rootDir: string): Promise<void> {

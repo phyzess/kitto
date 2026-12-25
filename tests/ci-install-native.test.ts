@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'vitest';
 import type { TestContext } from 'vitest';
-import { hosts, pnpmVersion } from '../lib/host-pins.ts';
+import { CI_HOST_PINS, CI_PNPM_VERSION } from '../scripts/ci-install-native.ts';
+import { HOST_SPECS } from '../lib/hosts/registry.ts';
 
 const installer = new URL('../scripts/ci-install-native.ts', import.meta.url).href;
 
@@ -29,7 +30,7 @@ function fixture(t: TestContext) {
     mkdirSync(dir, { recursive: true });
     mkdirSync(bin);
     writeFileSync(join(dir, 'package.json'), JSON.stringify({
-      name: '@pnpm/exe.linux-x64', version: mode === 'wrong-version' ? '0.0.0' : '${pnpmVersion}',
+      name: '@pnpm/exe.linux-x64', version: mode === 'wrong-version' ? '0.0.0' : '${CI_PNPM_VERSION}',
     }));
     writeFileSync(join(dir, 'pnpm'), '#!/bin/sh\\necho wrong\\n', { mode: mode === 'non-exec' ? 0o600 : 0o700 });
     if (mode === 'occupied') writeFileSync(join(bin, 'pnpm'), 'existing');
@@ -50,7 +51,8 @@ function fixture(t: TestContext) {
       Object.defineProperty(process, 'platform', {value: ${JSON.stringify(platform)}});
       Object.defineProperty(process, 'arch', {value: ${JSON.stringify(arch)}});
       process.report.getReport = () => ({header: {glibcVersionRuntime: ${JSON.stringify(glibc)}}});
-      await import(${JSON.stringify(installer)});
+      const mod = await import(${JSON.stringify(installer)});
+      mod.runCiInstallNative();
     `,
       ],
       {
@@ -82,13 +84,11 @@ for (const [platform, arch, suffix] of [
       '--ignore-scripts',
       '--no-audit',
       '--no-fund',
-      `@pnpm/exe.${suffix}@${pnpmVersion}`,
-      ...Object.values(hosts)
-        .filter((host) => host.installer !== 'native')
-        .map((host) => `${host.package}@${host.version}`),
+      `@pnpm/exe.${suffix}@${CI_PNPM_VERSION}`,
+      ...Object.values(CI_HOST_PINS).map((host) => `${host.package}@${host.version}`),
     ]);
     assert.equal(
-      npmArgs.some((arg) => arg.startsWith(`${hosts.agy.package}@`)),
+      npmArgs.some((arg) => arg.startsWith(`${HOST_SPECS.agy.package}@`)),
       false,
     );
   });

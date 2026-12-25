@@ -3,8 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { loadKittoState } from './state-io.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { hosts } from './host-pins.ts';
-import { HOST_NAMES } from './hosts/registry.ts';
+import { HOST_NAMES, HOST_SPECS, isHostName, type HostChannel } from './hosts/registry.ts';
 import { kittoHome } from './kitto-home.ts';
 import { isDesktopProfile } from './dsh-profile.ts';
 import { compareVersions, isExactPin, readVersion } from './version-order.ts';
@@ -19,21 +18,21 @@ export interface HostsOptions {
 
 type HostProbe = { status: 'missing' } | { status: 'unreadable'; detail: string } | { status: 'found'; current: string };
 
-type RowAction = 'none' | 'upgrade' | 'install' | 'pin' | 'same-build-precedence' | 'newer' | 'unreadable';
+type RowAction = 'none' | 'install' | 'pin' | 'unreadable';
 
 interface AppManagedRow {
   name: HostName;
   appManaged: true;
   package: string;
-  baseline: string;
+  channel: HostChannel;
 }
 
 type ManagedRow = HostProbe & {
   name: HostName;
   appManaged?: false;
   package: string;
-  baseline: string;
-  target: string;
+  channel: HostChannel;
+  target: string | null;
   command: string[];
   action: RowAction;
 };
@@ -45,8 +44,7 @@ const isManaged = (row: HostRow): row is ManagedRow => !row.appManaged;
 export { compareVersions };
 
 const policy =
-  'Policy: default to the pinned Kitto-validated baseline, never the latest release; ' +
-  'an explicit --version overrides it only when you ask. Kitto never upgrades or checks host CLIs automatically.';
+  'Policy: Kitto does not pin host CLI baselines. Pass --version <exact> with --host <name> to pin one npm-managed host explicitly, or use each host native updater.';
 
 export function parseHostsArgs(args: string[] = []): HostsOptions {
   const options: Record<string, any> = {};
@@ -64,7 +62,7 @@ export function parseHostsArgs(args: string[] = []): HostsOptions {
   }
   if (options.check && options.apply) throw new Error('Choose either --check or --apply for hosts.');
   if (options.apply && options.json) throw new Error('--json is only supported in check mode for hosts.');
-  if (options.host && !hosts[options.host as HostName]) {
+  if (options.host && !isHostName(options.host)) {
     throw new Error(`--host must be one of ${HOST_NAMES.join(', ')}.`);
   }
   if (options.version && !isExactPin(options.version)) {
@@ -91,7 +89,7 @@ async function readState(): Promise<{ home: string; state: State }> {
 }
 
 const appManaged = (state: State, name: HostName) =>
-  hosts[name].installer === 'native' || (name === 'dsh' && isDesktopProfile(state.dshProfile));
+  HOST_SPECS[name].installer === 'native' || (name === 'dsh' && isDesktopProfile(state.dshProfile));
 
 function probeHost(name: HostName): HostProbe {
   const probe = name === 'codex' ? mkdtempSync(join(tmpdir(), 'kitto-codex-hosts-')) : null;
@@ -121,39 +119,35 @@ function selectHosts(state: State, options: HostsOptions): HostName[] {
     throw new Error(`${options.host} is not a selected host (${state.agents.join(', ')}). Run kitto setup --agents ${options.host} first.`);
   }
   if (options.version && selected.length > 1) {
-    throw new Error(`--version pins one host. Add --host <${selected.join('|')}> or omit --version to use each baseline.`);
+    throw new Error(`--version pins one host. Add --host <${selected.join('|')}> or omit --version.`);
   }
   return selected;
 }
 
 function buildRows(state: State, options: HostsOptions): HostRow[] {
   const selected = selectHosts(state, options);
-  const pin = options.version;
-  const rows = selected.map((name): HostRow => {
-    const baseline = hosts[name].version;
+  const pin = options.version ?? null;
+  return selected.map((name): HostRow => {
+    const spec = HOST_SPECS[name];
     if (appManaged(state, name)) {
       if (pin) {
         throw new Error(
-          hosts[name].installer === 'native'
+          spec.installer === 'native'
             ? `${name} is natively managed; Kitto never installs or pins its CLI via npm. Upgrade it with its own updater.`
             : 'The DSH desktop profile is app-managed; Kitto never installs or pins its CLI. Upgrade it in DeepSeek Harness Desktop.',
         );
       }
-      return { name, appManaged: true, package: hosts[name].package, baseline };
+      const channel: HostChannel = spec.installer === 'native' ? spec.channel : 'app-managed';
+      return { name, appManaged: true, package: spec.package, channel };
     }
-    const target = pin || baseline;
-    const command = ['npm', 'install', '--global', `${hosts[name].package}@${target}`];
+    const command = ['npm', 'install', '--global', pin ? `${spec.package}@${pin}` : spec.package];
     const probe = probeHost(name);
     let action: RowAction;
     if (probe.status !== 'found') action = probe.status === 'missing' ? 'install' : 'unreadable';
-    else if (probe.current === target) action = 'none';
-    else {
-      const order = compareVersions(probe.current, target);
-      action = order !== null && order < 0 ? 'upgrade' : pin ? 'pin' : order === 0 ? 'same-build-precedence' : 'newer';
-    }
-    return { name, package: hosts[name].package, baseline, target, command, ...probe, action };
+    else if (pin) action = probe.current === pin ? 'none' : 'pin';
+    else action = 'none';
+    return { name, package: spec.package, channel: spec.channel, target: pin, command, ...probe, action };
   });
-  return rows;
 }
 
 function currentLabel(row: ManagedRow) {
@@ -165,45 +159,32 @@ function currentLabel(row: ManagedRow) {
 function actionLabel(row: ManagedRow) {
   switch (row.action) {
     case 'none':
-      return 'already at the target version';
-    case 'upgrade':
-      return 'upgrade needed';
+      return row.target ? 'already at the requested version' : 'installed (unpinned; use native updater or pass --version to pin)';
     case 'install':
-      return 'not installed; --apply installs the pinned baseline';
+      return row.target ? `not installed; --apply installs ${row.target}` : 'not installed; --apply installs via npm';
     case 'pin':
       return 'explicit pin differs from the installed version';
-    case 'same-build-precedence':
-      return 'same precedence as the baseline, but different build metadata; Kitto leaves it unchanged (use --version to pin explicitly)';
-    case 'newer':
-      return 'newer than the baseline; Kitto does not downgrade (use --version to pin explicitly)';
     default:
       return 'cannot read its version; --apply stops before changing anything';
   }
 }
 
-const actionable = (row: HostRow) => isManaged(row) && ['upgrade', 'install', 'pin'].includes(row.action);
-
-function pinWarning(row: HostRow) {
-  if (row.appManaged || row.target === row.baseline) return null;
-  return `      WARNING: ${row.target} is an explicit --version pin, not the Kitto-validated baseline ${row.baseline}; only the baseline is validated.`;
-}
+const actionable = (row: HostRow) => isManaged(row) && ['install', 'pin'].includes(row.action);
 
 function printRow(row: HostRow) {
   if (row.appManaged) {
-    if (hosts[row.name].installer === 'native') {
-      console.log(`  ${row.name}: natively managed; Kitto baseline ${row.baseline}; Kitto never upgrades its CLI`);
+    if (HOST_SPECS[row.name].installer === 'native') {
+      console.log(`  ${row.name}: natively managed (channel: ${row.channel}); Kitto never installs or pins its CLI via npm`);
       console.log(`      upgrade with its native updater (${row.package})`);
     } else {
-      console.log(`  ${row.name}: app-managed by DeepSeek Harness Desktop; Kitto baseline ${row.baseline}; Kitto never upgrades its CLI`);
+      console.log(`  ${row.name}: app-managed by DeepSeek Harness Desktop (channel: ${row.channel}); Kitto never upgrades its CLI`);
       console.log('      upgrade through DeepSeek Harness Desktop');
     }
     return;
   }
-  const target = row.target === row.baseline ? row.target : `${row.target} (explicit pin; Kitto baseline ${row.baseline})`;
-  console.log(`  ${row.name}: current ${currentLabel(row)}; Kitto baseline ${row.baseline}; target ${target}; ${actionLabel(row)}`);
+  const targetNote = row.target ? `; target ${row.target} (explicit pin)` : '';
+  console.log(`  ${row.name}: current ${currentLabel(row)} (channel: ${row.channel})${targetNote}; ${actionLabel(row)}`);
   console.log(`      native manager: ${row.command.join(' ')}`);
-  const warning = pinWarning(row);
-  if (warning) console.log(warning);
 }
 
 function printCheck(state: State, rows: HostRow[]) {
@@ -213,7 +194,7 @@ function printCheck(state: State, rows: HostRow[]) {
   if (rows.some(actionable)) {
     console.log('Preview only: run `kitto hosts --apply` to install the targets above. No writes.');
   } else if (rows.some((row) => !row.appManaged)) {
-    console.log('Nothing for Kitto to change: selected host CLIs are at or above the pinned targets. No writes.');
+    console.log('Nothing for Kitto to change: selected host CLIs are installed. No writes.');
   } else {
     console.log('Nothing for Kitto to manage for the selected hosts. No writes.');
   }
@@ -243,11 +224,15 @@ function runCommand(command: string[]) {
 }
 
 function applyRows(state: State, rows: HostRow[]) {
-  console.log(`Kitto ${state.version} host CLIs (apply: pinned versions only).`);
+  console.log(`Kitto ${state.version} host CLIs (apply).`);
   console.log(policy);
   const managed = rows.filter(isManaged);
   for (const row of rows.filter((row) => row.appManaged)) {
-    console.log(`  ${row.name}: app-managed by DeepSeek Harness Desktop; skipped (upgrade through the App).`);
+    if (HOST_SPECS[row.name].installer === 'native') {
+      console.log(`  ${row.name}: natively managed; skipped (upgrade with its native updater).`);
+    } else {
+      console.log(`  ${row.name}: app-managed by DeepSeek Harness Desktop; skipped (upgrade through the App).`);
+    }
   }
   const broken = managed.filter((row): row is ManagedRow & { status: 'unreadable' } => row.status === 'unreadable');
   if (broken.length) {
@@ -256,48 +241,40 @@ function applyRows(state: State, rows: HostRow[]) {
         'Fix the CLI or reinstall it with its native manager first; nothing was changed.',
     );
   }
-  const changes = managed.filter((row) => ['upgrade', 'install', 'pin'].includes(row.action));
+  const changes = managed.filter((row) => ['install', 'pin'].includes(row.action));
   const unchanged = managed.filter((row) => !changes.includes(row));
   for (const row of unchanged) {
     console.log(`  ${row.name}: current ${currentLabel(row)}; ${actionLabel(row)}; no change.`);
-    const warning = pinWarning(row);
-    if (warning) console.log(warning);
   }
   if (!changes.length) {
     console.log(
       `Summary: updated none; unchanged ${unchanged.map((row) => row.name).join(', ') || 'none'}. ` +
-        'Nothing to change: the selected host CLIs already satisfy the pinned targets. No writes.',
+        'Nothing to change: the selected host CLIs are already installed. No writes.',
     );
     return;
   }
   if (!npmAvailable()) {
     throw new Error(
-      'npm was not found on PATH. Host CLIs are upgraded only through the native npm global manager; ' +
+      'npm was not found on PATH. Host CLIs are installed through the native npm global manager; ' +
         "install Node.js/npm or use the host's native manager. Nothing was changed.",
     );
   }
-  const overridden = changes.filter((row) => row.target !== row.baseline);
-  if (overridden.length) {
-    console.log(
-      `Explicit pin overrides the Kitto-validated baseline for ${overridden.map((row) => `${row.name} (${row.baseline} -> ${row.target})`).join(', ')}; only the baseline is validated.`,
-    );
-  }
-  console.log('Installing pinned versions with the native npm global manager (no npx, no dist-tags):');
+  console.log('Installing host CLIs with the native npm global manager:');
   const changed = [];
   const notChanged = [];
   let failure: { row: ManagedRow; error: unknown } | undefined;
   for (let index = 0; index < changes.length; index++) {
     const row = changes[index];
-    console.log(`  ${row.name}: current ${currentLabel(row)} -> ${row.target}`);
+    console.log(`  ${row.name}: current ${currentLabel(row)} -> ${row.target ?? 'latest'}`);
     console.log(`      ${row.command.join(' ')}`);
     try {
       runCommand(row.command);
       const verified = probeHost(row.name);
-      if (verified.status !== 'found' || verified.current !== row.target) {
+      if (verified.status !== 'found' || (row.target && verified.current !== row.target)) {
         throw new Error(
           `npm finished, but the CLI reports ${
             verified.status === 'found' ? verified.current : verified.status === 'missing' ? 'not found' : `unreadable (${verified.detail})`
-          } ` + `instead of ${row.target}. Check PATH and the npm global prefix; Kitto wrote no state.`,
+          }${row.target ? ` instead of ${row.target}` : ''}. Check PATH and the npm global prefix; Kitto wrote no state.`,
         );
       }
       changed.push(row.name);

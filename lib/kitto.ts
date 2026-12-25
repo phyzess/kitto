@@ -11,7 +11,6 @@ import { printMcpParity } from './parity.ts';
 import { desktopProfileNotice, isDesktopProfile, probeDesktopProfile, reportDesktopProbe, validateDshProfile } from './dsh-profile.ts';
 import { versionReport } from './versions.ts';
 
-import { hosts, pnpmVersion } from './host-pins.ts';
 import { hostsCommand } from './hosts.ts';
 import { kittoHome, packageRoot } from './kitto-home.ts';
 import { meetsBaseline } from './version-order.ts';
@@ -44,7 +43,6 @@ export interface KittoOptions {
   'dry-run'?: boolean;
   'install-agents'?: boolean;
   recover?: boolean;
-  'require-baseline'?: boolean;
   'include-private'?: boolean;
   'no-include-private'?: boolean;
   dotfiles?: boolean;
@@ -70,7 +68,7 @@ interface RuntimeCheckpoint {
   hash: string;
 }
 
-export { hosts, pnpmVersion, kittoHome, packageRoot, meetsBaseline };
+export { kittoHome, packageRoot, meetsBaseline };
 export { allowStaleLockBreak, checkSelectedHosts, installMissingHosts, replaceDirectory, treeHash };
 const defaultSource = 'https://github.com/phyzess/kitto.git';
 const isGitUrl = (value: unknown): value is string => typeof value === 'string' && /^(https:\/\/|ssh:\/\/|git@)/.test(value);
@@ -83,16 +81,9 @@ export function parseOptions(args: string[]): KittoOptions {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (
-      [
-        '--dry-run',
-        '--install-agents',
-        '--recover',
-        '--require-baseline',
-        '--include-private',
-        '--no-include-private',
-        '--dotfiles',
-        '--no-dotfiles',
-      ].includes(arg)
+      ['--dry-run', '--install-agents', '--recover', '--include-private', '--no-include-private', '--dotfiles', '--no-dotfiles'].includes(
+        arg,
+      )
     )
       options[arg.slice(2)] = true;
     else if (
@@ -694,7 +685,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
   const installPnpm = agents.includes(HOST_SPECS.dsh.name) && !isDesktopProfile(dshProfile) && !available('pnpm');
   if (installPnpm && !options['install-agents'])
     throw new Error('DSH native plugin operations require pnpm on PATH. Add --install-agents to install the missing prerequisite.');
-  if (installPnpm) console.log(`Install missing DSH prerequisite: pnpm@${pnpmVersion}`);
+  if (installPnpm) console.log('Install missing DSH prerequisite: pnpm');
   if (!available('git')) throw new Error('git is required.');
   if (old.agents?.includes(HOST_SPECS.dsh.name) && !old.detached && dshProfile !== (old.dshProfile || 'web')) {
     throw new Error('Detach the existing Kitto integration before selecting a different DSH profile.');
@@ -754,7 +745,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
   const sourceRef: string | null = options.ref ?? marker?.ref ?? old.sourceRef ?? null;
   console.log(`Global setup: ${agents.join(', ')}; source: ${requested}; Kitto home: ${home}`);
   const checkedAgents = agents.filter((name) => !(name === HOST_SPECS.dsh.name && isDesktopProfile(dshProfile)));
-  checkSelectedHosts(checkedAgents, options['install-agents'], { requireBaseline: options['require-baseline'] === true });
+  checkSelectedHosts(checkedAgents, options['install-agents']);
   const includePrivate =
     options['include-private'] === true ? true : options['no-include-private'] === true ? false : old.includePrivate === true;
   const dotfiles = options.dotfiles === true ? true : options['no-dotfiles'] === true ? false : old.dotfiles === true;
@@ -841,7 +832,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     if ((await readState()) !== baseline) throw new Error('Kitto installation changed during setup. Run the same command again.');
     if (baseline) await loadKittoState(home);
     if (installPnpm) {
-      run('npm', ['install', '--global', `pnpm@${pnpmVersion}`]);
+      run('npm', ['install', '--global', 'pnpm']);
       if (!available('pnpm'))
         throw new Error('pnpm was installed but cannot run. Check PATH and allow pnpm native-binary install scripts, then rerun setup.');
     }
@@ -973,7 +964,7 @@ export async function maintain(args: string[]): Promise<void> {
     await printMcpParity(state);
     if (state.agents.includes(HOST_SPECS.pi.name)) adapterFor(state, 'pi').status(state);
   } else if (operation === 'versions') {
-    console.log(JSON.stringify(await versionReport(state, hosts, pnpmVersion, flags.includes('--online'), treeHash), null, 2));
+    console.log(JSON.stringify(await versionReport(state, flags.includes('--online'), treeHash), null, 2));
   } else {
     const work = async () => {
       if (operation === 'deps') await installDependencies(state, apply);

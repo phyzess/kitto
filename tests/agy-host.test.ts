@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import { hosts } from '../lib/host-pins.ts';
 import { createAgyAdapter } from '../lib/hosts/agy.ts';
 import { commitAll, fixture, good, readJson, root } from './helpers/kitto-fixture.ts';
 
@@ -95,7 +94,7 @@ test('kitto setup, sync, hosts, and remove manage agy rules and preserve local c
   good(hostsCheck);
   assert.match(hostsCheck.stdout, /agy: natively managed/);
 
-  const pinRefused = f.cli('hosts', '--check', '--host', 'agy', '--version', hosts.agy.version);
+  const pinRefused = f.cli('hosts', '--check', '--host', 'agy', '--version', '1.5.22');
   assert.notEqual(pinRefused.status, 0);
   assert.match(pinRefused.stderr, /natively managed/);
 

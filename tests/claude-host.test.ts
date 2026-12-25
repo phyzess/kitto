@@ -3,7 +3,6 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import { hosts } from '../lib/host-pins.ts';
 import { createClaudeAdapter } from '../lib/hosts/claude.ts';
 import { commitAll, fixture, good, readJson, root } from './helpers/kitto-fixture.ts';
 
@@ -92,9 +91,9 @@ test('kitto setup, sync, hosts, and remove manage claude rules, skills, and MCP 
 
   const hostCheck = f.cli('hosts', '--check', '--host', 'claude');
   good(hostCheck);
-  assert.match(hostCheck.stdout, new RegExp(`claude: natively managed; Kitto baseline ${hosts.claude.version}`));
+  assert.match(hostCheck.stdout, /claude: natively managed \(channel: native-self-update\)/);
 
-  const pinRefused = f.cli('hosts', '--check', '--host', 'claude', '--version', hosts.claude.version);
+  const pinRefused = f.cli('hosts', '--check', '--host', 'claude', '--version', '2.1.347');
   assert.notEqual(pinRefused.status, 0);
   assert.match(pinRefused.stderr, /natively managed/);
 

@@ -8,7 +8,6 @@ const help = `Kitto — portable personal agent configuration
   kitto --version             Print the Kitto version
   kitto setup [--agents pi,codex,dsh,agy] [--source PATH_OR_GIT_URL] [--ref BRANCH_OR_TAG]
               [--dsh-profile PROFILE] [--install-agents] [--dry-run]
-              [--require-baseline]
               [--include-private|--no-include-private]
               [--dotfiles|--no-dotfiles]
               [--routing-boundary personal|company|custom|skip] [--routing-routes PROVIDER/MODEL,...]
@@ -37,11 +36,9 @@ const help = `Kitto — portable personal agent configuration
   kitto recover [--apply]             Preview or restore the last working Kitto runtime
   kitto maintain <operation> [flags]  Run any maintenance operation explicitly (same as top-level commands)
   kitto hosts [--check|--apply] [--host NAME] [--version VERSION] [--json]
-                                      List selected host CLIs, their Kitto-validated baselines and the
-                                      exact native-manager command. --check (the default) is read-only;
-                                      --apply installs only the pinned target, never the latest release.
-                                      --host limits this to one selected host; --version pins one host
-                                      to an exact version instead of its baseline.
+                                      Inspect selected host CLIs, their upgrade channels, and optionally
+                                      install a missing npm host or pin one host to an exact --version.
+                                      --check (the default) is read-only; --apply executes planned installs.
   kitto memory init [--dir PATH] [--repo URL] [--branch NAME] [--apply] [--json]
                               Preview or initialize the Private Memory Vault and record state.json memory config
   kitto memory status [--check-remote] [--json]
@@ -63,10 +60,8 @@ const help = `Kitto — portable personal agent configuration
 
 kitto update only previews unless --apply is used (--check is the same preview, written explicitly);
 it updates Kitto's code copy and configuration, never a host CLI or the Kitto package itself.
-Host CLIs are upgraded separately and explicitly with kitto hosts --apply, only to Kitto's validated
-baseline (or an explicit --version). Kitto never upgrades a host automatically.
-A host below that baseline only produces a warning: setup skips the steps that CLI cannot support and
-still deploys every other selected host. Pass --require-baseline to make an untested version fatal.
+Host CLIs are managed through their native updaters or explicitly pinned with kitto hosts --apply --host NAME --version VERSION.
+Setup probes host CLI capabilities directly instead of gating on hardcoded baseline versions.
 Kitto needs Node >=26 and Git; skills run Kitto tooling through ~/.agents/bin/kitto-node.
 DSH web/headless needs pnpm and uses the web profile by default. The Desktop app owns the desktop
 profile: Kitto deploys only its global AGENTS.md and skills, never checks or installs a dsh CLI, and

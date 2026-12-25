@@ -4,7 +4,8 @@ import type { Fixture } from './kitto-fixture.ts';
 
 export interface ComponentRow {
   owner: string;
-  tested?: boolean;
+  channel?: string;
+  installed?: string | null;
   upstream?: unknown;
   kind?: string;
   contentSha256?: string;
