@@ -7,7 +7,7 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 
 开发任务的执行形态由**结构、风险面、歧义**决定，不由行数决定。先把任务归到 T0/T1/T2，再分配角色和模型。
 
-- Headless worker 委派统一用 `~/.agents/bin/kitto-node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host <pi|codex|agy|claude> -C <dir> ...`（`--json` 输出结构化结果；退出码 `0` 成功、`1` 失败/超时/信号、`2` 用法错误、`64` 未知参数）。
+- Headless worker 委派统一用 `~/.agents/bin/kitto-node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host <pi|codex|agy|claude> -C <dir> ...`（`--json` 输出结构化结果；退出码 `0` 成功、`1` 失败/超时/信号、`2` 用法错误、`64` 未知参数）。大 PR 跨家族 diff 审查优先用同目录 `review-diff.ts -C <dir> --base <ref> --host <pi|codex|agy|claude> --model <异家族模型>` 自动按 `<=90KB` 分片（Pi 自动启用 `--no-tools --effort low` 纯 Markdown 审查，规避工具循环超时与大 diff 静默截断）。
 
 ## 0. 开工声明（硬门禁）
 
@@ -55,12 +55,14 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 - 定向委派用 `invoke_subagent` / `define_subagent`（只读验证设 `EnableWriteTools: false`，并行写用 `Workspace: "share"`/`"branch"`）；多阶段扇出用 `run_workflow`；推荐用户专属斜杠命令 `/boost`、`/goal`、`/teamwork`、`/grill-me`、`/browser`。`agy` 会话内写任务优先原生 `invoke_subagent` / `swarm`，避免套娃 `run-worker.ts --host agy` 触发权限拦截；跨家族只读审查再走 `run-worker.ts` 或异家族 `@verifier`。
 - **Swarm（`agy-swarm`）硬门禁**：仅在用户显式 `/swarm`、会话已有活跃 swarm 或 T2 计划获批时调用 `swarm{action:"add"}`，禁止私自拉起。
   - 每个 worker brief 含 `objective`、`inScope`/`outOfScope`、`verify`；多写者用 `workspace:"share"`，只读和 `@verifier` 用 `workspace:"inherit"`。
+  - **层级与配额边界（防裂变失控）**：严格 depth-1 扁平分工——worker 未经主控明确授权禁止继续嵌套拉起孙代子 helper，且禁止私自切换至其他配额池（如 3P Claude）；高吞吐常规实现默认用 `medium` 档位（如 `carbon-medium`），仅根因/架构攻坚升 `high`。
   - 独立 `@verifier` 须 pin 异家族模型（在计划中披露），不改产品代码，复审最多 2 轮。
-  - 配额告警/失败时先 `kitto route report-failure`，再用 `swarm{action:"model", name, model}` 原地切模（不 `kill`+`add`）。
+  - 配额告警/失败时先 `kitto route report-failure`，再用 `swarm{action:"model", name, model}` 原地切模（不 `kill`+`add`）；**绝不在分支 fetch/merge/push 前 `kill` 撞配额的 `workspace:"share"` worker**（`kill` 会永久销毁其 worktree）。若临时切到后台 headless `run-worker.ts` 续作，在看板标注 `[headless-active]` 避免 `monitor` 反复误报 `[stall]` 唤醒已限流 worker。
   - 收尾前要求 `[done]` 带 `commandsRun` + 退出码，合入隔离改动并验证后再 `kill` 已完成 worker。
 
 ## 5. 证据、升级与报告
 
 - 无命令证据（`commandsRun` + 退出码 + `changedPaths`）不算完成；集成前执行最小改动核对（minimal-diff check），确认 diff 未越出 `inScope` 且无多余抽象/防御性包装层。完成态汇报须严格区分「已实测（Observed）」与「未验证（Unverified）」，明确标注验证层级（自动化单测 / 核心冒烟 / 全量实机 E2E），严禁以间接代理信号（如 pending 消失、Promise resolve）冒充端到端通过；重复性实机/E2E 采集优先下沉给轻量模型 + 确定性脚本，主控负责核验。
-- 同一门禁连败 2 次、发现新风险面、需求冲突或 findings 冲突时升级；需追加预算、业务决策、删数据/发布/加依赖时停下交还用户。
+- 同一门禁连败 2 次、发现新风险面、需求冲突或 findings 冲突时升级；需追加预算、业务决策、删数据/发布/加依赖时停下交还用户。收尾或终止 E2E worker 前清理对应 worktree 拉起的预览/dev 进程，且勿在低核自托管 CI 跑全量 E2E 期间并发打满本机 Chromium。
+- **PR 合并与两段式 CI 硬门禁**：严禁仅凭第一段 workflow（如 `static-and-build`）变绿即合并 PR。当仓库存在 `workflow_run` 触发的下游 E2E/质量门禁（尤其是无 GitHub Pro branch protection 强锁的私有仓）或自动部署流水线时，**禁止盲开 `--auto` 合并或在下游 check 未终态前执行 `gh pr merge`**；合并前必须通过仓库 watch 脚本（如 `pnpm pr:watch`）或逐项确认全部必检（含下游 E2E/quality）`completed/success`，合并后须核查主干自动部署流水线（如 `deploy-staging`）结果，未变绿前不得宣告完成。
 - 完成报告含：1) 一句话结果 + 改动文件；2) 已实测项（Observed：验证命令与输出）；3) 未验证项（Unverified）与未覆盖风险；4) 需用户决策项（如有）。
