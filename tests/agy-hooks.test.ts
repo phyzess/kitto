@@ -46,6 +46,14 @@ test('PreToolUse hook blocks same-family run-worker and prompts on destructive s
     'git add skills/dev-orchestration/scripts/run-worker.ts',
     'git diff skills/dev-orchestration/scripts/run-worker.ts',
     'rg -n effort skills/dev-orchestration/scripts/run-worker.ts',
+    'gh pr edit 1133 --add-label auto-merge',
+    'gh pr merge --help',
+    'gh pr merge 1133 -h',
+    'gh pr merge 1133 --squash --delete-branch --match-head-commit abc1234',
+    'gh pr merge 1133 --match-head-commit="$HEAD_SHA" --squash',
+    'gh pr view merge',
+    'gh pr checkout merge',
+    'echo "gh pr merge 1133"',
     '   ',
   ]) {
     assert.deepEqual(evalCmd(cmd), { decision: 'allow' }, cmd);
@@ -54,6 +62,23 @@ test('PreToolUse hook blocks same-family run-worker and prompts on destructive s
     evaluatePreToolUse({ modelName: 'gemini-4-neon-high', toolCall: { name: 'read_file', args: { Path: '/tmp/a' } } }, { env: {} }),
     { decision: 'allow' },
   );
+
+  for (const cmd of [
+    'gh pr merge 1133',
+    'gh pr merge 1133 --squash --delete-branch',
+    'gh pr merge 1133 --auto --squash',
+    'gh pr -R owner/repo merge 1133 --squash',
+    'gh pr --repo=owner/repo merge 1133',
+    'env GH_TOKEN=test /usr/bin/gh pr merge 1133',
+    'git status && gh pr merge 1133 --squash',
+    'gh pr merge 1133 --match-head-commit',
+    'gh pr merge 1133 --match-head-commit --squash',
+    'gh pr merge 1133 -- --match-head-commit abc1234',
+  ]) {
+    const res = evalCmd(cmd, '');
+    assert.equal(res.decision, 'deny', cmd);
+    assert.match(res.reason ?? '', /auto-merge.*--match-head-commit|bare `gh pr merge`/);
+  }
 
   for (const cmd of [
     'git push --force origin main',

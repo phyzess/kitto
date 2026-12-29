@@ -259,6 +259,51 @@ function checkSameFamilySegment(words: string[], sessionFamily: string): PreTool
   return null;
 }
 
+function hasHelpFlag(words: string[]): boolean {
+  for (const word of words) {
+    if (word === '--') break;
+    if (word === '-h' || word === '--help' || word === '--help=true') return true;
+  }
+  return false;
+}
+
+function checkBareGhPrMergeSegment(words: string[]): PreToolUseDecision | null {
+  if (!words.length) return null;
+  const bin = words[0].split('/').pop() ?? '';
+  if (bin !== 'gh') return null;
+
+  let index = 1;
+  while (index < words.length && words[index].startsWith('-')) {
+    const flag = words[index];
+    if (flag === '--') return null;
+    if (flag === '-h' || flag === '--help' || flag === '--help=true') return null;
+    index += 1;
+  }
+  if (words[index] !== 'pr') return null;
+
+  index += 1;
+  while (index < words.length && words[index].startsWith('-')) {
+    const flag = words[index];
+    if (flag === '--') return null;
+    if (flag === '-h' || flag === '--help' || flag === '--help=true') return null;
+    index += 1;
+    if (flag === '-R' || flag === '--repo') index += 1;
+  }
+  if (words[index] !== 'merge') return null;
+
+  const rest = words.slice(index + 1);
+  if (hasHelpFlag(rest)) return null;
+
+  const headCommit = flagValue(rest, ['--match-head-commit']);
+  if (headCommit && headCommit.trim().length > 0 && !headCommit.startsWith('-')) return null;
+
+  return {
+    decision: 'deny',
+    reason:
+      'Kitto policy guard: blocked bare `gh pr merge` without `--match-head-commit` (can bypass downstream workflow_run CI on private repos). Prefer adding the CI-gated `auto-merge` label (`gh pr edit <PR> --add-label auto-merge`), a repo safe wrapper (e.g. `pnpm pr:merge`), or pass `--match-head-commit <SHA>` after verifying all required checks.',
+  };
+}
+
 function isDangerousRmTarget(target: string): boolean {
   const normalized = target.trim();
   return (
@@ -353,6 +398,8 @@ export function evaluatePreToolUse(payload: PreToolUseInput, options: PreToolUse
     const tokens = tokenize(segment);
     if (!tokens.length) continue;
     const { words } = unwrapSegment(tokens);
+    const blockedMerge = checkBareGhPrMergeSegment(words);
+    if (blockedMerge) return blockedMerge;
     if (sessionFamily) {
       const blocked = checkSameFamilySegment(words, sessionFamily);
       if (blocked) return blocked;

@@ -48,6 +48,21 @@ test('evaluateClaudePreToolUse asks on destructive Bash commands, denies same-fa
     },
   });
   assert.equal(crossFamilyReview, null);
+
+  const bareGhMerge = evaluateClaudePreToolUse({
+    tool_name: 'Bash',
+    tool_input: { command: 'gh pr merge 1133 --squash --delete-branch' },
+  });
+  assert.equal(bareGhMerge?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(bareGhMerge?.hookSpecificOutput?.permissionDecisionReason ?? '', /auto-merge/);
+
+  for (const safeCmd of [
+    'gh pr edit 1133 --add-label auto-merge',
+    'gh pr merge --help',
+    'gh pr merge 1133 --squash --match-head-commit abc1234',
+  ]) {
+    assert.equal(evaluateClaudePreToolUse({ tool_name: 'Bash', tool_input: { command: safeCmd } }), null, safeCmd);
+  }
 });
 
 test('planClaudeHooks, applyClaudeHooks, and removeClaudeHooks share one plan and preserve user settings and hooks', async (t) => {
