@@ -79,7 +79,7 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 
 ## 6. UI 视觉双门禁（Pre-code 原型 + Pre-merge 实机预览）
 
-凡涉及非平凡 UI、信息架构（IA）、导航壳层、核心布局或视觉改版的 T1/T2 任务（纯文案微调与单点样式 bugfix 除外），须执行双阶段视觉门禁：
+凡涉及非平凡 UI、信息架构（IA）、导航壳层、核心布局或视觉改版的 T1/T2 任务（纯文案微调与单点样式 bugfix 除外），须执行双阶段视觉门禁（`remote-preview` 自动识别环境：本机 Mac/桌面默认 `--local` 零外网环回预览，可加 `--open` 拉起本机浏览器；远程 SSH/无头 Linux 服务器默认 `--tunnel`；从本机 Mac 预览到 iPad/手机显式传 `--tunnel`）：
 
-1. **Pre-code 交互式 HTML 原型**：动工写生产代码前，先在 scratch/临时目录产出**零外部 CDN 依赖**的单文件交互式 HTML 原型（内联 CSS/JS，覆盖核心交互状态、响应式断点与兄弟页面对齐），用 `remote-preview start --file <prototype.html>` 拉起远程 HTTPS 预览（方案文档同步走 Plannotator 评审），与用户确认视觉与交互后再落生产代码。
-2. **Pre-merge 实机 SPA 预览**：实现、单测与异家族审查通过后、合并 PR 前，须执行生产构建（如 `pnpm build`）并用 `remote-preview start --dir <dist> --spa` 启动真实构建产物的实机预览，在真实浏览器检查首屏渲染、深链接刷新（如 `/settings/capabilities`）、缺失静态资源 404 与兄弟页面宽度/布局一致性；验收完毕立即停止预览隧道（`remote-preview stop <name>`）。
+1. **Pre-code 交互式 HTML 原型**：动工写生产代码前，先在 scratch/临时目录产出**零外部 CDN 依赖**的单文件交互式 HTML 原型（内联 CSS/JS，覆盖核心交互状态、响应式断点与兄弟页面对齐），用 `remote-preview start --file <prototype.html>`（本机 Mac 可加 `--local --open` 或配合本机 Plannotator；远程/跨设备用 `--tunnel`）拉起预览对齐，与用户确认视觉与交互后再落生产代码。
+2. **Pre-merge 实机 SPA 预览**：实现、单测与异家族审查通过后、合并 PR 前，须执行生产构建（如 `pnpm build`）并用 `remote-preview start --dir <dist> --spa`（本机 Mac 自动/显式 `--local --open`，远程服务器或 iPad/手机加 `--tunnel`）启动真实构建产物的实机预览，在真实浏览器检查首屏渲染、深链接刷新（如 `/settings/capabilities`）、缺失静态资源 404 与兄弟页面宽度/布局一致性；验收完毕立即停止预览（`remote-preview stop <name>`）。
