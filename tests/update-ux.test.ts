@@ -38,8 +38,12 @@ test('kitto update and sync collapse unchanged items by default, expand with --v
 
   // R1: configurationPlan is pure (no console side effects) and renderConfigurationPlan drives both preview and apply identically
   const home = requireEnv(f.env, 'KITTO_HOME');
-  const prevHome = process.env.KITTO_HOME;
-  process.env.KITTO_HOME = home;
+  const envKeys = ['KITTO_HOME', 'HOME', 'PATH', 'CALL_LOG', 'CODEX_HOME', 'FAKE_CODEX_STATE'] as const;
+  const prevEnv = new Map<string, string | undefined>();
+  for (const key of envKeys) {
+    prevEnv.set(key, process.env[key]);
+    process.env[key] = requireEnv(f.env, key);
+  }
   try {
     const state = await loadKittoState(home, { dryRun: true });
     const pureLogs: string[] = [];
@@ -65,8 +69,11 @@ test('kitto update and sync collapse unchanged items by default, expand with --v
     assert.ok(verboseLines.some((line) => line.startsWith('instructions same:')));
     assert.ok(!verboseLines.some((line) => /^Unchanged: .*--verbose to list/.test(line)));
   } finally {
-    if (prevHome === undefined) delete process.env.KITTO_HOME;
-    else process.env.KITTO_HOME = prevHome;
+    for (const key of envKeys) {
+      const prev = prevEnv.get(key);
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    }
   }
 
   // Mutations are always shown in default mode; sync preview matches sync apply

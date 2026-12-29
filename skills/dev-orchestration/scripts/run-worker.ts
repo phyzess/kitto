@@ -15,6 +15,7 @@ type ParsedOptions = {
   resume?: string;
   jsonSchema?: string;
   allowSlashCommands: boolean;
+  noTools: boolean;
   mode: Mode;
   timeoutMs: number;
   timeoutText: string;
@@ -176,15 +177,16 @@ function withChildStderr(message: string, stderr: string): string {
   const excerpt = stderrExcerpt(stderr);
   return excerpt ? `${message}; child stderr: ${excerpt}` : message;
 }
-const USAGE = `Usage: run-worker.ts --host <pi|codex|agy|claude> -C <dir> [--model <id>] [--effort <level>] [-r|--resume <id>] [--json-schema <file|json>] [--allow-slash-commands] [--mode <read-only|write>] [--timeout <dur>] [--prompt-file <path>] [--json] [--] [PROMPT]
+const USAGE = `Usage: run-worker.ts --host <pi|codex|agy|claude> -C <dir> [--model <id>] [--effort <level>] [-r|--resume <id>] [--json-schema <file|json>] [--allow-slash-commands] [--no-tools] [--mode <read-only|write>] [--timeout <dur>] [--prompt-file <path>] [--json] [--] [PROMPT]
 
   --host                  worker host: pi, codex, agy, or claude
   -C                      worker working directory
   --model                 model id and metadata label
-  --effort                agy/claude reasoning effort: low|medium|high|xhigh|max
+  --effort                pi/agy/claude reasoning effort: low|medium|high|xhigh|max
   -r, --resume            agy/claude conversation or session id to continue
   --json-schema           agy/claude structured output schema file or inline JSON
   --allow-slash-commands  agy/claude opt-in: allow slash command expansion in print mode
+  --no-tools              pi read-only opt-in: pass --no-tools instead of --tools read,grep
   --mode                  read-only (default) or write
   --timeout               integer duration: ms, s, m or h; bare numbers are seconds (default 5m)
   --prompt-file           read the prompt from a file
@@ -236,6 +238,7 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
   let resume: string | undefined;
   let jsonSchema: string | undefined;
   let allowSlashCommands = false;
+  let noTools = false;
   let modeValue = 'read-only';
   let timeoutValue = '5m';
   let promptFile: string | undefined;
@@ -257,6 +260,10 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     }
     if (arg === '--allow-slash-commands') {
       allowSlashCommands = true;
+      continue;
+    }
+    if (arg === '--no-tools') {
+      noTools = true;
       continue;
     }
 
@@ -312,12 +319,14 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     if (!(EFFORTS as readonly string[]).includes(effortValue)) fail(`--effort must be low|medium|high|xhigh|max, got ${effortValue}`);
     effort = effortValue as Effort;
   }
-  if (
-    hostValue !== 'agy' &&
-    hostValue !== 'claude' &&
-    (effort !== undefined || resume !== undefined || jsonSchema !== undefined || allowSlashCommands)
-  ) {
-    fail('--effort, --resume, --json-schema, and --allow-slash-commands are only supported with --host agy or claude');
+  if (effort !== undefined && hostValue !== 'pi' && hostValue !== 'agy' && hostValue !== 'claude') {
+    fail('--effort is only supported with --host pi, agy, or claude');
+  }
+  if (hostValue !== 'agy' && hostValue !== 'claude' && (resume !== undefined || jsonSchema !== undefined || allowSlashCommands)) {
+    fail('--resume, --json-schema, and --allow-slash-commands are only supported with --host agy or claude');
+  }
+  if (noTools && (hostValue !== 'pi' || modeValue !== 'read-only')) {
+    fail('--no-tools is only supported with --host pi and --mode read-only');
   }
   if (jsonSchema !== undefined && !jsonSchema.trimStart().startsWith('{')) {
     const resolvedSchema = resolve(jsonSchema);
@@ -334,6 +343,7 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     resume,
     jsonSchema,
     allowSlashCommands,
+    noTools,
     mode: modeValue,
     timeoutMs: timeout.milliseconds,
     timeoutText: timeout.normalized,
@@ -412,7 +422,9 @@ function workerArgs(options: ParsedOptions, prompt: string): { args: string[]; i
   if (options.host === 'pi') {
     const args = ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-context-files', '--approve'];
     if (options.model) args.push('--model', options.model);
-    if (options.mode === 'read-only') args.push('--tools', 'read,grep');
+    if (options.effort) args.push('--thinking', options.effort);
+    if (options.noTools) args.push('--no-tools');
+    else if (options.mode === 'read-only') args.push('--tools', 'read,grep');
     args.push('--', prompt);
     return { args };
   }

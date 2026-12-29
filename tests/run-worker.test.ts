@@ -82,6 +82,21 @@ test('Pi and Codex dispatch flags, stdin, prompt-file, and JSON output', (t) => 
     'review the diff',
   ]);
 
+  assert.equal(f.run(['--host', 'pi', '-C', f.workdir, '--no-tools', '--effort', 'low', 'inline', 'diff']).status, 0);
+  assert.deepEqual(f.invocation('pi').args, [
+    '-p',
+    '--no-session',
+    '--no-mcp',
+    '--no-skills',
+    '--no-context-files',
+    '--approve',
+    '--thinking',
+    'low',
+    '--no-tools',
+    '--',
+    'inline diff',
+  ]);
+
   assert.equal(f.run(['--host', 'pi', '-C', f.workdir, '--mode', 'write', 'make', 'the', 'change']).status, 0);
   assert.deepEqual(f.invocation('pi').args, [
     '-p',
@@ -171,7 +186,9 @@ test('Agy dispatch, failure modes, and usage validation', (t) => {
     [['--host', 'other', '-C', '.', 'p'], 2, /must be pi, codex, agy, or claude/],
     [['--host', 'pi', 'p'], 2, /missing -C/],
     [['--host', 'pi', '-C', '.', '--mode', 'unsafe', 'p'], 2, /mode must be/],
-    [['--host', 'pi', '-C', '.', '--effort', 'high', 'p'], 2, /only supported with --host agy or claude/],
+    [['--host', 'codex', '-C', '.', '--effort', 'high', 'p'], 2, /only supported with --host pi, agy, or claude/],
+    [['--host', 'pi', '-C', '.', '--no-tools', '--mode', 'write', 'p'], 2, /--no-tools is only supported/],
+    [['--host', 'codex', '-C', '.', '--no-tools', 'p'], 2, /--no-tools is only supported/],
     [['--host', 'pi', '-C', '.', '--resume', 'c', 'p'], 2, /only supported with --host agy or claude/],
     [['--host', 'agy', '-C', '.', '--effort', 'turbo', 'p'], 2, /--effort must be/],
     [['--host', 'pi', '-C', '.', '--timeout', '1.5m', 'p'], 2, /cannot parse duration/],
