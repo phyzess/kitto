@@ -30,7 +30,11 @@ export function resolveCallerFamily(
     normalizeFamily(options.callerModel) ??
     normalizeFamily(env.KITTO_CALLER_FAMILY) ??
     normalizeFamily(env.KITTO_CALLER_MODEL) ??
-    normalizeFamily(env.AGY_MODEL ?? env.CLAUDE_MODEL ?? env.CODEX_MODEL ?? env.DSH_MODEL ?? env.PI_MODEL)
+    normalizeFamily(env.AGY_MODEL) ??
+    normalizeFamily(env.CLAUDE_MODEL) ??
+    normalizeFamily(env.CODEX_MODEL) ??
+    normalizeFamily(env.DSH_MODEL) ??
+    normalizeFamily(env.PI_MODEL)
   );
 }
 
@@ -47,7 +51,7 @@ export function checkSameFamilyReview(params: {
     params.env ?? process.env,
   );
   if (!callerFamily) return null;
-  const targetFamily = params.model ? normalizeFamily(params.model) : defaultHostFamily(params.host, callerFamily);
+  const targetFamily = normalizeFamily(params.model) ?? defaultHostFamily(params.host, callerFamily);
   if (targetFamily && targetFamily === callerFamily) {
     return `blocked same-family read-only ${params.toolLabel} (--host ${params.host}${params.model ? ` --model ${params.model}` : ''}, family: ${callerFamily}). Use an explicit cross-family --model or --host.`;
   }

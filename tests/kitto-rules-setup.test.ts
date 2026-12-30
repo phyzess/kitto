@@ -368,4 +368,25 @@ test('graduated unowned skill conflict is non-fatal on ready installs and --adop
   assert.equal(upgraded.split('<!-- kitto:end -->').length - 1, 1);
   assert.equal(upgraded.split('<!-- kitto:host-addendum -->').length - 1, 1);
   assert.equal(upgraded.split(legacyCommon).length - 1, 1);
+
+  // Prior ownership hash is preserved when deploy skips a conflicted owned or removed skill
+  const fConflict = fixture(t);
+  good(fConflict.cli('setup', '--agents', 'codex', '--source', fConflict.source));
+  const statePath = join(requireEnv(fConflict.env, 'KITTO_HOME'), 'state.json');
+  const priorHash = readJson(statePath).owned.skill.shared.example.hash;
+  assert.ok(priorHash);
+  writeFileSync(join(requireEnv(fConflict.env, 'PI_AGENTS_DIR'), 'skills/example/SKILL.md'), 'local conflict edit\n');
+  rmSync(join(fConflict.source, 'skills/example'), { recursive: true });
+  good(
+    command(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { loadKittoState } from './dist/lib/state-io.mjs'; import { configurationPlan, deploy } from './dist/lib/kitto-sync.mjs'; const state = await loadKittoState(process.env.KITTO_HOME); const plan = await configurationPlan(state, { allowConflicts: true }); await deploy(state, true, plan);`,
+      ],
+      fConflict.env,
+    ),
+  );
+  assert.equal(readJson(statePath).owned.skill.shared.example.hash, priorHash);
 });

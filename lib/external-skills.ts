@@ -44,6 +44,8 @@ export interface ExternalSkillPlanItem {
 
 export interface ExternalSkillsPlan {
   manifestPath: string;
+  home: string;
+  groups: Array<'external-shared' | 'external-claude'>;
   entries: ExternalSkillEntry[];
   items: ExternalSkillPlanItem[];
 }
@@ -56,13 +58,13 @@ export interface PlanExternalSkillsOptions {
 
 const VALID_SKILL_NAME = /^[a-z0-9][a-z0-9._-]*$/iu;
 
-function repoCacheSlug(repo: string): string {
+function repoCacheSlug(repo: string, ref: string): string {
   const cleaned = repo
     .replace(/\.git$/iu, '')
     .replace(/[^A-Za-z0-9._-]+/gu, '-')
     .replace(/^-+|-+$/gu, '')
-    .slice(-40);
-  const hash = createHash('sha256').update(repo).digest('hex').slice(0, 8);
+    .slice(-32);
+  const hash = createHash('sha256').update(`${repo}\0${ref}`).digest('hex').slice(0, 12);
   return `${cleaned || 'repo'}-${hash}`;
 }
 
@@ -205,7 +207,7 @@ export async function planExternalSkills(state: State, options: PlanExternalSkil
 
   for (const scope of scopes) {
     for (const entry of entries) {
-      const cacheDir = join(home, 'external-skills', repoCacheSlug(entry.repo));
+      const cacheDir = join(home, 'external-skills', repoCacheSlug(entry.repo, entry.ref));
       const sourceDir = join(cacheDir, entry.subdir);
       const target = join(scope.root, entry.name);
       const skillFile = join(sourceDir, 'SKILL.md');
@@ -300,7 +302,7 @@ export async function planExternalSkills(state: State, options: PlanExternalSkil
     }
   }
 
-  return { manifestPath, entries, items };
+  return { manifestPath, home, groups: scopes.map((scope) => scope.group), entries, items };
 }
 
 export function formatExternalSkillsPlan(
@@ -354,15 +356,17 @@ export async function applyExternalSkills(
   plan: ExternalSkillsPlan,
   { adopt = false, warn = console.warn }: { adopt?: boolean; warn?: (...data: unknown[]) => void } = {},
 ): Promise<void> {
-  if (plan.items.length === 0) return;
   const repoResults = new Map<string, { ok: boolean; error?: string }>();
   const byGroup = new Map<'external-shared' | 'external-claude', { owned: Record<string, string>; kept: string[] }>();
+  for (const group of plan.groups) {
+    byGroup.set(group, { owned: {}, kept: [] });
+  }
+  const fallbackStamp = new Date().toISOString().replace(/[:.]/g, '-');
 
   for (const item of plan.items) {
     if (!byGroup.has(item.group)) byGroup.set(item.group, { owned: {}, kept: [] });
     const scopeRecord = byGroup.get(item.group)!;
     const preservePriorOwnership = () => {
-      if (!item.repo) return;
       const prior = recordedHash(state, 'skill', item.group, item.name);
       if (prior) scopeRecord.owned[item.name] = prior;
     };
@@ -429,8 +433,10 @@ export async function applyExternalSkills(
       }
     }
 
-    if (effectiveAction === 'adopt' && item.backupPath && (await present(item.target))) {
-      await backupExternalTarget(item.target, item.backupPath);
+    if (effectiveAction === 'adopt' && (await present(item.target))) {
+      const backupPath =
+        item.backupPath ?? join(plan.home ?? kittoHome(), 'backups', 'skills', item.group, `${item.name}-${fallbackStamp}`);
+      await backupExternalTarget(item.target, backupPath);
     }
     await mkdir(dirname(item.target), { recursive: true });
     await replaceDirectory(item.sourceDir, item.target);
@@ -438,6 +444,8 @@ export async function applyExternalSkills(
   }
 
   for (const [group, scopeData] of byGroup) {
-    replaceScope(state, 'skill', group, scopeData);
+    if (scopeData.kept.length > 0 || Object.keys(scopeData.owned).length > 0 || list(state, 'skill', group).length > 0) {
+      replaceScope(state, 'skill', group, scopeData);
+    }
   }
 }

@@ -218,3 +218,88 @@ test('transient offline/failed materialize preserves prior ownership so subseque
   assert.match(readFileSync(join(agentsHome, 'skills/design-b/SKILL.md'), 'utf8'), /Design B v2/);
   assert.match(readFileSync(join(claudeHome, 'skills/design-b/SKILL.md'), 'utf8'), /Design B v2/);
 });
+
+test('same repo at different refs uses isolated cache dirs, materialize+adopt always backs up, and empty manifest prunes absent targets', async (t: TestContext) => {
+  const base = mkdtempSync(join(tmpdir(), 'kitto-ext-skills-multi-ref-'));
+  t.onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+
+  const source = join(base, 'source');
+  const home = join(base, 'kitto-home');
+  const agentsHome = join(base, 'agents');
+  const claudeHome = join(base, 'claude');
+  mkdirSync(join(source, 'config'), { recursive: true });
+  mkdirSync(home, { recursive: true });
+
+  const repo = makeSkillRepo(base, 'shared-repo', 'skills/skill-v1', 'skill-v1', 'Content from ref1');
+  const ref1 = repo.commit;
+  mkdirSync(join(repo.repoDir, 'skills/skill-v2'), { recursive: true });
+  writeFileSync(
+    join(repo.repoDir, 'skills/skill-v1/SKILL.md'),
+    '---\nname: skill-v1\ndescription: External skill-v1\n---\nMutated at ref2\n',
+  );
+  writeFileSync(
+    join(repo.repoDir, 'skills/skill-v2/SKILL.md'),
+    '---\nname: skill-v2\ndescription: External skill-v2\n---\nContent from ref2\n',
+  );
+  git(repo.repoDir, ['add', '.']);
+  git(repo.repoDir, ['commit', '-m', 'add v2 and mutate v1']);
+  const ref2 = git(repo.repoDir, ['rev-parse', 'HEAD']);
+
+  const manifestPath = join(source, 'config/external-skills.json');
+  const state: State = { schema: 2, source, agents: ['agy', 'claude'], agentsHome, claudeHome };
+
+  // Seed cache for ref1 first, then add ref2 from the SAME repo and apply both
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({ schema: 1, skills: [{ name: 'skill-v1', repo: repo.repoDir, ref: ref1, subdir: 'skills/skill-v1' }] }),
+  );
+  await applyExternalSkills(state, await planExternalSkills(state, { home }), { warn: () => {} });
+
+  // Delete skill-v1 target so it plans as 'copy' from ref1 while skill-v2 plans as 'materialize' at ref2
+  rmSync(join(agentsHome, 'skills/skill-v1'), { recursive: true, force: true });
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({
+      schema: 1,
+      skills: [
+        { name: 'skill-v2', repo: repo.repoDir, ref: ref2, subdir: 'skills/skill-v2' },
+        { name: 'skill-v1', repo: repo.repoDir, ref: ref1, subdir: 'skills/skill-v1' },
+      ],
+    }),
+  );
+  const multiPlan = await planExternalSkills(state, { home });
+  assert.notEqual(
+    multiPlan.items.find((i) => i.name === 'skill-v1')?.cacheDir,
+    multiPlan.items.find((i) => i.name === 'skill-v2')?.cacheDir,
+  );
+  await applyExternalSkills(state, multiPlan, { warn: () => {} });
+  assert.match(readFileSync(join(agentsHome, 'skills/skill-v1/SKILL.md'), 'utf8'), /Content from ref1/);
+  assert.match(readFileSync(join(agentsHome, 'skills/skill-v2/SKILL.md'), 'utf8'), /Content from ref2/);
+  assert.match(readFileSync(join(claudeHome, 'skills/skill-v1/SKILL.md'), 'utf8'), /Content from ref1/);
+  assert.match(readFileSync(join(claudeHome, 'skills/skill-v2/SKILL.md'), 'utf8'), /Content from ref2/);
+
+  // Plan with adopt: false, then apply with adopt: true on a pre-existing unowned target: backup must still be created
+  const repo3 = makeSkillRepo(base, 'adopt-fallback', 'skills/skill-v3', 'skill-v3', 'Upstream v3');
+  mkdirSync(join(agentsHome, 'skills/skill-v3'), { recursive: true });
+  writeFileSync(join(agentsHome, 'skills/skill-v3/SKILL.md'), 'Local unmanaged v3\n');
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({ schema: 1, skills: [{ name: 'skill-v3', repo: repo3.repoDir, ref: repo3.commit, subdir: 'skills/skill-v3' }] }),
+  );
+  const noAdoptPlan = await planExternalSkills(state, { home, adopt: false });
+  assert.equal(noAdoptPlan.items.find((i) => i.name === 'skill-v3')?.backupPath, undefined);
+  await applyExternalSkills(state, noAdoptPlan, { adopt: true, warn: () => {} });
+  assert.match(readFileSync(join(agentsHome, 'skills/skill-v3/SKILL.md'), 'utf8'), /Upstream v3/);
+  const backupRoot = join(home, 'backups/skills/external-shared');
+  assert.equal(existsSync(backupRoot), true);
+
+  // Manually delete targets and clear manifest: stale ownership must be pruned even when plan.items is empty
+  rmSync(join(agentsHome, 'skills/skill-v3'), { recursive: true, force: true });
+  rmSync(join(claudeHome, 'skills/skill-v3'), { recursive: true, force: true });
+  writeFileSync(manifestPath, JSON.stringify({ schema: 1, skills: [] }));
+  const emptyPlan = await planExternalSkills(state, { home });
+  assert.equal(emptyPlan.items.length, 0);
+  await applyExternalSkills(state, emptyPlan, { warn: () => {} });
+  assert.deepEqual(state.owned?.skill?.['external-shared'], {});
+  assert.deepEqual(state.owned?.skill?.['external-claude'], {});
+});

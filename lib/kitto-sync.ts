@@ -351,6 +351,9 @@ export async function deploy(
         await rename(plan.target, trash);
         await rm(trash, { recursive: true, force: true });
       } else if (plan.action === 'conflict') {
+        const existing = get(state, 'skill', name, plan.name);
+        if (existing?.status === 'owned' && existing.hash) owned[plan.name] = existing.hash;
+        else if (existing?.status === 'kept') kept.push(plan.name);
         continue;
       }
       if (plan.action === 'keep') kept.push(plan.name);
