@@ -68,7 +68,7 @@ function repoCacheSlug(repo: string, ref: string): string {
   return `${cleaned || 'repo'}-${hash}`;
 }
 
-function runGitExternal(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
+function runGitExternal(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string; timedOut: boolean } {
   const res = spawnSync('git', args, {
     cwd,
     encoding: 'utf8',
@@ -79,6 +79,7 @@ function runGitExternal(cwd: string, args: string[]): { ok: boolean; stdout: str
     ok: !res.error && res.status === 0,
     stdout: (res.stdout ?? '').trim(),
     stderr: ((res.stderr ?? '').trim() || res.error?.message) ?? '',
+    timedOut: (res.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT',
   };
 }
 
@@ -156,13 +157,68 @@ async function backupExternalTarget(target: string, backupPath: string): Promise
   }
 }
 
-function cacheMatchesRef(cacheDir: string, ref: string): boolean {
+function hasOwnGitDir(cacheDir: string): boolean {
   if (!existsSync(join(cacheDir, '.git'))) return false;
+  const gitDir = runGitExternal(cacheDir, ['rev-parse', '--absolute-git-dir']);
+  return gitDir.ok && Boolean(gitDir.stdout) && sameLocation(gitDir.stdout, join(cacheDir, '.git'));
+}
+
+function hasReusableGitCache(cacheDir: string, repo: string): boolean {
+  if (!hasOwnGitDir(cacheDir)) return false;
+  const origin = runGitExternal(cacheDir, ['remote', 'get-url', 'origin']);
+  if (!origin.ok || origin.stdout !== repo) return false;
+  return runGitExternal(cacheDir, ['rev-parse', '--verify', 'HEAD']).ok;
+}
+
+function cacheMatchesRef(cacheDir: string, ref: string): boolean {
+  if (!hasOwnGitDir(cacheDir)) return false;
   const head = runGitExternal(cacheDir, ['rev-parse', 'HEAD']);
   if (!head.ok || !head.stdout) return false;
   if (head.stdout === ref) return true;
-  const resolved = runGitExternal(cacheDir, ['rev-parse', `${ref}^{commit}`]);
-  return resolved.ok && resolved.stdout === head.stdout;
+  const candidates = ref.startsWith('refs/') ? [`${ref}^{commit}`] : [`${ref}^{commit}`, `refs/remotes/origin/${ref}^{commit}`];
+  for (const candidate of candidates) {
+    const resolved = runGitExternal(cacheDir, ['rev-parse', '--verify', candidate]);
+    if (resolved.ok && resolved.stdout === head.stdout) return true;
+  }
+  return false;
+}
+
+function normalizeSparseSubdir(subdir: string): string | null {
+  const trimmed = subdir.trim();
+  if (!trimmed || isAbsolute(trimmed) || trimmed.split(/[\\/]/u).includes('..')) return null;
+  const normalized = trimmed
+    .replace(/\\/gu, '/')
+    .replace(/^(?:\.\/)+/u, '')
+    .replace(/^\/+|\/+$/gu, '');
+  return normalized || '.';
+}
+
+function isConeSparseCheckoutEnabled(cacheDir: string): boolean {
+  const enabled = runGitExternal(cacheDir, ['config', '--bool', '--get', 'core.sparseCheckout']);
+  const cone = runGitExternal(cacheDir, ['config', '--bool', '--get', 'core.sparseCheckoutCone']);
+  return enabled.ok && enabled.stdout === 'true' && cone.ok && cone.stdout === 'true';
+}
+
+function ensureSparseSubdir(cacheDir: string, subdir: string, repo: string): { ok: boolean; error?: string; repoFailed?: boolean } {
+  const targetSubdir = normalizeSparseSubdir(subdir);
+  if (!targetSubdir) return { ok: false, error: `invalid external skill subdir "${subdir}" in ${repo}`, repoFailed: false };
+  if (!isConeSparseCheckoutEnabled(cacheDir)) {
+    const init = runGitExternal(cacheDir, ['sparse-checkout', 'init', '--cone']);
+    if (!init.ok) return { ok: false, error: `git sparse-checkout init in ${repo} failed: ${init.stderr}`, repoFailed: true };
+  }
+  const added = runGitExternal(cacheDir, ['sparse-checkout', 'add', '--', targetSubdir]);
+  if (!added.ok) return { ok: false, error: `git sparse-checkout add ${subdir} in ${repo} failed: ${added.stderr}`, repoFailed: false };
+  return { ok: true };
+}
+
+async function initFreshGitCache(cacheDir: string, repo: string): Promise<{ ok: boolean; error?: string; repoFailed?: boolean }> {
+  await rm(cacheDir, { recursive: true, force: true });
+  await mkdir(cacheDir, { recursive: true });
+  const initialized = runGitExternal(cacheDir, ['init']);
+  if (!initialized.ok) return { ok: false, error: `git init for ${repo} failed: ${initialized.stderr}`, repoFailed: true };
+  const remoteAdded = runGitExternal(cacheDir, ['remote', 'add', 'origin', repo]);
+  if (!remoteAdded.ok) return { ok: false, error: `git remote add origin ${repo} failed: ${remoteAdded.stderr}`, repoFailed: true };
+  return { ok: true };
 }
 
 async function evaluateExistingExternalTarget(
@@ -332,31 +388,115 @@ export function formatExternalSkillsPlan(
   return unchanged;
 }
 
-async function ensureRepoAtRef(repo: string, ref: string, cacheDir: string): Promise<{ ok: boolean; error?: string }> {
-  if (cacheMatchesRef(cacheDir, ref)) return { ok: true };
-  await mkdir(dirname(cacheDir), { recursive: true });
-  if (!existsSync(join(cacheDir, '.git'))) {
-    await rm(cacheDir, { recursive: true, force: true });
-    const cloned = runGitExternal(dirname(cacheDir), ['clone', '--no-checkout', '--', repo, cacheDir]);
-    if (!cloned.ok) return { ok: false, error: `git clone ${repo} failed: ${cloned.stderr}` };
-  } else {
-    const fetched = runGitExternal(cacheDir, ['fetch', '--tags', 'origin', ref]);
-    if (!fetched.ok) {
-      const fetchAll = runGitExternal(cacheDir, ['fetch', 'origin']);
-      if (!fetchAll.ok) return { ok: false, error: `git fetch ${repo} failed: ${fetchAll.stderr}` };
+async function ensureRepoAtRef(
+  repo: string,
+  ref: string,
+  cacheDir: string,
+  subdir: string,
+  { name, log = console.log }: { name?: string; log?: (...data: unknown[]) => void } = {},
+): Promise<{ ok: boolean; error?: string; repoFailed?: boolean }> {
+  const normalizedSubdir = normalizeSparseSubdir(subdir);
+  if (!normalizedSubdir) {
+    return { ok: false, error: `invalid external skill subdir "${subdir}" in ${repo}`, repoFailed: false };
+  }
+  const skillFile = join(cacheDir, normalizedSubdir, 'SKILL.md');
+  const label = name ?? normalizedSubdir;
+
+  if (cacheMatchesRef(cacheDir, ref)) {
+    if (existsSync(skillFile)) return { ok: true };
+    if (hasReusableGitCache(cacheDir, repo)) {
+      log(`external-skill fetching: ${label} (${repo} @ ${ref.slice(0, 7)})...`);
+      const sparse = ensureSparseSubdir(cacheDir, normalizedSubdir, repo);
+      if (!sparse.ok) return sparse;
+      const rechecked = runGitExternal(cacheDir, ['checkout', '--detach', '--force', 'HEAD']);
+      if (!rechecked.ok) return { ok: false, error: `git checkout ${ref} in ${repo} failed: ${rechecked.stderr}`, repoFailed: true };
+      return { ok: true };
     }
   }
-  const checked = runGitExternal(cacheDir, ['checkout', '--detach', '--force', ref]);
-  if (!checked.ok) return { ok: false, error: `git checkout ${ref} in ${repo} failed: ${checked.stderr}` };
-  return { ok: true };
+
+  await mkdir(dirname(cacheDir), { recursive: true });
+  if (!hasReusableGitCache(cacheDir, repo)) {
+    const init = await initFreshGitCache(cacheDir, repo);
+    if (!init.ok) return init;
+  }
+
+  const sparse = ensureSparseSubdir(cacheDir, normalizedSubdir, repo);
+  if (!sparse.ok) return sparse;
+
+  log(`external-skill fetching: ${label} (${repo} @ ${ref.slice(0, 7)})...`);
+
+  const wasPromisor = runGitExternal(cacheDir, ['config', '--bool', '--get', 'remote.origin.promisor']).stdout === 'true';
+  const fetchStrategies: Array<{ args: string[]; directRef: boolean; usesFilter?: boolean }> = [
+    { args: ['fetch', '--no-tags', '--depth', '1', '--filter=blob:none', 'origin', ref], directRef: true, usesFilter: true },
+    { args: ['fetch', '--no-tags', '--depth', '1', 'origin', ref], directRef: true },
+    { args: ['fetch', '--tags', 'origin', ref], directRef: true },
+    { args: ['fetch', 'origin'], directRef: false },
+  ];
+
+  let lastFetchError = '';
+  let lastCheckoutError = '';
+
+  for (const strategy of fetchStrategies) {
+    const fetched = runGitExternal(cacheDir, strategy.args);
+    if (!fetched.ok) {
+      lastFetchError = fetched.stderr;
+      if (strategy.usesFilter && !wasPromisor) {
+        runGitExternal(cacheDir, ['config', '--unset-all', 'remote.origin.partialclonefilter']);
+        runGitExternal(cacheDir, ['config', '--unset-all', 'remote.origin.promisor']);
+      }
+      if (fetched.timedOut) break;
+      continue;
+    }
+
+    let checked = runGitExternal(cacheDir, ['checkout', '--detach', '--force', ref]);
+    let checkedFetchHead = false;
+    if (!checked.ok && !ref.startsWith('refs/')) {
+      checked = runGitExternal(cacheDir, ['checkout', '--detach', '--force', `refs/remotes/origin/${ref}`]);
+    }
+    if (!checked.ok && strategy.directRef) {
+      checked = runGitExternal(cacheDir, ['checkout', '--detach', '--force', 'FETCH_HEAD']);
+      checkedFetchHead = checked.ok;
+    }
+    if (checked.ok && checkedFetchHead && !cacheMatchesRef(cacheDir, ref) && !/^[0-9a-f]{40}$/iu.test(ref)) {
+      const head = runGitExternal(cacheDir, ['rev-parse', 'HEAD']);
+      const fetchHead = runGitExternal(cacheDir, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}']);
+      if (head.ok && fetchHead.ok && head.stdout && head.stdout === fetchHead.stdout) {
+        const localRef = ref.startsWith('refs/') ? ref : `refs/remotes/origin/${ref}`;
+        runGitExternal(cacheDir, ['update-ref', localRef, head.stdout]);
+      }
+    }
+    if (checked.ok && cacheMatchesRef(cacheDir, ref)) {
+      return { ok: true };
+    }
+    lastCheckoutError = checked.ok ? `checked out HEAD did not match ${ref}` : checked.stderr;
+    if (checked.timedOut) break;
+    if (strategy.usesFilter) {
+      // Filtered fetch downloaded commit/tree objects without blobs; reset cache before non-filter fallback
+      // so subsequent fetches download complete blobs instead of treating the commit as already present.
+      const reset = await initFreshGitCache(cacheDir, repo);
+      if (!reset.ok) return reset;
+      const reSparse = ensureSparseSubdir(cacheDir, normalizedSubdir, repo);
+      if (!reSparse.ok) return reSparse;
+    }
+  }
+
+  if (lastCheckoutError) {
+    return { ok: false, error: `git checkout ${ref} in ${repo} failed: ${lastCheckoutError}`, repoFailed: true };
+  }
+  return { ok: false, error: `git fetch ${repo} failed: ${lastFetchError}`, repoFailed: true };
 }
 
 export async function applyExternalSkills(
   state: State,
   plan: ExternalSkillsPlan,
-  { adopt = false, warn = console.warn }: { adopt?: boolean; warn?: (...data: unknown[]) => void } = {},
+  {
+    adopt = false,
+    log = console.log,
+    warn = console.warn,
+  }: { adopt?: boolean; log?: (...data: unknown[]) => void; warn?: (...data: unknown[]) => void } = {},
 ): Promise<void> {
-  const repoResults = new Map<string, { ok: boolean; error?: string }>();
+  const repoResults = new Map<string, { ok: boolean; error?: string; repoFailed?: boolean }>();
+  const failedRepos = new Map<string, { ok: false; error?: string; repoFailed?: boolean }>();
   const byGroup = new Map<'external-shared' | 'external-claude', { owned: Record<string, string>; kept: string[] }>();
   for (const group of plan.groups) {
     byGroup.set(group, { owned: {}, kept: [] });
@@ -390,10 +530,14 @@ export async function applyExternalSkills(
     let effectiveAction: ExternalSkillAction = item.action;
     if (item.action === 'materialize') {
       const repoKey = `${item.cacheDir}@${item.ref}`;
-      let repoState = repoResults.get(repoKey);
+      const subdirKey = `${repoKey}\0${item.subdir}`;
+      let repoState = repoResults.get(subdirKey) ?? failedRepos.get(repoKey);
       if (!repoState) {
-        repoState = await ensureRepoAtRef(item.repo, item.ref, item.cacheDir);
-        repoResults.set(repoKey, repoState);
+        repoState = await ensureRepoAtRef(item.repo, item.ref, item.cacheDir, item.subdir, { name: item.name, log });
+        repoResults.set(subdirKey, repoState);
+        if (!repoState.ok && repoState.repoFailed) {
+          failedRepos.set(repoKey, { ok: false, error: repoState.error });
+        }
       }
       if (!repoState.ok) {
         warn(`external-skill skipped: ${item.name} (${item.group}) — ${repoState.error}`);
