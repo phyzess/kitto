@@ -22,11 +22,12 @@ import { platformOverlay } from './platform.ts';
 import { packageKey, type PiPackageSpec } from './package-key.ts';
 import {
   type ConfigObject,
-  composeAgents,
+  composeManagedAgents,
   exportMcp,
   extractAgents,
   listSharedPackages,
   loadJson,
+  managedAgentsMatches,
   mergeMcp,
   mergeSettings,
   recordSettings,
@@ -123,6 +124,7 @@ export interface PiAdapterOptions {
   agentsHome: string;
   dryRun?: boolean;
   verbose?: boolean;
+  manageAgents?: boolean;
   platform?: string;
   env?: NodeJS.ProcessEnv;
   home?: string;
@@ -140,6 +142,7 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     agentsHome,
     dryRun = false,
     verbose = true,
+    manageAgents = true,
     platform = process.platform,
     env = process.env,
     home = homedir(),
@@ -213,7 +216,7 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
 
   const composeSource = (out: string) => {
     try {
-      composeAgents(commonAgents, piAgents, out);
+      composeManagedAgents(commonAgents, piAgents, join(piHome, 'AGENTS.md'), out);
     } catch (error) {
       fail(`组合 ${commonAgents} 与 ${piAgents} 失败`);
       throw new Error(`Could not compose ${commonAgents} with ${piAgents}: ${(error as Error).message}`);
@@ -349,7 +352,9 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     stepPackages();
     stepSettings();
     stepMcp();
-    deployFile(composeSource(join(temp, 'AGENTS.md')), join(piHome, 'AGENTS.md'), '~/.pi/agent/AGENTS.md');
+    if (manageAgents) {
+      deployFile(composeSource(join(temp, 'AGENTS.md')), join(piHome, 'AGENTS.md'), '~/.pi/agent/AGENTS.md');
+    }
     deployFile(join(root, 'config/pi/i-have-adhd-always'), join(piHome, '.i-have-adhd-always'), '~/.pi/agent/.i-have-adhd-always');
     stepEnv();
     if (verbose) {
@@ -450,7 +455,7 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     }
     const agents = join(piHome, 'AGENTS.md');
     if (!existsSync(agents)) row('yellow', 'missing', 'AGENTS.md');
-    else if (sameFileBytes(composeSource(join(temp, 'AGENTS.md')), agents)) row('dim', '=', 'AGENTS.md');
+    else if (managedAgentsMatches(commonAgents, piAgents, agents)) row('dim', '=', 'AGENTS.md');
     else row('red', 'differs', 'AGENTS.md（pull 会更新）');
     if (!existsSync(join(home, '.pi-agent-env'))) row('yellow', 'missing', '~/.pi-agent-env');
     else row('dim', 'local', '~/.pi-agent-env（保留本机内容）');

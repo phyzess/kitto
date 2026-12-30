@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { composeInstructions, normalizeInstructions } from './host-config.ts';
+import { executable } from './dependencies.ts';
+import { HOST_ADDENDUM_BOUNDARY, KITTO_BLOCK_BEGIN, KITTO_BLOCK_END, composeInstructions, normalizeInstructions } from './host-config.ts';
 import { packageKey, type PiPackageSpec } from './package-key.ts';
 
 export type ConfigObject = Record<string, unknown>;
@@ -9,7 +10,7 @@ export type ConfigObject = Record<string, unknown>;
 export { packageKey };
 
 export const VOLATILE_KEYS = ['lastChangelogVersion', 'extensionChangelogVersions'];
-export const AGENTS_BOUNDARY = '<!-- kitto:host-addendum -->';
+export const AGENTS_BOUNDARY = HOST_ADDENDUM_BOUNDARY;
 
 const SECRET_KEY_NAMES = new Set([
   'apikey',
@@ -283,8 +284,16 @@ export function sanitizeSettings(machinePath: string, repoPath: string, localDir
 
 const servers = (path: string): ConfigObject => (loadJson(path, {}) || {}).mcpServers || {};
 
-export function mergeMcp(repoPath: string, platformPath: string, localPath: string, machinePath: string, outPath: string): string[] {
+export function mergeMcp(
+  repoPath: string,
+  platformPath: string,
+  localPath: string,
+  machinePath: string,
+  outPath: string,
+  { hasExecutable = (name: string) => Boolean(executable(name)) }: { hasExecutable?: (name: string) => boolean } = {},
+): string[] {
   const merged: ConfigObject = {};
+  const missingExecutable = new Set<string>();
   for (const path of [machinePath, repoPath, platformPath, localPath]) {
     for (const [name, entry] of Object.entries(servers(path))) {
       if (name.startsWith('_') || !isObject(entry)) continue;
@@ -292,10 +301,29 @@ export function mergeMcp(repoPath: string, platformPath: string, localPath: stri
     }
   }
   for (const [name, entry] of Object.entries(merged)) {
-    if (!isObject(entry) || !own(entry, 'hostOverrides')) continue;
-    const { hostOverrides, ...rest } = entry;
-    const override = isObject(hostOverrides) && isObject(hostOverrides.pi) ? hostOverrides.pi : null;
-    merged[name] = override ? deepMerge(rest, override) : rest;
+    if (!isObject(entry)) continue;
+    let resolved = entry;
+    if (own(resolved, 'hostOverrides')) {
+      const { hostOverrides, ...rest } = resolved;
+      const override = isObject(hostOverrides) && isObject(hostOverrides.pi) ? hostOverrides.pi : null;
+      resolved = override ? deepMerge(rest, override) : rest;
+    }
+    if (own(resolved, 'requireExecutable')) {
+      const { requireExecutable, ...rest } = resolved;
+      const binName =
+        typeof requireExecutable === 'string' && requireExecutable.trim()
+          ? requireExecutable.trim()
+          : requireExecutable === true && typeof rest.command === 'string'
+            ? rest.command
+            : null;
+      if (binName && rest.enabled !== false && !hasExecutable(binName)) {
+        resolved = { ...rest, enabled: false };
+        missingExecutable.add(name);
+      } else {
+        resolved = rest;
+      }
+    }
+    merged[name] = resolved;
   }
   const machine = loadJson(machinePath, {}) || {};
   const local = servers(localPath);
@@ -304,6 +332,7 @@ export function mergeMcp(repoPath: string, platformPath: string, localPath: stri
       localEntry = local[name];
     if (!own(merged, name) || !isObject(entry) || !isObject(target)) continue;
     for (const key of ['enabled', 'exposure', 'toolExposure']) {
+      if (key === 'enabled' && missingExecutable.has(name)) continue;
       if (own(entry, key) && !(isObject(localEntry) && own(localEntry, key))) target[key] = entry[key];
     }
   }
@@ -348,8 +377,12 @@ export function exportMcp(
     } else if (own(repo, name)) {
       const repoEntry = repo[name];
       out[name] =
-        isObject(entry) && isObject(repoEntry) && own(repoEntry, 'hostOverrides')
-          ? { ...entry, hostOverrides: repoEntry.hostOverrides }
+        isObject(entry) && isObject(repoEntry)
+          ? {
+              ...entry,
+              ...(own(repoEntry, 'hostOverrides') ? { hostOverrides: repoEntry.hostOverrides } : {}),
+              ...(own(repoEntry, 'requireExecutable') ? { requireExecutable: repoEntry.requireExecutable } : {}),
+            }
           : entry;
     } else dropped.push(name);
   }
@@ -364,7 +397,7 @@ export function exportMcp(
   return lines;
 }
 
-export function composeAgents(commonPath: string, addendumPath: string, outPath: string): void {
+function validateAgentSources(commonPath: string, addendumPath: string): { common: string; addendum: string | null } {
   const common = readText(commonPath),
     addendum = readText(addendumPath);
   if (common === null) throw new Error(`missing shared instructions: ${commonPath}`);
@@ -372,9 +405,64 @@ export function composeAgents(commonPath: string, addendumPath: string, outPath:
     [commonPath, common],
     [addendumPath, addendum],
   ]) {
-    if (text && text.includes(AGENTS_BOUNDARY)) throw new Error(`reserved shared/host boundary in ${path}`);
+    if (text && (text.includes(AGENTS_BOUNDARY) || text.includes(KITTO_BLOCK_BEGIN) || text.includes(KITTO_BLOCK_END))) {
+      throw new Error(`reserved shared/host boundary in ${path}`);
+    }
   }
+  return { common, addendum };
+}
+
+export function composeAgents(commonPath: string, addendumPath: string, outPath: string): void {
+  const { common, addendum } = validateAgentSources(commonPath, addendumPath);
   writeText(outPath, composeInstructions(common, addendum));
+}
+
+export function composeManagedAgents(commonPath: string, addendumPath: string, existingPath: string, outPath: string): void {
+  const { common, addendum } = validateAgentSources(commonPath, addendumPath);
+  const body = composeInstructions(common, addendum);
+  const block = body ? `${KITTO_BLOCK_BEGIN}\n${body}${KITTO_BLOCK_END}\n` : '';
+  const before = readText(existingPath) ?? '';
+  const start = before.indexOf(KITTO_BLOCK_BEGIN);
+  const finish = before.indexOf(KITTO_BLOCK_END);
+  let after: string;
+  if (start < 0 && finish < 0) {
+    if (block && before.includes(AGENTS_BOUNDARY)) {
+      after = block;
+    } else {
+      after = block ? before + (before && !before.endsWith('\n') ? '\n' : '') + block : before;
+    }
+  } else {
+    if (
+      start < 0 ||
+      finish < start ||
+      before.indexOf(KITTO_BLOCK_BEGIN, start + KITTO_BLOCK_BEGIN.length) !== -1 ||
+      before.indexOf(KITTO_BLOCK_END, finish + KITTO_BLOCK_END.length) !== -1
+    ) {
+      throw new Error(`Invalid Kitto block in ${existingPath}. Preserved.`);
+    }
+    const stop = finish + KITTO_BLOCK_END.length + (before[finish + KITTO_BLOCK_END.length] === '\n' ? 1 : 0);
+    after = before.slice(0, start) + block + before.slice(stop);
+  }
+  writeText(outPath, after);
+}
+
+export function managedAgentsMatches(commonPath: string, addendumPath: string, machinePath: string): boolean {
+  const { common, addendum } = validateAgentSources(commonPath, addendumPath);
+  const machine = readText(machinePath);
+  if (machine === null) return false;
+  const body = composeInstructions(common, addendum);
+  const expectedBlock = `${KITTO_BLOCK_BEGIN}\n${body}${KITTO_BLOCK_END}\n`;
+  const start = machine.indexOf(KITTO_BLOCK_BEGIN);
+  const finish = machine.indexOf(KITTO_BLOCK_END);
+  if (start < 0 || finish < start) return false;
+  if (
+    machine.indexOf(KITTO_BLOCK_BEGIN, start + KITTO_BLOCK_BEGIN.length) !== -1 ||
+    machine.indexOf(KITTO_BLOCK_END, finish + KITTO_BLOCK_END.length) !== -1
+  ) {
+    return false;
+  }
+  const stop = finish + KITTO_BLOCK_END.length + (machine[finish + KITTO_BLOCK_END.length] === '\n' ? 1 : 0);
+  return machine.slice(start, stop) === expectedBlock;
 }
 
 export function extractAgents(machinePath: string, commonPath: string, outPath: string): string {
@@ -383,7 +471,24 @@ export function extractAgents(machinePath: string, commonPath: string, outPath: 
   if (machine === null) throw new Error(`missing deployed instructions: ${machinePath}`);
   if (common === null) throw new Error(`missing shared instructions: ${commonPath}`);
   const prefix = normalizeInstructions(common).trim();
-  const body = normalizeInstructions(machine).trim();
+  const normalizedMachine = normalizeInstructions(machine);
+  const start = normalizedMachine.indexOf(KITTO_BLOCK_BEGIN);
+  const finish = normalizedMachine.indexOf(KITTO_BLOCK_END);
+  let inner: string;
+  if (start >= 0 || finish >= 0) {
+    if (
+      start < 0 ||
+      finish < start ||
+      normalizedMachine.indexOf(KITTO_BLOCK_BEGIN, start + KITTO_BLOCK_BEGIN.length) !== -1 ||
+      normalizedMachine.indexOf(KITTO_BLOCK_END, finish + KITTO_BLOCK_END.length) !== -1
+    ) {
+      throw new Error(`${machinePath} contains a malformed Kitto managed block; refusing to export.`);
+    }
+    inner = normalizedMachine.slice(start + KITTO_BLOCK_BEGIN.length, finish).trim();
+  } else {
+    inner = normalizedMachine.trim();
+  }
+  const body = inner;
   const lines = body.split('\n');
   const boundaries = lines.flatMap((line, index) => (line.trim() === AGENTS_BOUNDARY ? [index] : []));
   if (!boundaries.length) {

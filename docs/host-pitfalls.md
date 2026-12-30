@@ -5,7 +5,7 @@ Concise field reference for recurring failure modes across Kitto-managed agent h
 ## Host-Specific Pitfalls
 
 ### `pi`
-- **Nushell vs Bash mismatch:** When Pi's default shell is Nushell, avoid Bash-only syntax (`&&`, `||`, `2>&1`, `mktemp -d ...XXXXXX`). Use `;` or `try`, `mktemp -d`, and `save -f` when overwriting existing files. Load the `nushell` skill when unsure.
+- **Nushell vs Bash mismatch:** When Pi's default shell is Nushell, avoid Bash-only syntax (`&&`, `||`, `2>&1`, `mktemp -d ...XXXXXX`). Use `;` or `try`, `mktemp -d`, and `save -f` when overwriting existing files.
 - **Edit/hashline churn & tool schema retries:** Re-read the target region before batch-editing to avoid stale line numbers or hashes. When a tool call fails schema validation, inspect the tool's parameter definition once instead of guessing parameter names in a retry loop.
 - **Silent `defaultModel` fallback:** Validate `defaultProvider`/`defaultModel` against the installed model catalog before launch—an unresolvable `defaultModel` can silently fall back to a flagship model.
 - **Sandboxed file-execution boundaries:** Tools such as `ctx_execute_file` block paths outside the active workspace (e.g., `/tmp`, `~/Downloads`). Keep scripts and scratch inputs inside the workspace or use an explicitly allowed path.
