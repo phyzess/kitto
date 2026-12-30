@@ -76,6 +76,14 @@ test('Pi extension tool_call guard blocks same-family calls and confirms destruc
     undefined,
   );
   assert.equal(await runTool({ toolName: 'bash', input: { command: 'git status -sb' } }, ctx), undefined);
+  assert.equal(await runTool({ toolName: 'bash', input: { command: 'gh pr edit 1133 --add-label auto-merge' } }, ctx), undefined);
+  assert.equal(
+    await runTool({ toolName: 'bash', input: { command: 'gh pr merge 1133 --squash --match-head-commit abc1234' } }, ctx),
+    undefined,
+  );
+  const bareMerge = await runTool({ toolName: 'bash', input: { command: 'gh pr merge 1133 --squash' } }, ctx);
+  assert.equal(bareMerge?.block, true);
+  assert.match(bareMerge?.reason ?? '', /bare `gh pr merge`/);
   assert.equal(await runTool({ toolName: 'read', input: { path: '/tmp/a' } }, ctx), undefined);
 
   // Destructive command prompts when UI is available; denied -> blocked, approved -> allowed

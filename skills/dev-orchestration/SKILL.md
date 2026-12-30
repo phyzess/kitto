@@ -54,7 +54,7 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 
 - 定向委派用 `invoke_subagent` / `define_subagent`（只读验证设 `EnableWriteTools: false`，并行写用 `Workspace: "share"`/`"branch"`）；多阶段扇出用 `run_workflow`；推荐用户专属斜杠命令 `/boost`、`/goal`、`/teamwork`、`/grill-me`、`/browser`。`agy` 会话内写任务优先原生 `invoke_subagent` / `swarm`，避免套娃 `run-worker.ts --host agy` 触发权限拦截；跨家族只读审查再走 `run-worker.ts` 或异家族 `@verifier`。
 - **Swarm（`agy-swarm`）硬门禁**：仅在用户显式 `/swarm`、会话已有活跃 swarm 或 T2 计划获批时调用 `swarm{action:"add"}`，禁止私自拉起。
-  - 每个 worker brief 含 `objective`、`inScope`/`outOfScope`、`verify`；多写者用 `workspace:"share"`，只读和 `@verifier` 用 `workspace:"inherit"`。
+  - 每个 worker brief 含 `objective`、`inScope`/`outOfScope`、`verify`；多写者用 `workspace:"share"`，只读和 `@verifier` 用 `workspace:"inherit"`；多个不相交文件的实现子任务若需复用前期勘察上下文，可用热 `fork`（`fork:"coordinator"`）减少冷启动重复读仓。
   - **层级与配额边界（防裂变失控）**：严格 depth-1 扁平分工——worker 未经主控明确授权禁止继续嵌套拉起孙代子 helper，且禁止私自切换至其他配额池（如 3P Claude）；高吞吐常规实现默认用 `medium` 档位（如 `carbon-medium`），仅根因/架构攻坚升 `high`。
   - 独立 `@verifier` 须 pin 异家族模型（在计划中披露），不改产品代码，复审最多 2 轮。
   - 配额告警/失败时先 `kitto route report-failure`，再用 `swarm{action:"model", name, model}` 原地切模（不 `kill`+`add`）；**绝不在分支 fetch/merge/push 前 `kill` 撞配额的 `workspace:"share"` worker**（`kill` 会永久销毁其 worktree）。若临时切到后台 headless `run-worker.ts` 续作，在看板标注 `[headless-active]` 避免 `monitor` 反复误报 `[stall]` 唤醒已限流 worker。
@@ -64,5 +64,22 @@ description: 开发任务编排：当用户要求实现功能、修复 bug、重
 
 - 无命令证据（`commandsRun` + 退出码 + `changedPaths`）不算完成；集成前执行最小改动核对（minimal-diff check），确认 diff 未越出 `inScope` 且无多余抽象/防御性包装层。完成态汇报须严格区分「已实测（Observed）」与「未验证（Unverified）」，明确标注验证层级（自动化单测 / 核心冒烟 / 全量实机 E2E），严禁以间接代理信号（如 pending 消失、Promise resolve）冒充端到端通过；重复性实机/E2E 采集优先下沉给轻量模型 + 确定性脚本，主控负责核验。
 - 同一门禁连败 2 次、发现新风险面、需求冲突或 findings 冲突时升级；需追加预算、业务决策、删数据/发布/加依赖时停下交还用户。收尾或终止 E2E worker 前清理对应 worktree 拉起的预览/dev 进程，且勿在低核自托管 CI 跑全量 E2E 期间并发打满本机 Chromium。
-- **PR 合并与两段式 CI 硬门禁**：严禁仅凭第一段 workflow（如 `static-and-build`）变绿即合并 PR。当仓库存在 `workflow_run` 触发的下游 E2E/质量门禁（尤其是无 GitHub Pro branch protection 强锁的私有仓）或自动部署流水线时，**禁止盲开 `--auto` 合并或在下游 check 未终态前执行 `gh pr merge`**；合并前必须通过仓库 watch 脚本（如 `pnpm pr:watch`）或逐项确认全部必检（含下游 E2E/quality）`completed/success`，合并后须核查主干自动部署流水线（如 `deploy-staging`）结果，未变绿前不得宣告完成。
+- **PR 合并与两段式 CI 硬门禁**：严禁仅凭第一段 workflow（如 `static-and-build`）变绿即合并 PR。当仓库存在 `workflow_run` 触发的下游 E2E/质量门禁（尤其是无 GitHub Pro branch protection 强锁的私有仓）时，**推荐优先使用服务端 CI 门禁驱动的 `auto-merge` 标签**（仅在 `HEAD_SHA` 的全部上下游必检均 `completed/success` 后由最终 `quality` / labeled 门禁自动合入，零轮询空转）；**严禁执行裸 `gh pr merge` 或盲开 GitHub 原生 `--auto` 合并**绕过下游检查。若需本地手动合并，须使用仓内带全量必检校验的安全封装（如 `pnpm pr:merge`）或显式带 `--match-head-commit <SHA>` 且已通过 watch 脚本（如 `pnpm pr:watch`）确认全部必检 `completed/success`；合并后须核查主干自动部署流水线（如 `deploy-staging`）结果，未变绿前不得宣告完成。
 - 完成报告含：1) 一句话结果 + 改动文件；2) 已实测项（Observed：验证命令与输出）；3) 未验证项（Unverified）与未覆盖风险；4) 需用户决策项（如有）。
+
+### 跨家族审查盲区核查清单
+
+异家族审查（`review-diff.ts` / `@verifier` / `run-worker.ts`）除通用正确性外，须逐项核查以下高频盲区：
+
+- **生产非 Mock 默认路径**：核查非测试/非 mock 环境下默认数据源、鉴权、环境变量与异常分支是否真实贯通，防两头 Mock 自证。
+- **兄弟模块布局与宽度一致性**：横向对比同级页面、设置子模块与卡片的容器宽度、断点、留白与滚动区，避免单页漂移。
+- **副作用与生命周期清理**：核查 `useEffect`、事件监听、定时器、`AbortController` 与本地预览/子进程在卸载或依赖变更时的 cleanup，防竞态回写与泄漏。
+- **冷启动存储与状态副作用**：核查首次空库、IndexedDB / `localStorage` 缺失或旧 schema 迁移时的冷启动初始化路径，防阻塞渲染或写入脏状态。
+- **新增路由与离线 Service Worker 同步**：核查新增页面或工作台顶层路由是否已同步注册到离线 Service Worker 白名单/壳路由，并优先沉淀为自动化单测机械化守卫。
+
+## 6. UI 视觉双门禁（Pre-code 原型 + Pre-merge 实机预览）
+
+凡涉及非平凡 UI、信息架构（IA）、导航壳层、核心布局或视觉改版的 T1/T2 任务（纯文案微调与单点样式 bugfix 除外），须执行双阶段视觉门禁（`remote-preview` 自动识别环境：本机 Mac/桌面默认 `--local` 零外网环回预览，可加 `--open` 拉起本机浏览器；远程 SSH/无头 Linux 服务器默认 `--tunnel`；从本机 Mac 预览到 iPad/手机显式传 `--tunnel`）：
+
+1. **Pre-code 交互式 HTML 原型**：动工写生产代码前，先在 scratch/临时目录产出**零外部 CDN 依赖**的单文件交互式 HTML 原型（内联 CSS/JS，覆盖核心交互状态、响应式断点与兄弟页面对齐），用 `remote-preview start --file <prototype.html>`（本机 Mac 可加 `--local --open` 或配合本机 Plannotator；远程/跨设备用 `--tunnel`）拉起预览对齐，与用户确认视觉与交互后再落生产代码。
+2. **Pre-merge 实机 SPA 预览**：实现、单测与异家族审查通过后、合并 PR 前，须执行生产构建（如 `pnpm build`）并用 `remote-preview start --dir <dist> --spa`（本机 Mac 自动/显式 `--local --open`，远程服务器或 iPad/手机加 `--tunnel`）启动真实构建产物的实机预览，在真实浏览器检查首屏渲染、深链接刷新（如 `/settings/capabilities`）、缺失静态资源 404 与兄弟页面宽度/布局一致性；验收完毕立即停止预览（`remote-preview stop <name>`）。

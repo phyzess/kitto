@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseNpmPackJson } from './helpers/kitto-suite.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = join(root, 'dist');
@@ -74,8 +75,10 @@ test('the built CLI runs from dist', options, () => {
 });
 
 test('the packed tarball ships no source maps and only declared files', options, () => {
-  const [packed] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: dist, encoding: 'utf8' }));
-  const paths = packed.files.map((file: { path: string }) => file.path);
+  const packed = parseNpmPackJson(
+    execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: dist, encoding: 'utf8' }),
+  );
+  const paths = packed.files.map((file) => file.path);
   assert(paths.includes('bin/kitto.mjs'));
   assert(paths.includes('integration/skills/kitto/SKILL.md'));
   assert.equal(

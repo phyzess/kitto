@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { treeHash } from '../lib/kitto.ts';
 import { list } from '../lib/ownership.ts';
 import { root, publishRoot, command, fixture, good, readJson, snapshot, release, withRemote, commitAll } from './helpers/kitto-fixture.ts';
-import { requireEnv } from './helpers/kitto-suite.ts';
+import { parseNpmPackJson, requireEnv } from './helpers/kitto-suite.ts';
 
 test('kitto update refreshes runtime, checkpoints previous, and maintains self-update invariants', async (t) => {
   const f = fixture(t),
@@ -132,7 +132,7 @@ test('packed npm artifact excludes personal assets and survives removal of unpac
   const f = fixture(t);
   const dry = command('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], f.env, publishRoot);
   good(dry);
-  const paths: string[] = JSON.parse(dry.stdout)[0].files.map((x: { path: string }) => x.path);
+  const paths: string[] = parseNpmPackJson(dry.stdout).files.map((x) => x.path);
   assert(paths.includes('integration/skills/kitto/SKILL.md') && paths.includes('bin/kitto.mjs'));
   for (const p of paths)
     assert.match(p, /^(bin\/[^/]+\.mjs|lib\/(hosts\/)?[^/]+\.(mjs|py)|integration\/|sync\.sh$|package\.json$|README\.md$|CHANGELOG\.md$)/);
@@ -142,7 +142,7 @@ test('packed npm artifact excludes personal assets and survives removal of unpac
   good(packed);
   const extracted = join(f.temp, 'extracted');
   mkdirSync(extracted);
-  good(command('tar', ['-xzf', join(f.temp, JSON.parse(packed.stdout)[0].filename), '-C', extracted], f.env));
+  good(command('tar', ['-xzf', join(f.temp, parseNpmPackJson(packed.stdout).filename), '-C', extracted], f.env));
   symlinkSync(join(root, 'node_modules'), join(extracted, 'package/node_modules'), 'dir');
   good(command(process.execPath, [join(extracted, 'package/bin/kitto.mjs'), 'setup', '--agents', 'codex', '--source', f.source], f.env));
   rmSync(extracted, { recursive: true });
