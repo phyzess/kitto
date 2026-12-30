@@ -239,7 +239,7 @@ function checkSameFamilySegment(words: string[], sessionFamily: string): PreTool
     const mode = flagValue(rest, ['--mode']) ?? 'read-only';
     if (mode !== 'write') {
       const requestedModel = flagValue(rest, ['--model']);
-      const targetFamily = requestedModel ? inferFamily(requestedModel) : defaultHostFamily(host, sessionFamily);
+      const targetFamily = (requestedModel ? inferFamily(requestedModel) : undefined) ?? defaultHostFamily(host, sessionFamily);
       if (targetFamily && targetFamily === sessionFamily) {
         return {
           decision: 'deny',
@@ -255,7 +255,7 @@ function checkSameFamilySegment(words: string[], sessionFamily: string): PreTool
     if (rest.some((word) => word === '-h' || word === '--help' || word === '--dry-run')) return null;
     const host = flagValue(rest, ['--host']);
     const requestedModel = flagValue(rest, ['--model']);
-    const targetFamily = requestedModel ? inferFamily(requestedModel) : defaultHostFamily(host, sessionFamily);
+    const targetFamily = (requestedModel ? inferFamily(requestedModel) : undefined) ?? defaultHostFamily(host, sessionFamily);
     if (targetFamily && targetFamily === sessionFamily) {
       return {
         decision: 'deny',
@@ -275,7 +275,7 @@ function checkSameFamilySegment(words: string[], sessionFamily: string): PreTool
     const printPrompt = flagValue(rest, ['-p', '--print']);
     if (printPrompt?.trim().startsWith('/')) return null;
     const requestedModel = flagValue(rest, ['--model', '-m']);
-    const targetFamily = requestedModel ? inferFamily(requestedModel) : sessionFamily;
+    const targetFamily = (requestedModel ? inferFamily(requestedModel) : undefined) ?? sessionFamily;
     if (targetFamily && targetFamily === sessionFamily) {
       return {
         decision: 'deny',
@@ -292,7 +292,7 @@ function checkSameFamilySegment(words: string[], sessionFamily: string): PreTool
     const permissionMode = flagValue(rest, ['--permission-mode']);
     if (permissionMode === 'acceptEdits' || permissionMode === 'bypassPermissions') return null;
     const requestedModel = flagValue(rest, ['--model', '-m']);
-    const targetFamily = requestedModel ? inferFamily(requestedModel) : 'anthropic';
+    const targetFamily = (requestedModel ? inferFamily(requestedModel) : undefined) ?? 'anthropic';
     if (targetFamily && targetFamily === sessionFamily) {
       return {
         decision: 'deny',
