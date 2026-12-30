@@ -22,6 +22,7 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test, type TestContext } from 'vitest';
 import { withDirLock } from '../skills/hindsight/lib/lock.ts';
+import { resolveProjectIdentity } from '../skills/hindsight/lib/project-key.ts';
 import { detectEntrySecret, detectSecret } from '../skills/hindsight/lib/secrets.ts';
 
 type Entry = {
@@ -1234,4 +1235,23 @@ test('recall exposes project micro-skills.md zero-body index and >=4 undistilled
   assert.equal(globalOnlyRes.status, 0, globalOnlyRes.stderr);
   assert.equal(globalOnlyRes.stderr.includes('micro-skills'), false);
   assert.equal(globalOnlyRes.stderr.includes('distill-prompt'), false);
+});
+
+test('project-key maps ephemeral deleted/non-git swarm-* worktrees to _unscoped while preserving live git worktrees', (t) => {
+  const box = sandbox(t);
+  // Non-git ephemeral swarm directory -> _unscoped (no dir-swarm-* pollution)
+  const ephemeralSwarm = join(box.root, 'swarm-worker-abc123');
+  mkdirSync(ephemeralSwarm, { recursive: true });
+  const ephemeralKey = runJson<{ key: string }>(box, ['project-key', '--dir', ephemeralSwarm, '--json'], box.root);
+  assert.equal(ephemeralKey.key, '_unscoped');
+
+  // Deleted swarm path nested inside worktree dir -> _unscoped (direct library call as used by mem-log.ts)
+  const deletedSwarm = join(box.root, 'swarm-ephemeral-xyz', 'sub');
+  assert.equal(resolveProjectIdentity(deletedSwarm).key, '_unscoped');
+
+  // Regular non-git project directory still derives dir-<slug>-<hash>
+  const normalDir = join(box.root, 'my-notes');
+  mkdirSync(normalDir, { recursive: true });
+  const normalKey = runJson<{ key: string }>(box, ['project-key', '--dir', normalDir, '--json'], box.root);
+  assert.match(normalKey.key, /^dir-my-notes-[0-9a-f]{12}$/);
 });

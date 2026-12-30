@@ -13,14 +13,24 @@ test('repository satisfies docs, skill frontmatter, product boundary, and shell 
   assert.deepEqual(errors, []);
 });
 
-test('checkDocsDrift catches broken links, bad skill frontmatter, product leaks, and bash 4 syntax', () => {
+test('checkDocsDrift catches broken links, bad skill frontmatter, product leaks, stale rules, host parity, budgets, and bash 4 syntax', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'kitto-docs-drift-')));
   try {
     mkdirSync(join(root, 'skills', 'demo'), { recursive: true });
+    mkdirSync(join(root, 'skills', 'design-principles'), { recursive: true });
     mkdirSync(join(root, 'config', 'instructions'), { recursive: true });
-    writeFileSync(join(root, 'README.md'), 'See [missing](./nope.md).\n');
+    mkdirSync(join(root, 'rules'), { recursive: true });
+    mkdirSync(join(root, 'bin'), { recursive: true });
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ description: 'Only Pi and Codex' }));
+    writeFileSync(join(root, 'README.md'), 'See [missing](./nope.md). Only pi.\n');
+    writeFileSync(join(root, 'bin', 'kitto.ts'), 'const h = "--agents pi,codex --host pi|codex";\n');
+    writeFileSync(join(root, 'rules', 'sample.yml'), 'id: sample\nignores: [lib/deleted-file.ts]\n');
     writeFileSync(join(root, 'skills', 'demo', 'SKILL.md'), '---\nname: wrong\n---\n');
-    writeFileSync(join(root, 'config', 'instructions', 'common.md'), 'Edit lib/host-pins.ts here.\n');
+    writeFileSync(
+      join(root, 'skills', 'design-principles', 'SKILL.md'),
+      `---\nname: design-principles\ndescription: ok\n---\n${'x'.repeat(1300)}\n`,
+    );
+    writeFileSync(join(root, 'config', 'instructions', 'common.md'), 'Edit lib/hosts/registry.ts here.\n');
     writeFileSync(join(root, 'setup.sh'), '#!/bin/sh\ndeclare -A map\necho "$var中文"\n');
 
     const errors = checkDocsDrift(root);
@@ -37,7 +47,23 @@ test('checkDocsDrift catches broken links, bad skill frontmatter, product leaks,
       errors.join('\n'),
     );
     assert.ok(
-      errors.some((e) => e.includes('repo-development term "lib/host-pins.ts"')),
+      errors.some((e) => e.includes('repo-development term "lib/hosts/registry.ts"')),
+      errors.join('\n'),
+    );
+    assert.ok(
+      errors.some((e) => e.includes('referenced ignores path "lib/deleted-file.ts" does not exist')),
+      errors.join('\n'),
+    );
+    assert.ok(
+      errors.some((e) => e.includes('package.json: description omits host "claude"')),
+      errors.join('\n'),
+    );
+    assert.ok(
+      errors.some((e) => e.includes('bin/kitto.ts: --agents help omits host "claude"')),
+      errors.join('\n'),
+    );
+    assert.ok(
+      errors.some((e) => e.includes('elemental skill is')),
       errors.join('\n'),
     );
     assert.ok(
