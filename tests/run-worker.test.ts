@@ -295,3 +295,27 @@ test('Claude dispatch flags, API-key scrubbing, structured_output, and failure m
   assert.equal(arrayRes.answer, 'array answer\n');
   assert.equal(arrayRes.conversationId, 's-arr');
 });
+
+test('run-worker enforces self-checked same-family read-only review guard across hosts', (t) => {
+  const f = fixture(t);
+  f.stub('claude', { input: true });
+  f.stub('codex', { input: true });
+  f.stub('agy');
+
+  // Same-family read-only blocked via env or flags (covers hosts without hooks like codex/dsh)
+  const blockedCodex = f.run(['--host', 'codex', '-C', f.workdir, 'review'], undefined, { KITTO_CALLER_FAMILY: 'openai' });
+  assert.equal(blockedCodex.status, 2);
+  assert.match(blockedCodex.stderr, /same-family/);
+
+  const blockedClaude = f.run(['--host', 'claude', '-C', f.workdir, '--caller-model', 'claude-opus-5-5', 'review']);
+  assert.equal(blockedClaude.status, 2);
+  assert.match(blockedClaude.stderr, /same-family/);
+
+  const blockedAgy = f.run(['--host', 'agy', '-C', f.workdir, '--model', 'gemini-4-neon-high', '--caller-family', 'google', 'review']);
+  assert.equal(blockedAgy.status, 2);
+  assert.match(blockedAgy.stderr, /same-family/);
+
+  // Cross-family read-only and same-family write are allowed
+  assert.equal(f.run(['--host', 'claude', '-C', f.workdir, '--caller-family', 'google', 'review']).status, 0);
+  assert.equal(f.run(['--host', 'codex', '-C', f.workdir, '--mode', 'write', '--caller-family', 'openai', 'implement']).status, 0);
+});

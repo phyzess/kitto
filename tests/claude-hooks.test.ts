@@ -41,6 +41,16 @@ test('evaluateClaudePreToolUse asks on destructive Bash commands, denies same-fa
   });
   assert.equal(sameFamilyReview?.hookSpecificOutput?.permissionDecision, 'deny');
 
+  for (const bypassCmd of [
+    'node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host claude -C /repo "review"',
+    'node ~/.agents/skills/dev-orchestration/scripts/review-diff.ts -C /repo --base main --host claude',
+    'claude -p "review diff"',
+    'gh pr merge 1133 --auto --squash --match-head-commit abc1234',
+  ]) {
+    const blocked = evaluateClaudePreToolUse({ tool_name: 'Bash', tool_input: { command: bypassCmd } });
+    assert.equal(blocked?.hookSpecificOutput?.permissionDecision, 'deny', bypassCmd);
+  }
+
   const crossFamilyReview = evaluateClaudePreToolUse({
     tool_name: 'Bash',
     tool_input: {

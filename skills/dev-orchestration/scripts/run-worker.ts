@@ -3,6 +3,7 @@ import type { SpawnSyncReturns } from 'node:child_process';
 import { accessSync, constants, existsSync, fstatSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import { checkSameFamilyReview } from './family-guard.ts';
 
 type Host = 'pi' | 'codex' | 'agy' | 'claude';
 type Mode = 'read-only' | 'write';
@@ -12,6 +13,8 @@ type ParsedOptions = {
   workdir: string;
   model?: string;
   effort?: Effort;
+  callerFamily?: string;
+  callerModel?: string;
   resume?: string;
   jsonSchema?: string;
   allowSlashCommands: boolean;
@@ -177,12 +180,14 @@ function withChildStderr(message: string, stderr: string): string {
   const excerpt = stderrExcerpt(stderr);
   return excerpt ? `${message}; child stderr: ${excerpt}` : message;
 }
-const USAGE = `Usage: run-worker.ts --host <pi|codex|agy|claude> -C <dir> [--model <id>] [--effort <level>] [-r|--resume <id>] [--json-schema <file|json>] [--allow-slash-commands] [--no-tools] [--mode <read-only|write>] [--timeout <dur>] [--prompt-file <path>] [--json] [--] [PROMPT]
+const USAGE = `Usage: run-worker.ts --host <pi|codex|agy|claude> -C <dir> [--model <id>] [--effort <level>] [--caller-family <family>] [--caller-model <id>] [-r|--resume <id>] [--json-schema <file|json>] [--allow-slash-commands] [--no-tools] [--mode <read-only|write>] [--timeout <dur>] [--prompt-file <path>] [--json] [--] [PROMPT]
 
   --host                  worker host: pi, codex, agy, or claude
   -C                      worker working directory
   --model                 model id and metadata label
   --effort                pi/agy/claude reasoning effort: low|medium|high|xhigh|max
+  --caller-family         caller model family (for same-family read-only review guard)
+  --caller-model          caller model id (for same-family read-only review guard)
   -r, --resume            agy/claude conversation or session id to continue
   --json-schema           agy/claude structured output schema file or inline JSON
   --allow-slash-commands  agy/claude opt-in: allow slash command expansion in print mode
@@ -235,6 +240,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
   let dirValue: string | undefined;
   let model: string | undefined;
   let effortValue: string | undefined;
+  let callerFamily: string | undefined;
+  let callerModel: string | undefined;
   let resume: string | undefined;
   let jsonSchema: string | undefined;
   let allowSlashCommands = false;
@@ -275,6 +282,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       name === '-C' ||
       name === '--model' ||
       name === '--effort' ||
+      name === '--caller-family' ||
+      name === '--caller-model' ||
       name === '-r' ||
       name === '--resume' ||
       name === '--json-schema' ||
@@ -292,6 +301,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       else if (name === '-C') dirValue = value;
       else if (name === '--model') model = value;
       else if (name === '--effort') effortValue = value;
+      else if (name === '--caller-family') callerFamily = value;
+      else if (name === '--caller-model') callerModel = value;
       else if (name === '-r' || name === '--resume') resume = value;
       else if (name === '--json-schema') jsonSchema = value;
       else if (name === '--mode') modeValue = value;
@@ -340,6 +351,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     workdir,
     model,
     effort,
+    callerFamily,
+    callerModel,
     resume,
     jsonSchema,
     allowSlashCommands,
@@ -650,6 +663,16 @@ function runWorker(options: ParsedOptions, prompt: string): number {
 
 function main(): void {
   const options = parseArgs(process.argv.slice(2));
+  if (options.mode === 'read-only') {
+    const violation = checkSameFamilyReview({
+      host: options.host,
+      model: options.model,
+      callerFamily: options.callerFamily,
+      callerModel: options.callerModel,
+      toolLabel: 'run-worker',
+    });
+    if (violation) fail(violation, 2);
+  }
   const prompt = readPrompt(options);
   process.exitCode = runWorker(options, prompt);
 }

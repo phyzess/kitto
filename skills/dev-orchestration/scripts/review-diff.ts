@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkSameFamilyReview } from './family-guard.ts';
 
 type Host = 'pi' | 'codex' | 'agy' | 'claude';
 type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -14,6 +15,8 @@ type ParsedOptions = {
   host: Host;
   model?: string;
   effort?: Effort;
+  callerFamily?: string;
+  callerModel?: string;
   maxBytes: number;
   includeAll: boolean;
   excludes: string[];
@@ -105,7 +108,7 @@ const DEFAULT_REVIEW_PROMPT = [
 ].join('\n');
 const NO_TOOLS_GUARD = 'IMPORTANT: You have NO tools available. Reply in plain Markdown ONLY — do NOT emit tool call tags.';
 
-const USAGE = `Usage: review-diff.ts -C <dir> --base <ref> [--head <ref>] --host <pi|codex|agy|claude> [--model <id>] [--effort <level>] [--max-bytes <n>] [--exclude <glob>...] [--include-all] [--two-dot] [--prompt <text>|--prompt-file <path>] [--out-dir <dir>] [--timeout <dur>] [--dry-run] [--json]
+const USAGE = `Usage: review-diff.ts -C <dir> --base <ref> [--head <ref>] --host <pi|codex|agy|claude> [--model <id>] [--effort <level>] [--caller-family <family>] [--caller-model <id>] [--max-bytes <n>] [--exclude <glob>...] [--include-all] [--two-dot] [--prompt <text>|--prompt-file <path>] [--out-dir <dir>] [--timeout <dur>] [--dry-run] [--json]
 
   -C               git repository working directory
   --base           base git ref (e.g. main, HEAD~1)
@@ -113,6 +116,8 @@ const USAGE = `Usage: review-diff.ts -C <dir> --base <ref> [--head <ref>] --host
   --host           reviewer host: pi, codex, agy, or claude
   --model          cross-family reviewer model id
   --effort         reasoning effort (low|medium|high|xhigh|max; defaults to low on pi)
+  --caller-family  caller model family (for same-family review guard)
+  --caller-model   caller model id (for same-family review guard)
   --max-bytes      maximum UTF-8 bytes per diff shard (default: ${DEFAULT_MAX_BYTES})
   --exclude        additional file glob(s) to exclude (repeatable)
   --include-all    do not apply default test/lockfile/generated exclusions
@@ -155,6 +160,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
   let hostValue: string | undefined;
   let model: string | undefined;
   let effortValue: string | undefined;
+  let callerFamily: string | undefined;
+  let callerModel: string | undefined;
   let maxBytes = DEFAULT_MAX_BYTES;
   let includeAll = false;
   let twoDot = false;
@@ -195,6 +202,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       name === '--host' ||
       name === '--model' ||
       name === '--effort' ||
+      name === '--caller-family' ||
+      name === '--caller-model' ||
       name === '--max-bytes' ||
       name === '--exclude' ||
       name === '--prompt' ||
@@ -214,6 +223,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
       else if (name === '--host') hostValue = value;
       else if (name === '--model') model = value;
       else if (name === '--effort') effortValue = value;
+      else if (name === '--caller-family') callerFamily = value;
+      else if (name === '--caller-model') callerModel = value;
       else if (name === '--max-bytes') {
         const parsed = Number(value);
         if (!Number.isSafeInteger(parsed) || parsed < MIN_MAX_BYTES) {
@@ -269,6 +280,8 @@ function parseArgs(argv: readonly string[]): ParsedOptions {
     host: hostValue,
     model,
     effort,
+    callerFamily,
+    callerModel,
     maxBytes,
     includeAll,
     excludes,
@@ -510,6 +523,8 @@ function runShards(options: ParsedOptions, plan: ReviewPlan, shards: readonly Re
       ];
       if (options.model) workerArgs.push('--model', options.model);
       if (options.effort) workerArgs.push('--effort', options.effort);
+      if (options.callerFamily) workerArgs.push('--caller-family', options.callerFamily);
+      if (options.callerModel) workerArgs.push('--caller-model', options.callerModel);
       if (options.host === 'pi') workerArgs.push('--no-tools');
 
       const res = spawnSync(process.execPath, workerArgs, {
@@ -602,6 +617,16 @@ function runShards(options: ParsedOptions, plan: ReviewPlan, shards: readonly Re
 
 function main(): void {
   const options = parseArgs(process.argv.slice(2));
+  if (!options.dryRun) {
+    const violation = checkSameFamilyReview({
+      host: options.host,
+      model: options.model,
+      callerFamily: options.callerFamily,
+      callerModel: options.callerModel,
+      toolLabel: 'review-diff',
+    });
+    if (violation) fail(violation, 2);
+  }
   const { plan, shards } = buildReviewShards(options);
   if (options.dryRun) {
     if (options.json) {
