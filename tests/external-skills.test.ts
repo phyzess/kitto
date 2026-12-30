@@ -164,3 +164,57 @@ test('external skills materialize across ~/.agents/skills and ~/.claude/skills, 
   assert.equal(existsSync(join(agentsHome, 'skills/design-a')), false);
   assert.equal(existsSync(join(claudeHome, 'skills/design-a')), false);
 });
+
+test('transient offline/failed materialize preserves prior ownership so subsequent ref update succeeds without false conflict', async (t: TestContext) => {
+  const base = mkdtempSync(join(tmpdir(), 'kitto-ext-skills-offline-'));
+  t.onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+
+  const source = join(base, 'source');
+  const home = join(base, 'kitto-home');
+  const agentsHome = join(base, 'agents');
+  const claudeHome = join(base, 'claude');
+  mkdirSync(join(source, 'config'), { recursive: true });
+  mkdirSync(home, { recursive: true });
+
+  // Commit v1 in local git repo and materialize online
+  const repo = makeSkillRepo(base, 'evolving', 'skills/design-b', 'design-b', 'Design B v1');
+  const manifestPath = join(source, 'config/external-skills.json');
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({ schema: 1, skills: [{ name: 'design-b', repo: repo.repoDir, ref: repo.commit, subdir: 'skills/design-b' }] }),
+  );
+  const state: State = { schema: 2, source, agents: ['agy', 'claude'], agentsHome, claudeHome };
+  await applyExternalSkills(state, await planExternalSkills(state, { home }), { warn: () => {} });
+  assert.match(readFileSync(join(agentsHome, 'skills/design-b/SKILL.md'), 'utf8'), /Design B v1/);
+
+  // Simulate transient failure (e.g. offline/unreachable ref) on bump
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({
+      schema: 1,
+      skills: [{ name: 'design-b', repo: repo.repoDir, ref: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', subdir: 'skills/design-b' }],
+    }),
+  );
+  const offlineWarnings: string[] = [];
+  await applyExternalSkills(state, await planExternalSkills(state, { home }), { warn: (...a) => offlineWarnings.push(a.join(' ')) });
+  assert.ok(offlineWarnings.some((line) => line.includes('external-skill skipped: design-b')));
+  // Ownership of v1 must still be preserved in state
+  assert.ok(state.owned?.skill?.['external-shared']?.['design-b']?.hash);
+  assert.ok(state.owned?.skill?.['external-claude']?.['design-b']?.hash);
+
+  // Now commit v2 in remote repo and point manifest at v2 — must update cleanly without --adopt or false conflict
+  writeFileSync(join(repo.repoDir, 'skills/design-b/SKILL.md'), '---\nname: design-b\ndescription: External design-b\n---\nDesign B v2\n');
+  git(repo.repoDir, ['add', '.']);
+  git(repo.repoDir, ['commit', '-m', 'bump to v2']);
+  const v2Commit = git(repo.repoDir, ['rev-parse', 'HEAD']);
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({ schema: 1, skills: [{ name: 'design-b', repo: repo.repoDir, ref: v2Commit, subdir: 'skills/design-b' }] }),
+  );
+
+  const recoveryWarnings: string[] = [];
+  await applyExternalSkills(state, await planExternalSkills(state, { home }), { warn: (...a) => recoveryWarnings.push(a.join(' ')) });
+  assert.deepEqual(recoveryWarnings, []);
+  assert.match(readFileSync(join(agentsHome, 'skills/design-b/SKILL.md'), 'utf8'), /Design B v2/);
+  assert.match(readFileSync(join(claudeHome, 'skills/design-b/SKILL.md'), 'utf8'), /Design B v2/);
+});

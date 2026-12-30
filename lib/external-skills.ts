@@ -361,12 +361,18 @@ export async function applyExternalSkills(
   for (const item of plan.items) {
     if (!byGroup.has(item.group)) byGroup.set(item.group, { owned: {}, kept: [] });
     const scopeRecord = byGroup.get(item.group)!;
+    const preservePriorOwnership = () => {
+      if (!item.repo) return;
+      const prior = recordedHash(state, 'skill', item.group, item.name);
+      if (prior) scopeRecord.owned[item.name] = prior;
+    };
 
     if (item.action === 'same' || item.action === 'linked') {
       if (item.hash) scopeRecord.owned[item.name] = item.hash;
       continue;
     }
     if (item.action === 'conflict' || item.action === 'invalid') {
+      preservePriorOwnership();
       continue;
     }
     if (item.action === 'remove') {
@@ -387,11 +393,13 @@ export async function applyExternalSkills(
       }
       if (!repoState.ok) {
         warn(`external-skill skipped: ${item.name} (${item.group}) — ${repoState.error}`);
+        preservePriorOwnership();
         continue;
       }
       const skillFile = join(item.sourceDir, 'SKILL.md');
       if (!existsSync(skillFile)) {
         warn(`external-skill invalid: ${item.name} (${item.group}) — missing ${item.subdir}/SKILL.md at ${item.ref}`);
+        preservePriorOwnership();
         continue;
       }
       const fm = parseSkillFrontmatterName(await readFile(skillFile, 'utf8'));
@@ -399,6 +407,7 @@ export async function applyExternalSkills(
         warn(
           `external-skill invalid: ${item.name} (${item.group}) — ${fm.error ?? `frontmatter name "${fm.name}" does not match "${item.name}"`}`,
         );
+        preservePriorOwnership();
         continue;
       }
       hash = await treeHash(item.sourceDir);
@@ -408,6 +417,7 @@ export async function applyExternalSkills(
         effectiveAction = evaluated.action;
         if (effectiveAction === 'conflict') {
           warn(`external-skill conflict: ${item.name} (${item.group}) — ${evaluated.reason}`);
+          preservePriorOwnership();
           continue;
         }
         if (effectiveAction === 'same' || effectiveAction === 'linked') {
