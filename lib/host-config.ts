@@ -16,8 +16,11 @@ export interface InstructionPlan {
   mode: number | undefined;
 }
 
-const begin = '<!-- kitto:begin -->',
-  end = '<!-- kitto:end -->';
+export const KITTO_BLOCK_BEGIN = '<!-- kitto:begin -->';
+export const KITTO_BLOCK_END = '<!-- kitto:end -->';
+export const HOST_ADDENDUM_BOUNDARY = '<!-- kitto:host-addendum -->';
+const begin = KITTO_BLOCK_BEGIN,
+  end = KITTO_BLOCK_END;
 const optionalText = async (path: string): Promise<string | null> => {
   try {
     return await readFile(path, 'utf8');
@@ -27,7 +30,7 @@ const optionalText = async (path: string): Promise<string | null> => {
   }
 };
 
-const hostAddendumBoundary = '<!-- kitto:host-addendum -->';
+const hostAddendumBoundary = HOST_ADDENDUM_BOUNDARY;
 
 export function normalizeInstructions(text: unknown): string {
   return String(text)
@@ -57,12 +60,12 @@ export function hostSkillRoots(state: State): Array<{ name: HostName; source: st
 export async function instructionPlan(state: State): Promise<InstructionPlan[]> {
   const plans: InstructionPlan[] = [];
   const common = await optionalText(join(state.source, 'config/instructions/common.md'));
-  if (common === null && state.agents.some((name) => name !== HOST_SPECS.pi.name)) {
+  if (common === null && state.agents.length > 0) {
     throw new Error('Missing shared instructions: config/instructions/common.md.');
   }
   const reserved = [begin, end, hostAddendumBoundary];
   if (reserved.some((marker) => common?.includes(marker))) throw new Error('Reserved Kitto markers in shared instructions.');
-  for (const name of state.agents.filter((name) => name !== HOST_SPECS.pi.name)) {
+  for (const name of state.agents) {
     const spec = HOST_SPECS[name];
     const addendum = await optionalText(join(state.source, spec.configDir, spec.instructionsFile));
     const home = stateHome(state, spec.homeKey);
@@ -81,7 +84,11 @@ export async function instructionPlan(state: State): Promise<InstructionPlan[]> 
     const block = body ? `${begin}\n${body}${end}\n` : '';
     let after: string;
     if (start < 0 && finish < 0) {
-      after = block ? before + (before && !before.endsWith('\n') ? '\n' : '') + block : before;
+      if (name === HOST_SPECS.pi.name && block && before.includes(hostAddendumBoundary)) {
+        after = block;
+      } else {
+        after = block ? before + (before && !before.endsWith('\n') ? '\n' : '') + block : before;
+      }
     } else {
       if (
         start < 0 ||

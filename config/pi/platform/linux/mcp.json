@@ -1,15 +1,6 @@
 {
-  "_comment": "Linux 覆盖层：仓库里有的服务器，本机缺二进制时先关掉，装好依赖后把 enabled 去掉，再运行 ./setup.sh（或让 Kitto 同步）。合并优先级 repo < platform < local < machine。",
+  "_comment": "Linux 覆盖层：二进制型 MCP（codegraph/serena/dap-debug）已在 config/pi/mcp.json 通过 requireExecutable 按本机 PATH 自动启停，不再在此静态关闭。",
   "mcpServers": {
-    "codegraph": {
-      "enabled": false
-    },
-    "serena": {
-      "enabled": false
-    },
-    "dap-debug": {
-      "enabled": false
-    },
     "chrome-devtools": {
       "enabled": false
     }

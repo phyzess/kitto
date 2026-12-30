@@ -878,3 +878,25 @@ test('secret scanners maintain parity across mcp-credentials, memory-sync, hinds
     );
   }
 });
+
+test('summarizeMemoryVault warns when last vault commit is older than 24h and stays clean when fresh', async (t: TestContext) => {
+  const { linkBase, env } = makeSandbox(t);
+  const home = join(linkBase, 'kitto-home-stale');
+  const vault = join(linkBase, 'vault-stale');
+
+  await applyMemoryInit(await planMemoryInit({ home, dir: vault, env }), { env });
+  writeFileSync(join(vault, 'note.md'), 'hello vault\n');
+  await applyMemorySync(await planMemorySync({ home, env }), { env });
+
+  const nowMs = Date.now();
+  const fresh = await summarizeMemoryVault({ home, env, now: nowMs + 2 * 3_600_000 });
+  assert.ok(fresh);
+  assert.equal(fresh.stale, false);
+  assert.doesNotMatch(formatMemoryVaultSummary(fresh), /WARN: stale/);
+
+  const stale = await summarizeMemoryVault({ home, env, now: nowMs + 30 * 3_600_000 });
+  assert.ok(stale);
+  assert.equal(stale.stale, true);
+  assert.ok((stale.staleHours ?? 0) >= 29);
+  assert.match(formatMemoryVaultSummary(stale), /WARN: stale \(\d+h > 24h/);
+});

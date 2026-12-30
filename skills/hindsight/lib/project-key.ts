@@ -130,11 +130,28 @@ export function readGitRemote(dir: string): string | null {
   return null;
 }
 
+const EPHEMERAL_WORKTREE_SEGMENT_RE = /^(?:swarm|kitto-(?:worktree|swarm))-[A-Za-z0-9._-]+$/u;
+
+export function isEphemeralWorktreePath(dir: string): boolean {
+  const normalized = resolve(dir).split('\\').join('/');
+  return normalized.split('/').some((segment) => EPHEMERAL_WORKTREE_SEGMENT_RE.test(segment));
+}
+
 export function resolveProjectIdentity(dir: string): ProjectIdentity {
   const resolvedDir = resolve(dir);
   const baseDir = canonicalLocation(resolvedDir);
   const rawCommonDir = runGit(baseDir, ['rev-parse', '--git-common-dir']);
   if (rawCommonDir === null || rawCommonDir.length === 0) {
+    if (isEphemeralWorktreePath(baseDir)) {
+      return {
+        key: '_unscoped',
+        kind: 'dir',
+        root: baseDir,
+        commonDir: null,
+        remote: null,
+        normalizedRemote: null,
+      };
+    }
     const base = sanitizeSlug(basename(baseDir), 'dir');
     const hash = sha256(baseDir).slice(0, 12);
     return {

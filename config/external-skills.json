@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "skills": [
+    {
+      "name": "impeccable",
+      "repo": "https://github.com/pbakaus/impeccable.git",
+      "ref": "fd00b34ef636a3b69b82e500b18370664dc9274e",
+      "subdir": ".agents/skills/impeccable"
+    },
+    {
+      "name": "better-accessibility",
+      "repo": "https://github.com/jakubkrehel/skills.git",
+      "ref": "2c72762dbc0c87b787ee4ec3e8c9de2579e57c5a",
+      "subdir": "skills/better-accessibility"
+    }
+  ]
+}

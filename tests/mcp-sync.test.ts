@@ -9,6 +9,7 @@ import { dshExecutable, loadDshYaml } from '../lib/dsh-native.ts';
 import { dshMcpNames } from '../lib/parity.ts';
 import * as localYaml from 'yaml';
 import { get, list } from '../lib/ownership.ts';
+import { loadMergedPiMcpServers } from '../lib/mcp-common.ts';
 import { dshMcpRows, piMcpServers, removeDshMcp, syncDshMcp } from '../lib/mcp-sync.ts';
 import type { State } from '../types/kitto.d.ts';
 
@@ -832,4 +833,24 @@ test('DSH ownership ledger records fingerprints, preserves external edits, and k
   assert.doesNotMatch(await read(leg.path), /user-alpha/);
   assert.deepEqual(leg.messages, []);
   assert.equal(list(legacy, 'mcp', 'dsh', 'owned').length, 2);
+});
+
+test('loadMergedPiMcpServers gates requireExecutable servers dynamically by PATH availability and strips requireExecutable', async (t: TestContext) => {
+  const source = await sourceFixture(t, {
+    codegraph: { command: 'codegraph', args: ['serve', '--mcp'], requireExecutable: true },
+    serena: { command: 'serena', args: ['start-mcp-server'], requireExecutable: true },
+    context7: { command: 'npx', args: ['-y', '@upstash/context7-mcp'] },
+  });
+
+  const withCodegraph = await loadMergedPiMcpServers(source, 'linux', {
+    hasExecutable: (bin) => bin === 'codegraph',
+  });
+  assert.deepEqual(withCodegraph.get('codegraph'), { command: 'codegraph', args: ['serve', '--mcp'] });
+  assert.deepEqual(withCodegraph.get('serena'), { command: 'serena', args: ['start-mcp-server'], enabled: false });
+  assert.deepEqual(withCodegraph.get('context7'), { command: 'npx', args: ['-y', '@upstash/context7-mcp'] });
+
+  const withNone = await loadMergedPiMcpServers(source, 'linux', { hasExecutable: () => false });
+  assert.equal(withNone.get('codegraph')?.enabled, false);
+  assert.equal(withNone.get('serena')?.enabled, false);
+  assert.equal(withNone.get('context7')?.enabled, undefined);
 });

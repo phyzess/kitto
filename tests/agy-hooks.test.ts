@@ -21,11 +21,36 @@ test('PreToolUse hook blocks same-family run-worker and prompts on destructive s
     'node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo "review"',
     'git commit -m "chore" && node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo "review"',
     'node skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo --model gemini-4-hydrogen "check"',
+    'node skills/dev-orchestration/scripts/run-worker.ts --host pi -C /repo --model google/gemini-4-neon-high "check"',
+    'node skills/dev-orchestration/scripts/review-diff.ts -C /repo --base main --host agy',
+    'node skills/dev-orchestration/scripts/review-diff.ts -C /repo --base main --host pi --model google/gemini-4-neon',
     'agy -p "review this diff" --mode plan',
     'agy --print "review this diff" --model gemini-4-neon-high',
     '/usr/local/bin/agy -p "audit" -m gemini-4-carbon',
   ]) {
     assert.equal(evalCmd(cmd).decision, 'deny', cmd);
+  }
+  // Anthropic-family sessions also block same-family run-worker (--host claude/agy/pi), review-diff, and claude -p
+  for (const cmd of [
+    'node skills/dev-orchestration/scripts/run-worker.ts --host claude -C /repo "review"',
+    'node skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo "review"',
+    'node skills/dev-orchestration/scripts/run-worker.ts --host pi -C /repo --model anthropic/claude-opus-5-5 "review"',
+    'node skills/dev-orchestration/scripts/review-diff.ts -C /repo --base main --host claude',
+    'node skills/dev-orchestration/scripts/review-diff.ts -C /repo --base main --host agy --model claude-sonnet-5-5',
+    'claude -p "review this diff"',
+    '/usr/local/bin/claude --print "review this diff" --model claude-opus-5-5-high',
+  ]) {
+    assert.equal(evalCmd(cmd, 'claude-opus-5-5-high').decision, 'deny', cmd);
+  }
+  // Cross-family from Anthropic session is allowed, and review-diff --dry-run / write mode are allowed
+  for (const cmd of [
+    'node skills/dev-orchestration/scripts/run-worker.ts --host claude --mode write -C /repo "fix"',
+    'node skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo --model gemini-4-neon-high "review"',
+    'node skills/dev-orchestration/scripts/review-diff.ts -C /repo --base main --host agy --model gemini-4-neon-high',
+    'node skills/dev-orchestration/scripts/review-diff.ts -C /repo --base main --host claude --dry-run',
+    'claude -p "apply fix" --permission-mode acceptEdits',
+  ]) {
+    assert.deepEqual(evalCmd(cmd, 'claude-opus-5-5-high'), { decision: 'allow' }, cmd);
   }
   assert.match(
     evalCmd('node ~/.agents/skills/dev-orchestration/scripts/run-worker.ts --host agy -C /repo "review"').reason ?? '',
@@ -67,6 +92,9 @@ test('PreToolUse hook blocks same-family run-worker and prompts on destructive s
     'gh pr merge 1133',
     'gh pr merge 1133 --squash --delete-branch',
     'gh pr merge 1133 --auto --squash',
+    'gh pr merge 1133 --auto --squash --match-head-commit abc1234',
+    'gh pr merge 1133 --match-head-commit abc1234 --auto',
+    'gh pr merge 1133 --auto=true --match-head-commit abc1234',
     'gh pr -R owner/repo merge 1133 --squash',
     'gh pr --repo=owner/repo merge 1133',
     'env GH_TOKEN=test /usr/bin/gh pr merge 1133',
@@ -77,7 +105,7 @@ test('PreToolUse hook blocks same-family run-worker and prompts on destructive s
   ]) {
     const res = evalCmd(cmd, '');
     assert.equal(res.decision, 'deny', cmd);
-    assert.match(res.reason ?? '', /auto-merge.*--match-head-commit|bare `gh pr merge`/);
+    assert.match(res.reason ?? '', /auto-merge.*--match-head-commit|bare `gh pr merge`|gh pr merge --auto/);
   }
 
   for (const cmd of [

@@ -38,6 +38,7 @@ export function syncCommand(state: State, command: PiCommand, apply = false, opt
     agentsHome: stateHome(state, 'agentsHome'),
     dryRun: !apply && command !== 'status',
     verbose: options.verbose,
+    manageAgents: command !== 'pull',
     ownedPackages: ownedPiPackages(state),
     onPackages: (specs: PiPackageSpec[]) => recordPiPackages(state, specs),
     onLock: (lock: string) => ownedLocks.add(lock),

@@ -2,7 +2,7 @@
   "name": "@phyzess/kitto",
   "version": "0.12.1",
   "private": true,
-  "description": "Portable personal configuration for Pi, Codex and DeepSeek Harness",
+  "description": "Portable personal configuration for Pi, Codex, DeepSeek Harness, Antigravity (agy), and Claude Code",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/phyzess/kitto.git"

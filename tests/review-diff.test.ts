@@ -196,3 +196,31 @@ test('validates required flags, bounds, and unknown flags', (t) => {
     assert.match(res.stderr, pattern);
   }
 });
+
+test('review-diff self-checks same-family reviews via --caller-family/--caller-model and KITTO_CALLER_FAMILY', (t) => {
+  const f = fixture(t);
+  f.stubPi();
+
+  const blockedFlag = f.run(['--base', 'main', '--host', 'pi', '--model', 'deepseek/deepseek-chat', '--caller-family', 'deepseek']);
+  assert.equal(blockedFlag.status, 2);
+  assert.match(blockedFlag.stderr, /same-family/);
+  assert.equal(f.readCalls().length, 0);
+
+  const blockedClaude = f.run(['--base', 'main', '--host', 'claude', '--caller-model', 'claude-opus-5-5-high']);
+  assert.equal(blockedClaude.status, 2);
+  assert.match(blockedClaude.stderr, /same-family/);
+
+  const allowedCross = f.run([
+    '--base',
+    'main',
+    '--host',
+    'pi',
+    '--model',
+    'deepseek/deepseek-chat',
+    '--caller-family',
+    'google',
+    '--json',
+  ]);
+  assert.equal(allowedCross.status, 0, allowedCross.stderr);
+  assert.ok(f.readCalls().length > 0);
+});

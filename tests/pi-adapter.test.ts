@@ -153,11 +153,19 @@ test('Pi AGENTS pull/push composes, exports addendum, accepts BOM/CRLF, and reje
   const common = read(join(f.repo, 'config/instructions/common.md')).trim();
   const addendum = read(join(f.repo, 'config/pi/AGENTS.md')).trim();
   const deployed = read(join(f.pi, 'AGENTS.md'));
-  assert(deployed.startsWith(common) && deployed.includes(addendum));
+  assert(
+    deployed.startsWith(`<!-- kitto:begin -->\n${common}`) && deployed.includes(addendum) && deployed.endsWith('<!-- kitto:end -->\n'),
+  );
   assert.equal(deployed.split(boundary).length - 1, 1);
   assert.equal(statSync(join(f.pi, 'AGENTS.md')).mode & 0o777, 0o600);
 
+  // User content outside managed block survives pull, reports clean in status, and is excluded from push
   const machine = join(f.pi, 'AGENTS.md');
+  writeFileSync(machine, `User prefix rule\n\n${deployed}\nUser suffix rule\n`);
+  assert.match(f.ok('status').output, /=(?:\u001b\[0m)?\s+AGENTS\.md/);
+  f.ok('pull');
+  assert.match(read(machine), /^User prefix rule\n\n<!-- kitto:begin -->[\s\S]*<!-- kitto:end -->\n\nUser suffix rule\n$/);
+
   writeFileSync(machine, read(machine).replace('## Pi 专属补充', '## Pi 专属补充（预览）'));
   const snapBefore = f.snapshot();
   assert.match(f.ok('push', { dryRun: true }).output, /\[dry-run\] cp -f/);
@@ -166,7 +174,13 @@ test('Pi AGENTS pull/push composes, exports addendum, accepts BOM/CRLF, and reje
   writeFileSync(machine, `\uFEFF${read(machine).replace('（预览）', '（本机修改）').replaceAll('\n', '\r\n')}`);
   f.ok('push');
   const exported = read(join(f.repo, 'config/pi/AGENTS.md'));
-  assert(exported.includes('（本机修改）') && !exported.includes('# 共享工作规则') && !exported.includes('\r'));
+  assert(
+    exported.includes('（本机修改）') &&
+      !exported.includes('# 共享工作规则') &&
+      !exported.includes('User prefix rule') &&
+      !exported.includes('User suffix rule') &&
+      !exported.includes('\r'),
+  );
 
   writeFileSync(
     join(f.repo, 'config/instructions/common.md'),
@@ -318,16 +332,25 @@ test('settings, packages, MCP merge/export, env file, and subagent isolation wor
       serena: {
         command: 'serena',
         args: ['start-mcp-server', '--context=agent'],
+        requireExecutable: true,
         hostOverrides: { claude: { args: ['start-mcp-server', '--context=claude-code'] } },
       },
     },
   });
   const ovLive = join(b, 'ov-live.json');
   const ovExp = join(b, 'ov-exp.json');
-  mergeMcp(ovRepo, '', '', ovLive, ovLive);
+  mergeMcp(ovRepo, '', '', ovLive, ovLive, { hasExecutable: (bin) => bin === 'serena' });
   assert.deepEqual(readJson(ovLive).mcpServers.serena, { command: 'serena', args: ['start-mcp-server', '--context=agent'] });
   exportMcp(ovRepo, ovLive, '', '', '', ovExp);
   assert.deepEqual(readJson(ovExp).mcpServers.serena.hostOverrides, { claude: { args: ['start-mcp-server', '--context=claude-code'] } });
+  assert.equal(readJson(ovExp).mcpServers.serena.requireExecutable, true);
+  // Missing executable auto-disables in live Pi mcp.json while stripping requireExecutable
+  mergeMcp(ovRepo, '', '', ovLive, ovLive, { hasExecutable: () => false });
+  assert.deepEqual(readJson(ovLive).mcpServers.serena, {
+    command: 'serena',
+    args: ['start-mcp-server', '--context=agent'],
+    enabled: false,
+  });
 
   const fEnv = fixture(t);
   writeFileSync(join(fEnv.home, '.pi-agent-env'), 'SYNTHETIC_TOKEN=keep-me\n');

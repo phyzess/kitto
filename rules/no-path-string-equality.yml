@@ -3,7 +3,6 @@ language: TypeScript
 severity: error
 message: Compare filesystem paths with sameLocation from lib/paths.ts, not string equality.
 files: [lib/**/*.ts, bin/**, scripts/**/*.ts, integration/**/*.ts]
-ignores: [lib/worktree-audit.ts]
 rule:
   all:
     - any:

@@ -3,7 +3,7 @@ language: TypeScript
 severity: error
 message: Import HOST_NAMES or HOST_SPECS from lib/hosts/registry.ts instead of hardcoding host arrays.
 files: [lib/**/*.ts, bin/**, scripts/**/*.ts]
-ignores: [lib/hosts/registry.ts, lib/host-pins.ts]
+ignores: [lib/hosts/registry.ts]
 rule:
   any:
     - pattern: "['pi', 'codex', $$$]"

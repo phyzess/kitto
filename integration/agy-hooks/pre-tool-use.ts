@@ -22,12 +22,24 @@ const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=(.*)$/u;
 const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env']);
 
 function inferFamily(model: string): string | undefined {
-  const lower = model.toLowerCase();
-  if (lower.includes('gemini')) return 'google';
-  if (lower.includes('claude')) return 'anthropic';
-  if (lower.includes('gpt') || /\bo[134]\b/u.test(lower)) return 'openai';
-  if (lower.includes('deepseek')) return 'deepseek';
-  if (lower.includes('grok')) return 'xai';
+  const lower = model.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (lower === 'google' || lower.includes('gemini') || lower.startsWith('google/')) return 'google';
+  if (lower === 'anthropic' || lower.includes('claude') || lower.startsWith('anthropic/') || /\b(?:opus|sonnet|haiku)\b/u.test(lower)) {
+    return 'anthropic';
+  }
+  if (lower === 'openai' || lower.includes('gpt') || lower.includes('codex') || lower.startsWith('openai/') || /\bo[134]\b/u.test(lower)) {
+    return 'openai';
+  }
+  if (lower === 'deepseek' || lower.includes('deepseek')) return 'deepseek';
+  if (lower === 'xai' || lower.includes('grok') || lower.startsWith('xai/')) return 'xai';
+  return undefined;
+}
+
+function defaultHostFamily(host: string | undefined, sessionFamily: string): string | undefined {
+  if (host === 'claude') return 'anthropic';
+  if (host === 'codex') return 'openai';
+  if (host === 'agy') return sessionFamily;
   return undefined;
 }
 
@@ -225,19 +237,35 @@ function checkSameFamilySegment(words: string[], sessionFamily: string): PreTool
     if (rest.some((word) => word === '-h' || word === '--help')) return null;
     const host = flagValue(rest, ['--host']);
     const mode = flagValue(rest, ['--mode']) ?? 'read-only';
-    if (host === 'agy' && mode !== 'write') {
+    if (mode !== 'write') {
       const requestedModel = flagValue(rest, ['--model']);
-      const targetFamily = requestedModel ? inferFamily(requestedModel) : sessionFamily;
+      const targetFamily = requestedModel ? inferFamily(requestedModel) : defaultHostFamily(host, sessionFamily);
       if (targetFamily && targetFamily === sessionFamily) {
         return {
           decision: 'deny',
-          reason: `Kitto policy guard: blocked same-family read-only run-worker --host agy self-invocation (${sessionFamily}). Pass an explicit cross-family --model or use --host codex|pi.`,
+          reason: `Kitto policy guard: blocked same-family read-only run-worker --host ${host ?? 'unknown'} self-invocation (${sessionFamily}). Pass an explicit cross-family --model or --host.`,
         };
       }
     }
   }
 
-  if (words.length > 0 && (words[0].split('/').pop() ?? '') === 'agy') {
+  const reviewDiffIndex = scriptInvocationIndex(words, /(?:^|\/)review-diff\.ts$/u);
+  if (reviewDiffIndex >= 0) {
+    const rest = words.slice(reviewDiffIndex + 1);
+    if (rest.some((word) => word === '-h' || word === '--help' || word === '--dry-run')) return null;
+    const host = flagValue(rest, ['--host']);
+    const requestedModel = flagValue(rest, ['--model']);
+    const targetFamily = requestedModel ? inferFamily(requestedModel) : defaultHostFamily(host, sessionFamily);
+    if (targetFamily && targetFamily === sessionFamily) {
+      return {
+        decision: 'deny',
+        reason: `Kitto policy guard: blocked same-family review-diff --host ${host ?? 'unknown'} self-invocation (${sessionFamily}). Pass an explicit cross-family --model or --host.`,
+      };
+    }
+  }
+
+  const bin = words.length > 0 ? (words[0].split('/').pop() ?? '') : '';
+  if (bin === 'agy') {
     const rest = words.slice(1);
     if (rest.some((word) => word === '-h' || word === '--help')) return null;
     const hasPrint = rest.some((word) => word === '-p' || word === '--print' || word.startsWith('--print=') || word.startsWith('-p='));
@@ -252,6 +280,23 @@ function checkSameFamilySegment(words: string[], sessionFamily: string): PreTool
       return {
         decision: 'deny',
         reason: `Kitto policy guard: blocked same-family read-only agy CLI self-invocation (${sessionFamily}). Pass an explicit cross-family --model.`,
+      };
+    }
+  }
+
+  if (bin === 'claude') {
+    const rest = words.slice(1);
+    if (rest.some((word) => word === '-h' || word === '--help')) return null;
+    const hasPrint = rest.some((word) => word === '-p' || word === '--print' || word.startsWith('--print=') || word.startsWith('-p='));
+    if (!hasPrint) return null;
+    const permissionMode = flagValue(rest, ['--permission-mode']);
+    if (permissionMode === 'acceptEdits' || permissionMode === 'bypassPermissions') return null;
+    const requestedModel = flagValue(rest, ['--model', '-m']);
+    const targetFamily = requestedModel ? inferFamily(requestedModel) : 'anthropic';
+    if (targetFamily && targetFamily === sessionFamily) {
+      return {
+        decision: 'deny',
+        reason: `Kitto policy guard: blocked same-family read-only claude CLI self-invocation (${sessionFamily}). Pass an explicit cross-family --host or --model.`,
       };
     }
   }
@@ -293,6 +338,17 @@ function checkBareGhPrMergeSegment(words: string[]): PreToolUseDecision | null {
 
   const rest = words.slice(index + 1);
   if (hasHelpFlag(rest)) return null;
+
+  for (const word of rest) {
+    if (word === '--') break;
+    if (word === '--auto' || word.startsWith('--auto=')) {
+      return {
+        decision: 'deny',
+        reason:
+          'Kitto policy guard: blocked `gh pr merge --auto` (can bypass downstream workflow_run CI even with `--match-head-commit`). Use the repo safe merge wrapper (e.g. `pnpm pr:merge`) or add the CI-gated `auto-merge` label (`gh pr edit <PR> --add-label auto-merge`).',
+      };
+    }
+  }
 
   const headCommit = flagValue(rest, ['--match-head-commit']);
   if (headCommit && headCommit.trim().length > 0 && !headCommit.startsWith('-')) return null;

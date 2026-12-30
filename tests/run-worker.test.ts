@@ -295,3 +295,45 @@ test('Claude dispatch flags, API-key scrubbing, structured_output, and failure m
   assert.equal(arrayRes.answer, 'array answer\n');
   assert.equal(arrayRes.conversationId, 's-arr');
 });
+
+test('run-worker enforces self-checked same-family read-only review guard across hosts', (t) => {
+  const f = fixture(t);
+  f.stub('claude', { input: true });
+  f.stub('codex', { input: true });
+  f.stub('agy');
+
+  // Same-family read-only blocked via env or flags (covers hosts without hooks like codex/dsh)
+  const blockedCodex = f.run(['--host', 'codex', '-C', f.workdir, 'review'], undefined, { KITTO_CALLER_FAMILY: 'openai' });
+  assert.equal(blockedCodex.status, 2);
+  assert.match(blockedCodex.stderr, /same-family/);
+
+  const blockedClaude = f.run(['--host', 'claude', '-C', f.workdir, '--caller-model', 'claude-opus-5-5', 'review']);
+  assert.equal(blockedClaude.status, 2);
+  assert.match(blockedClaude.stderr, /same-family/);
+
+  const blockedAgy = f.run(['--host', 'agy', '-C', f.workdir, '--model', 'gemini-4-neon-high', '--caller-family', 'google', 'review']);
+  assert.equal(blockedAgy.status, 2);
+  assert.match(blockedAgy.stderr, /same-family/);
+
+  // Unrecognized --model falls back to host default family instead of bypassing fixed-family hosts, and empty env vars do not mask later ones
+  const blockedClaudeAlias = f.run(['--host', 'claude', '-C', f.workdir, '--model', 'best', '--caller-family', 'anthropic', 'review']);
+  assert.equal(blockedClaudeAlias.status, 2);
+  assert.match(blockedClaudeAlias.stderr, /same-family/);
+
+  const blockedCodexAlias = f.run(['--host', 'codex', '-C', f.workdir, '--model', 'future-o5', '--caller-family', 'openai', 'review']);
+  assert.equal(blockedCodexAlias.status, 2);
+  assert.match(blockedCodexAlias.stderr, /same-family/);
+
+  const blockedEnvFallback = f.run(['--host', 'claude', '-C', f.workdir, 'review'], undefined, {
+    AGY_MODEL: '',
+    CLAUDE_MODEL: 'claude-opus-5-5',
+  });
+  assert.equal(blockedEnvFallback.status, 2);
+  assert.match(blockedEnvFallback.stderr, /same-family/);
+
+  // Cross-family read-only (including unmapped model on multi-family pi) and same-family write are allowed
+  f.stub('pi');
+  assert.equal(f.run(['--host', 'pi', '-C', f.workdir, '--model', 'qwen3.8-max', '--caller-family', 'google', 'review']).status, 0);
+  assert.equal(f.run(['--host', 'claude', '-C', f.workdir, '--caller-family', 'google', 'review']).status, 0);
+  assert.equal(f.run(['--host', 'codex', '-C', f.workdir, '--mode', 'write', '--caller-family', 'openai', 'implement']).status, 0);
+});

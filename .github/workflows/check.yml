@@ -73,7 +73,7 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/kitto-hosts
-          key: kitto-hosts-${{ runner.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('lib/host-pins.ts', 'scripts/ci-install-native.ts') }}
+          key: kitto-hosts-${{ runner.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('lib/hosts/registry.ts', 'scripts/ci-install-native.ts') }}
       - name: Install validated native hosts
         if: steps.hosts.outputs.cache-hit != 'true'
         run: node scripts/ci-install-native.ts
