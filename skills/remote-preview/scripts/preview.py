@@ -13,6 +13,7 @@ import secrets
 import shutil
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import time
@@ -121,24 +122,49 @@ def open_in_browser(
         return False, f"skipped --open (failed to launch {cmd[0]}: {exc})"
 
 
+def _is_zombie_via_ps(pid: int) -> bool | None:
+    ps_bin = "/bin/ps" if Path("/bin/ps").is_file() else shutil.which("ps")
+    if not ps_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [ps_bin, "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    stat = res.stdout.strip()
+    if res.returncode != 0 or not stat:
+        return True
+    return stat.startswith("Z")
+
+
 def is_pid_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
     stat_path = Path(f"/proc/{pid}/stat")
     if stat_path.exists():
         try:
             fields = stat_path.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[-1].split()
-            if fields and fields[0] == "Z":
+            if fields and fields[0] in ("Z", "X"):
                 return False
         except OSError:
             pass
-    try:
-        os.kill(pid, 0)
         return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+    if not Path("/proc").exists():
+        zombie = _is_zombie_via_ps(pid)
+        if zombie is not None:
+            return not zombie
+    return True
 
 
 def terminate_pid(pid: int | None, timeout: float = 3.0) -> None:
@@ -242,10 +268,25 @@ def slugify_name(raw: str) -> str:
     return slug or f"preview-{secrets.token_hex(2)}"
 
 
+class _ReusableHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        # Skip http.server.HTTPServer.server_bind()'s socket.getfqdn(host),
+        # which can stall for 5-35s on macOS reverse-DNS/mDNS before listen().
+        socketserver.TCPServer.server_bind(self)
+        host, bound_port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(bound_port)
+
+
 def run_static_server(mode: str, target: str, port: int, *, spa: bool = False) -> None:
     target_path = Path(target).resolve()
 
     class NoCacheHandler(http.server.SimpleHTTPRequestHandler):
+        def address_string(self) -> str:
+            return str(self.client_address[0])
+
         def end_headers(self) -> None:
             self.send_header("Cache-Control", "no-store, must-revalidate")
             super().end_headers()
@@ -302,19 +343,23 @@ def run_static_server(mode: str, target: str, port: int, *, spa: bool = False) -
     else:
         handler = functools.partial(NoCacheHandler, directory=str(target_path))
 
-    class ReusableTCPServer(http.server.ThreadingHTTPServer):
-        allow_reuse_address = True
-
-    with ReusableTCPServer(("127.0.0.1", port), handler) as httpd:
+    with _ReusableHTTPServer(("127.0.0.1", port), handler) as httpd:
         mode_label = f"{mode}+spa" if spa else mode
         sys.stderr.write(f"[http] serving {mode_label} {target_path} on http://127.0.0.1:{port}\n")
         sys.stderr.flush()
         httpd.serve_forever()
 
 
-def wait_for_tcp(host: str, port: int, timeout: float = 5.0) -> bool:
+def wait_for_tcp(
+    host: str,
+    port: int,
+    timeout: float = 5.0,
+    proc: subprocess.Popen[Any] | None = None,
+) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
         try:
             with socket.create_connection((host, port), timeout=0.5):
                 return True
@@ -458,6 +503,8 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     tunnel_log: Path | None = None
     tunnel_pid: int | None = None
+    server_proc: subprocess.Popen[Any] | None = None
+    tunnel_proc: subprocess.Popen[Any] | None = None
     try:
         local_status: int | None = None
         if serve_mode is not None:
@@ -485,7 +532,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                     start_new_session=True,
                 )
             server_pid = server_proc.pid
-            if not wait_for_tcp("127.0.0.1", port, timeout=5.0):
+            if not wait_for_tcp("127.0.0.1", port, timeout=5.0, proc=server_proc):
                 raise RuntimeError(f"local static server failed to bind 127.0.0.1:{port}")
             local_status, local_err = probe_url(local_url, timeout=3.0, interval=0.2)
             if local_status is None:
@@ -560,7 +607,17 @@ def cmd_start(args: argparse.Namespace) -> int:
     except Exception as exc:
         terminate_pid(tunnel_pid)
         terminate_pid(server_pid)
+        for proc in (tunnel_proc, server_proc):
+            if proc is not None:
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.SubprocessError:
+                    pass
         sys.stderr.write(f"error: {exc}\n")
+        if server_log and server_log.exists():
+            tail = server_log.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+            if tail:
+                sys.stderr.write("--- http server log tail ---\n" + "\n".join(tail) + "\n")
         if tunnel_log and tunnel_log.exists():
             tail = tunnel_log.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
             if tail:

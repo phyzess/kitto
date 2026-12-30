@@ -3,17 +3,20 @@
 
 from __future__ import annotations
 
+import http.server
 import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "preview.py"
 SPEC = importlib.util.spec_from_file_location("remote_preview", SCRIPT_PATH)
@@ -28,6 +31,30 @@ class PreviewScriptTests(unittest.TestCase):
     def test_slugify_name(self) -> None:
         self.assertEqual(preview.slugify_name("Oodon Loading Demo.html"), "oodon-loading-demo-html")
         self.assertEqual(preview.slugify_name("  ---  ")[:8], "preview-")
+
+    def test_reusable_http_server_bind_skips_getfqdn(self) -> None:
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("must not call getfqdn")):
+            with preview._ReusableHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler) as httpd:
+                self.assertEqual(httpd.server_name, "127.0.0.1")
+                self.assertGreater(httpd.server_port, 0)
+
+    def test_is_zombie_via_ps_detects_unreaped_child(self) -> None:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "pass"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and preview.is_pid_alive(proc.pid):
+                time.sleep(0.05)
+            self.assertFalse(preview.is_pid_alive(proc.pid))
+            ps_result = preview._is_zombie_via_ps(proc.pid)
+            if ps_result is not None:
+                self.assertTrue(ps_result)
+        finally:
+            proc.wait(timeout=2)
 
     def test_detect_default_mode_across_environments(self) -> None:
         # Local macOS desktop -> local
@@ -198,26 +225,31 @@ class PreviewScriptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             html = Path(tmp) / "demo.html"
             html.write_text("<h1>v1</h1>", encoding="utf-8")
+            stderr_log = Path(tmp) / "serve.log"
             port = preview.pick_free_port()
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(SCRIPT_PATH),
-                    "_serve",
-                    "--mode",
-                    "file",
-                    "--target",
-                    str(html),
-                    "--port",
-                    str(port),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            with stderr_log.open("wb") as log_fp:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(SCRIPT_PATH),
+                        "_serve",
+                        "--mode",
+                        "file",
+                        "--target",
+                        str(html),
+                        "--port",
+                        str(port),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
             try:
-                self.assertTrue(preview.wait_for_tcp("127.0.0.1", port, timeout=5.0))
+                self.assertTrue(
+                    preview.wait_for_tcp("127.0.0.1", port, timeout=5.0, proc=proc),
+                    stderr_log.read_text(encoding="utf-8", errors="replace"),
+                )
                 with NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}/", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
                     self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
@@ -426,6 +458,7 @@ class PreviewScriptTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     NO_PROXY_OPENER.open(f"{base}/assets/missing.js", timeout=3)
                 self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
                 with NO_PROXY_OPENER.open(f"{base}/settings/capabilities?tab=all", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
                     self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
@@ -451,25 +484,30 @@ class PreviewScriptTests(unittest.TestCase):
             state_dir = Path(tmp) / "state"
             env = {**os.environ, "REMOTE_PREVIEW_STATE_DIR": str(state_dir)}
 
-            dev_proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(SCRIPT_PATH),
-                    "_serve",
-                    "--mode",
-                    "file",
-                    "--target",
-                    str(html),
-                    "--port",
-                    str(port),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            stderr_log = Path(tmp) / "serve.log"
+            with stderr_log.open("wb") as log_fp:
+                dev_proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(SCRIPT_PATH),
+                        "_serve",
+                        "--mode",
+                        "file",
+                        "--target",
+                        str(html),
+                        "--port",
+                        str(port),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
             try:
-                self.assertTrue(preview.wait_for_tcp("127.0.0.1", port, timeout=5.0))
+                self.assertTrue(
+                    preview.wait_for_tcp("127.0.0.1", port, timeout=5.0, proc=dev_proc),
+                    stderr_log.read_text(encoding="utf-8", errors="replace"),
+                )
                 start = subprocess.run(
                     [
                         sys.executable,
@@ -557,27 +595,32 @@ class PreviewScriptTests(unittest.TestCase):
             assets.mkdir()
             (assets / "app.js").write_text("console.log('ok');", encoding="utf-8")
 
+            stderr_log = Path(tmp) / "serve.log"
             port = preview.pick_free_port()
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(SCRIPT_PATH),
-                    "_serve",
-                    "--mode",
-                    "dir",
-                    "--target",
-                    str(root),
-                    "--port",
-                    str(port),
-                    "--spa",
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            with stderr_log.open("wb") as log_fp:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(SCRIPT_PATH),
+                        "_serve",
+                        "--mode",
+                        "dir",
+                        "--target",
+                        str(root),
+                        "--port",
+                        str(port),
+                        "--spa",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
             try:
-                self.assertTrue(preview.wait_for_tcp("127.0.0.1", port, timeout=5.0))
+                self.assertTrue(
+                    preview.wait_for_tcp("127.0.0.1", port, timeout=5.0, proc=proc),
+                    stderr_log.read_text(encoding="utf-8", errors="replace"),
+                )
 
                 # Existing static asset -> 200 with real content and no-store
                 with NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}/assets/app.js", timeout=3) as resp:
@@ -590,6 +633,7 @@ class PreviewScriptTests(unittest.TestCase):
                     with self.assertRaises(urllib.error.HTTPError) as ctx:
                         NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}{missing}", timeout=3)
                     self.assertEqual(ctx.exception.code, 404, missing)
+                    ctx.exception.close()
 
                 # Extensionless client-side SPA route -> 200 index.html with no-store (GET & HEAD)
                 with NO_PROXY_OPENER.open(
