@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { lstat, readlink, readdir, rename, rm } from 'node:fs/promises';
+import { cp, lstat, mkdir, readlink, readdir, rename, rm, symlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { applyInstructions, hostSkillRoots, instructionPlan } from './host-config.ts';
 import { formatPlan as formatAgyHookPlan, planAgyHooks } from './agy-hooks.ts';
@@ -18,6 +18,7 @@ import { MANAGED_PACKAGES_FILE } from './state-schema.ts';
 import { stateHome } from './state-homes.ts';
 import { saveKittoState } from './state-io.ts';
 import { applyDotfiles, describeDotfilesPlan, planDotfiles, type DotfilesPlan } from './dotfiles-sync.ts';
+import { applyExternalSkills, formatExternalSkillsPlan, planExternalSkills, type ExternalSkillsPlan } from './external-skills.ts';
 import { applyToolNode, describeToolNode, planToolNode } from './tool-node.ts';
 import type { InstructionPlan } from './host-config.ts';
 import type { AgyHooksPlan } from './agy-hooks.ts';
@@ -28,12 +29,20 @@ import type { McpOperation } from './codex-mcp.ts';
 import type { SourceRevision, State } from '../types/kitto.d.ts';
 import type { ToolNodePlan } from './tool-node.ts';
 
-type SkillAction = 'copy' | 'remove' | 'keep' | 'same' | 'linked';
+type SkillAction = 'copy' | 'remove' | 'keep' | 'same' | 'linked' | 'adopt' | 'conflict';
 
 type SkillPlanItem =
   | { name: string; target: string; action: 'remove'; source?: string; hash?: string }
   | { name: string; target: string; action: 'keep'; source?: string; hash?: string }
-  | { name: string; target: string; action: 'copy' | 'same' | 'linked'; source: string; hash: string };
+  | { name: string; target: string; action: 'copy' | 'same' | 'linked'; source: string; hash: string }
+  | { name: string; target: string; action: 'adopt'; source: string; hash: string; backupPath: string; reason: string }
+  | { name: string; target: string; action: 'conflict'; source: string; hash: string; reason: string };
+
+export interface ConfigurationPlanOptions {
+  adopt?: boolean;
+  allowConflicts?: boolean;
+  backupStamp?: string;
+}
 
 interface SkillRoot {
   name: string;
@@ -47,6 +56,7 @@ interface SkillGroup extends SkillRoot {
 
 export interface ConfigurationPlan {
   groups: SkillGroup[];
+  externalSkills: ExternalSkillsPlan;
   instructions: InstructionPlan[];
   mcp: McpOperation[] | undefined;
   agyMcp: AgyMcpPlan | undefined;
@@ -57,57 +67,107 @@ export interface ConfigurationPlan {
   dotfiles: DotfilesPlan | undefined;
 }
 
+async function backupSkillTarget(target: string, backupPath: string): Promise<void> {
+  await mkdir(dirname(backupPath), { recursive: true });
+  const stat = await lstat(target);
+  if (stat.isSymbolicLink()) {
+    await symlink(await readlink(target), backupPath);
+  } else {
+    await cp(target, backupPath, { recursive: true, verbatimSymlinks: true });
+  }
+}
+
 async function existingSkillAction(
   target: string,
   source: string,
   nextHash: string,
   previous: string | null | undefined,
   keepUnowned: boolean,
-): Promise<SkillAction> {
+  { adopt = false, nonFatalConflict = false }: { adopt?: boolean; nonFatalConflict?: boolean } = {},
+): Promise<{ action: SkillAction; reason?: string }> {
   const stat = await lstat(target);
   if (stat.isSymbolicLink()) {
-    if (sameLocation(resolve(dirname(target), await readlink(target)), source)) return 'linked';
-    if (keepUnowned) return 'keep';
-    throw new Error(`Skill conflict: ${target} links elsewhere. Preserved.`);
+    if (sameLocation(resolve(dirname(target), await readlink(target)), source)) return { action: 'linked' };
+    if (keepUnowned) return { action: 'keep' };
+    const reason = `Skill conflict: ${target} links elsewhere. Preserved.`;
+    if (adopt) return { action: 'adopt', reason };
+    if (nonFatalConflict) return { action: 'conflict', reason: `${reason} Re-run with --adopt to back up and replace.` };
+    throw new Error(reason);
   }
-  if (keepUnowned && !stat.isDirectory()) return 'keep';
+  if (keepUnowned && !stat.isDirectory()) return { action: 'keep' };
   const current = await treeHash(target).catch((error: NodeJS.ErrnoException): null => {
     if (keepUnowned && error.code === 'KITTO_UNSUPPORTED_SKILL_ENTRY') return null;
+    if ((adopt || nonFatalConflict) && error.code === 'KITTO_UNSUPPORTED_SKILL_ENTRY') return null;
     throw error;
   });
-  if (current === nextHash) return 'same';
-  if (current === previous) return 'copy';
-  if (keepUnowned) return 'keep';
-  throw new Error(`Skill conflict: ${target} differs from the source and last deployment. Preserved.`);
+  if (current === nextHash) return { action: 'same' };
+  if (current === previous) return { action: 'copy' };
+  if (keepUnowned) return { action: 'keep' };
+  const reason = `Skill conflict: ${target} differs from the source and last deployment. Preserved.`;
+  if (adopt) return { action: 'adopt', reason };
+  if (nonFatalConflict) return { action: 'conflict', reason: `${reason} Re-run with --adopt to back up and replace.` };
+  throw new Error(reason);
 }
 
-async function skillPlan(root: string, destination: string, state: State, group: string): Promise<SkillPlanItem[]> {
+async function skillPlan(
+  root: string,
+  destination: string,
+  state: State,
+  group: string,
+  { adopt = false, allowConflicts = false, backupStamp }: ConfigurationPlanOptions = {},
+): Promise<SkillPlanItem[]> {
   const plans: SkillPlanItem[] = [];
   const keepExisting = state.keepExistingSkills === true;
   const owned = list(state, 'skill', group, 'owned').map((entry) => entry.name);
   const kept = list(state, 'skill', group, 'kept').map((entry) => entry.name);
   const entries = (await present(root)) ? await readdir(root, { withFileTypes: true }) : [];
+  const stamp = backupStamp ?? new Date().toISOString().replace(/[:.]/g, '-');
   for (const entry of entries) {
     if (!entry.isDirectory() || !existsSync(join(root, entry.name, 'SKILL.md'))) continue;
     const source = join(root, entry.name),
       target = join(destination, entry.name);
     const nextHash = await treeHash(source);
     let action: SkillAction = 'copy';
+    let reason: string | undefined;
     if (await present(target)) {
-      const keepUnowned = keepExisting && get(state, 'skill', group, entry.name)?.status !== 'owned';
-      action =
-        keepUnowned && kept.includes(entry.name)
-          ? 'keep'
-          : await existingSkillAction(target, source, nextHash, recordedHash(state, 'skill', group, entry.name), keepUnowned);
+      const existingEntry = get(state, 'skill', group, entry.name);
+      const keepUnowned = keepExisting && existingEntry?.status !== 'owned';
+      const previous = recordedHash(state, 'skill', group, entry.name);
+      const isGraduatedUnowned = state.ready === true && existingEntry === undefined;
+      if (keepUnowned && kept.includes(entry.name)) {
+        action = 'keep';
+      } else {
+        const evaluated = await existingSkillAction(target, source, nextHash, previous, keepUnowned, {
+          adopt,
+          nonFatalConflict: allowConflicts || isGraduatedUnowned,
+        });
+        action = evaluated.action;
+        reason = evaluated.reason;
+      }
     }
-    plans.push({ name: entry.name, source, target, hash: nextHash, action });
+    if (action === 'adopt') {
+      const backupPath = join(kittoHome(), 'backups', 'skills', group, `${entry.name}-${stamp}`);
+      plans.push({ name: entry.name, source, target, hash: nextHash, action: 'adopt', backupPath, reason: reason ?? '' });
+    } else if (action === 'conflict') {
+      plans.push({ name: entry.name, source, target, hash: nextHash, action: 'conflict', reason: reason ?? '' });
+    } else if (action === 'keep') {
+      plans.push({ name: entry.name, source, target, hash: nextHash, action: 'keep' });
+    } else if (action !== 'remove') {
+      plans.push({ name: entry.name, source, target, hash: nextHash, action });
+    }
   }
   for (const name of owned) {
     if (plans.some((plan) => plan.name === name)) continue;
     const target = join(destination, name);
     if (await present(target)) {
-      if ((await lstat(target)).isSymbolicLink() || (await treeHash(target)) !== recordedHash(state, 'skill', group, name))
-        throw new Error(`Removed skill has local changes: ${target}. Preserved.`);
+      if ((await lstat(target)).isSymbolicLink() || (await treeHash(target)) !== recordedHash(state, 'skill', group, name)) {
+        const reason = `Removed skill has local changes: ${target}. Preserved.`;
+        if (allowConflicts) {
+          plans.push({ name, target, source: target, hash: '', action: 'conflict', reason });
+          continue;
+        }
+        throw new Error(reason);
+      }
       plans.push({ name, target, action: 'remove' });
     }
   }
@@ -127,9 +187,11 @@ export interface RenderConfigurationOptions {
 
 export interface DeployOptions {
   verbose?: boolean;
+  adopt?: boolean;
 }
 
-export async function configurationPlan(state: State): Promise<ConfigurationPlan> {
+export async function configurationPlan(state: State, options: ConfigurationPlanOptions = {}): Promise<ConfigurationPlan> {
+  const backupStamp = options.backupStamp ?? new Date().toISOString().replace(/[:.]/g, '-');
   const roots: SkillRoot[] = [
     { name: 'shared', source: join(state.source, 'skills'), target: join(stateHome(state, 'agentsHome'), 'skills') },
     ...(state.agents.includes(HOST_SPECS.claude.name)
@@ -146,9 +208,9 @@ export async function configurationPlan(state: State): Promise<ConfigurationPlan
   const groups: SkillGroup[] = [];
   const plannedTargets = new Map<string, string>();
   for (const root of roots) {
-    const plans = await skillPlan(root.source, root.target, state, root.name);
+    const plans = await skillPlan(root.source, root.target, state, root.name, { ...options, backupStamp });
     for (const plan of plans) {
-      if (plan.action !== 'keep') {
+      if (plan.action !== 'keep' && plan.action !== 'conflict') {
         for (const [existingTarget, existingGroup] of plannedTargets) {
           if (sameLocation(existingTarget, plan.target)) {
             throw new Error(`Skill target conflict between ${existingGroup} and ${root.name}: ${plan.target}`);
@@ -159,6 +221,7 @@ export async function configurationPlan(state: State): Promise<ConfigurationPlan
     }
     groups.push({ ...root, plans });
   }
+  const externalSkills = await planExternalSkills(state, { adopt: options.adopt, backupStamp });
   const instructions = await instructionPlan(state);
   const silent = () => {};
   const mcp = state.agents.includes(HOST_SPECS.codex.name) ? await planCodexMcp(state, { log: silent }) : undefined;
@@ -172,7 +235,7 @@ export async function configurationPlan(state: State): Promise<ConfigurationPlan
     ? await planClaudeHooks(state, { runtime: join(kittoHome(), 'runtime'), nodePath: toolNode.toolNode.path, log: silent })
     : undefined;
   const dotfiles = state.dotfiles === true ? await planDotfiles(state) : undefined;
-  return { groups, instructions, mcp, agyMcp, agyHooks, claudeMcp, claudeHooks, toolNode, dotfiles };
+  return { groups, externalSkills, instructions, mcp, agyMcp, agyHooks, claudeMcp, claudeHooks, toolNode, dotfiles };
 }
 
 export function renderConfigurationPlan(
@@ -186,9 +249,16 @@ export function renderConfigurationPlan(
         unchanged.skills++;
         continue;
       }
-      log(`skill ${item.action}: ${item.name} (${group.name})`);
+      if (item.action === 'adopt') {
+        log(`skill adopt: ${item.name} (${group.name}) (backup -> ${item.backupPath})`);
+      } else if (item.action === 'conflict') {
+        warn(`skill conflict: ${item.name} (${group.name}) — ${item.reason}`);
+      } else {
+        log(`skill ${item.action}: ${item.name} (${group.name})`);
+      }
     }
   }
+  unchanged.skills += formatExternalSkillsPlan(plan.externalSkills, { verbose, log, warn });
   for (const item of plan.instructions) {
     const isSame = item.before === item.after;
     if (!verbose && isSame) {
@@ -245,11 +315,11 @@ export async function deploy(
   state: State,
   apply: boolean,
   plan: ConfigurationPlan | undefined = undefined,
-  { verbose = false }: DeployOptions = {},
+  { verbose = false, adopt = false }: DeployOptions = {},
 ): Promise<void> {
-  const resolved = plan ?? (await configurationPlan(state));
+  const resolved = plan ?? (await configurationPlan(state, { adopt }));
   renderConfigurationPlan(resolved, { verbose });
-  const { groups, instructions, agyHooks, claudeMcp, claudeHooks, toolNode, dotfiles } = resolved;
+  const { groups, externalSkills, instructions, agyHooks, claudeMcp, claudeHooks, toolNode, dotfiles } = resolved;
   const deployment = apply ? sourceRevision(state.source) : undefined;
   const { sync, postSkills } = planDeploy(state, {
     deps: { pi: { verbose }, agy: { hooksPlan: agyHooks }, claude: { mcpPlan: claudeMcp, hooksPlan: claudeHooks } },
@@ -271,17 +341,24 @@ export async function deploy(
     const owned: Record<string, string> = {};
     const kept: string[] = [];
     for (const plan of plans) {
-      if (plan.action === 'copy') await replaceDirectory(plan.source, plan.target);
-      else if (plan.action === 'remove') {
+      if (plan.action === 'adopt') {
+        await backupSkillTarget(plan.target, plan.backupPath);
+        await replaceDirectory(plan.source, plan.target);
+      } else if (plan.action === 'copy') {
+        await replaceDirectory(plan.source, plan.target);
+      } else if (plan.action === 'remove') {
         const trash = `${plan.target}.kitto-remove-${process.pid}`;
         await rename(plan.target, trash);
         await rm(trash, { recursive: true, force: true });
+      } else if (plan.action === 'conflict') {
+        continue;
       }
       if (plan.action === 'keep') kept.push(plan.name);
       else if (plan.action !== 'remove') owned[plan.name] = plan.hash;
     }
     replaceScope(state, 'skill', name, { owned, kept });
   }
+  await applyExternalSkills(state, externalSkills, { adopt });
   await saveKittoState(kittoHome(), state);
   for (const action of postSkills) await action.apply();
   if (!state.ready) {

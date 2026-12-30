@@ -72,12 +72,14 @@ test('top-level commands including setup and maintain subcommands accept --help'
   }
 });
 
-test('kitto maintain update accepts --include-private and --no-include-private flags', (t) => {
+test('kitto maintain update accepts --include-private, --no-include-private, --adopt, and --with-vault flags', (t) => {
   const home = mkdtempSync(join(tmpdir(), 'kitto-cli-maintain-update-'));
   t.onTestFinished(() => rmSync(home, { recursive: true, force: true }));
-  const result = runCli(['maintain', 'update', '--no-include-private'], { KITTO_HOME: home });
-  assert.equal(result.status, 1);
-  assert.doesNotMatch(result.stderr, /Unsupported maintenance operation or flag/u);
+  for (const flag of ['--no-include-private', '--adopt', '--with-vault']) {
+    const result = runCli(['maintain', 'update', flag], { KITTO_HOME: home });
+    assert.equal(result.status, 1);
+    assert.doesNotMatch(result.stderr, /Unsupported maintenance operation or flag|Unknown update option/u, flag);
+  }
 });
 
 test('kitto route resolve warns on stderr when local routing overrides are invalid', (t) => {

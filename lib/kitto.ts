@@ -38,7 +38,7 @@ import { availableHost, checkSelectedHosts, installMissingHosts } from './hosts/
 import type { HostAction } from './hosts/action.ts';
 import type { HostName, RuntimeRecord, State } from '../types/kitto.d.ts';
 import { stateHome } from './state-homes.ts';
-import { formatMemoryVaultSummary, summarizeMemoryVault } from './memory-sync.ts';
+import { applyMemorySync, formatMemorySyncPlan, formatMemoryVaultSummary, planMemorySync, summarizeMemoryVault } from './memory-sync.ts';
 
 export interface KittoOptions {
   'dry-run'?: boolean;
@@ -48,6 +48,7 @@ export interface KittoOptions {
   'no-include-private'?: boolean;
   dotfiles?: boolean;
   'no-dotfiles'?: boolean;
+  adopt?: boolean;
   agents?: HostName[];
   source?: string;
   ref?: string;
@@ -82,9 +83,16 @@ export function parseOptions(args: string[]): KittoOptions {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (
-      ['--dry-run', '--install-agents', '--recover', '--include-private', '--no-include-private', '--dotfiles', '--no-dotfiles'].includes(
-        arg,
-      )
+      [
+        '--dry-run',
+        '--install-agents',
+        '--recover',
+        '--include-private',
+        '--no-include-private',
+        '--dotfiles',
+        '--no-dotfiles',
+        '--adopt',
+      ].includes(arg)
     )
       options[arg.slice(2)] = true;
     else if (
@@ -550,6 +558,8 @@ export async function update(args: string[] = []): Promise<void> {
     '--rebuild',
     '--skip-pull',
     '--verbose',
+    '--adopt',
+    '--with-vault',
   ];
   const unknown = args.filter((flag: string) => !allowedFlags.includes(flag));
   if (unknown.length) throw new Error(`Unknown update option: ${unknown[0]}. Read the Kitto skill.`);
@@ -557,6 +567,8 @@ export async function update(args: string[] = []): Promise<void> {
   const forceRebuild = args.includes('--rebuild');
   const skipPull = args.includes('--skip-pull');
   const verbose = args.includes('--verbose');
+  const adopt = args.includes('--adopt');
+  const withVault = args.includes('--with-vault');
   const isHandoff = process.env[SELF_UPDATE_HANDOFF_ENV] === '1';
   const includePrivate = args.includes('--include-private') ? true : args.includes('--no-include-private') ? false : undefined;
   const dotfiles = args.includes('--dotfiles') ? true : args.includes('--no-dotfiles') ? false : undefined;
@@ -587,11 +599,20 @@ export async function update(args: string[] = []): Promise<void> {
       let sourcePlan: SourceRuntimePlan | undefined;
       if (await present(state.source)) {
         await syncSourceLocation(state, false);
-        const plan = await configurationPlan(state);
-        await deploy(state, false, plan, { verbose });
+        const plan = await configurationPlan(state, { adopt });
+        await deploy(state, false, plan, { verbose, adopt });
         sourcePlan = await planSourceRuntimeBuild(state, { forceRebuild });
       }
       await refreshRuntime(state, false, sourcePlan, sourceResult.remoteAhead);
+      if (withVault) {
+        const vaultSummary = await summarizeMemoryVault({ home });
+        if (vaultSummary?.initialized) {
+          const vaultPlan = await planMemorySync({ home });
+          for (const line of formatMemorySyncPlan(vaultPlan, false)) console.log(`vault: ${line}`);
+        } else {
+          console.log(`vault: not initialized (${vaultSummary?.dir ?? join(home, 'vault')}); skipping.`);
+        }
+      }
       console.log(
         'Preview only: restore the checkout if missing, fetch and fast-forward the source branch, refresh the Kitto runtime copy, then deploy configuration, skills and MCP. No writes.',
       );
@@ -608,10 +629,10 @@ export async function update(args: string[] = []): Promise<void> {
       return;
     }
     await syncSourceLocation(state, true);
-    const plan = await configurationPlan(state);
+    const plan = await configurationPlan(state, { adopt });
     const pending = await refreshRuntime(state, true, sourcePlan);
     try {
-      await deploy(state, true, plan, { verbose });
+      await deploy(state, true, plan, { verbose, adopt });
     } catch (error) {
       if (pending)
         console.error(
@@ -635,6 +656,8 @@ export async function update(args: string[] = []): Promise<void> {
     if (dotfiles === true) forwardArgs.push('--dotfiles');
     else if (dotfiles === false) forwardArgs.push('--no-dotfiles');
     if (verbose) forwardArgs.push('--verbose');
+    if (adopt) forwardArgs.push('--adopt');
+    if (withVault) forwardArgs.push('--with-vault');
     const result = spawnSync(nodeBin, [handoffEntry, ...forwardArgs], {
       stdio: 'inherit',
       env: { ...process.env, [SELF_UPDATE_HANDOFF_ENV]: '1' },
@@ -642,6 +665,21 @@ export async function update(args: string[] = []): Promise<void> {
     if (result.error) throw result.error;
     if ((result.status ?? 1) !== 0) {
       throw new Error(`Self-update handoff failed with exit code ${result.status ?? 1}.`);
+    }
+    return;
+  }
+  if (apply && withVault) {
+    const vaultSummary = await summarizeMemoryVault({ home });
+    if (!vaultSummary?.initialized) {
+      console.log(`vault: not initialized (${vaultSummary?.dir ?? join(home, 'vault')}); skipping.`);
+    } else {
+      const vaultPlan = await planMemorySync({ home });
+      const vaultRes = await applyMemorySync(vaultPlan);
+      for (const line of formatMemorySyncPlan(vaultPlan, true)) console.log(`vault: ${line}`);
+      if (vaultRes.mergedJsonlFiles.length) console.log(`vault: merged JSONL: ${vaultRes.mergedJsonlFiles.join(', ')}`);
+      if (vaultRes.conflicts.length) console.log(`vault: conflict files preserved: ${vaultRes.conflicts.join(', ')}`);
+      if (vaultRes.pushed) console.log(`vault: pushed ${vaultPlan.branch}.`);
+      else if (vaultRes.commit) console.log(`vault: at ${vaultRes.commit.slice(0, 7)}.`);
     }
   }
 }
@@ -820,7 +858,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     if (switchTag) console.log(`Would switch the Kitto checkout to tag ${options.ref} and deploy it.`);
     else if (local || resume) {
       await validateSource(state);
-      await deploy(state, false);
+      await deploy(state, false, undefined, { adopt: options.adopt === true });
     }
     console.log(
       isDesktopProfile(dshProfile)
@@ -848,7 +886,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     }
     await validateSource(state);
     const sourcePlan = await planSourceRuntimeBuild(state);
-    const plan = await configurationPlan(state);
+    const plan = await configurationPlan(state, { adopt: options.adopt === true });
     await installRuntime(home, old, stateHome(state, 'agentsHome'));
     if (sourcePlan.isKittoSource) {
       state.runtimeCommit = sourceRevision(state.source).commit;
@@ -859,7 +897,7 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
       if (sourcePlan.lockHash) state.sourceLockHash = sourcePlan.lockHash;
     }
     await saveKittoState(home, state);
-    await deploy(state, true, plan);
+    await deploy(state, true, plan, { adopt: options.adopt === true });
   });
   console.log(
     isDesktopProfile(dshProfile)
@@ -875,7 +913,7 @@ export async function maintain(args: string[]): Promise<void> {
   const allowed: Record<string, string[]> = {
     status: [],
     versions: ['--online', '--json'],
-    sync: ['--apply', '--dotfiles', '--no-dotfiles', '--verbose'],
+    sync: ['--apply', '--dotfiles', '--no-dotfiles', '--verbose', '--adopt'],
     update: [
       '--check',
       '--apply',
@@ -886,6 +924,8 @@ export async function maintain(args: string[]): Promise<void> {
       '--rebuild',
       '--skip-pull',
       '--verbose',
+      '--adopt',
+      '--with-vault',
     ],
     export: ['--apply'],
     deps: ['--apply'],
@@ -958,7 +998,7 @@ export async function maintain(args: string[]): Promise<void> {
       console.log(
         `path node: v${pathNode} (below the Node ${engineFloor()} floor; kitto-node and the kitto entry use the recorded tool Node)`,
       );
-    renderConfigurationPlan(await configurationPlan(state), { verbose: true });
+    renderConfigurationPlan(await configurationPlan(state, { allowConflicts: true }), { verbose: true });
     for (const tool of await dependencyPlan(state))
       console.log(`dependency ${tool.available ? 'available' : 'missing'}: ${tool.name} (${tool.reason})`);
     await reportCodeGraphIndexes(state);
@@ -979,7 +1019,7 @@ export async function maintain(args: string[]): Promise<void> {
           throw new Error('Choose either --dotfiles or --no-dotfiles for sync.');
         if (flags.includes('--dotfiles')) state.dotfiles = true;
         else if (flags.includes('--no-dotfiles')) state.dotfiles = false;
-        await deploy(state, apply, undefined, { verbose: flags.includes('--verbose') });
+        await deploy(state, apply, undefined, { verbose: flags.includes('--verbose'), adopt: flags.includes('--adopt') });
       }
     };
     if (apply) await locked(home, migrateThen(work));

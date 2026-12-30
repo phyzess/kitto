@@ -7,12 +7,14 @@
     "codegraph": {
       "command": "codegraph",
       "args": ["serve", "--mcp"],
+      "requireExecutable": true,
       "directTools": true,
       "lifecycle": "lazy"
     },
     "serena": {
       "command": "serena",
       "args": ["start-mcp-server", "--context=agent", "--project-from-cwd"],
+      "requireExecutable": true,
       "hostOverrides": {
         "claude": {
           "args": ["start-mcp-server", "--context=claude-code", "--project-from-cwd"]
@@ -27,6 +29,7 @@
     "dap-debug": {
       "command": "dap-mcp-server",
       "args": [],
+      "requireExecutable": true,
       "lifecycle": "lazy"
     },
     "ast-grep": {

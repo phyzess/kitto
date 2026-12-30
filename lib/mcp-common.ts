@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { npmSpec } from './dependencies.ts';
+import { executable, npmSpec } from './dependencies.ts';
 import { literalSecretsIn, unresolvedPlaceholdersIn } from './mcp-credentials.ts';
 import { platformOverlay } from './platform.ts';
 import type { HostName } from '../types/kitto.d.ts';
@@ -90,7 +90,14 @@ export async function loadMergedPiMcpServers(
     requireBase = false,
     missingBaseMessage,
     host,
-  }: { includePrivate?: boolean; requireBase?: boolean; missingBaseMessage?: string; host?: HostName } = {},
+    hasExecutable = (name: string) => Boolean(executable(name)),
+  }: {
+    includePrivate?: boolean;
+    requireBase?: boolean;
+    missingBaseMessage?: string;
+    host?: HostName;
+    hasExecutable?: (name: string) => boolean;
+  } = {},
 ): Promise<Map<string, ConfigObject>> {
   const basePath = join(source, 'config/pi/mcp.json');
   const base = await optionalJson(basePath);
@@ -120,10 +127,23 @@ export async function loadMergedPiMcpServers(
     }
   }
   for (const [name, entry] of merged) {
-    if (!hasOwn(entry, 'hostOverrides')) continue;
-    const { hostOverrides, ...rest } = entry;
-    const override = host && isObject(hostOverrides) && isObject(hostOverrides[host]) ? hostOverrides[host] : null;
-    merged.set(name, override ? deepMerge(rest, override) : rest);
+    let resolved = entry;
+    if (hasOwn(resolved, 'hostOverrides')) {
+      const { hostOverrides, ...rest } = resolved;
+      const override = host && isObject(hostOverrides) && isObject(hostOverrides[host]) ? hostOverrides[host] : null;
+      resolved = override ? deepMerge(rest, override) : rest;
+    }
+    if (hasOwn(resolved, 'requireExecutable')) {
+      const { requireExecutable, ...rest } = resolved;
+      const binName =
+        typeof requireExecutable === 'string' && requireExecutable.trim()
+          ? requireExecutable.trim()
+          : requireExecutable === true && typeof rest.command === 'string'
+            ? rest.command
+            : null;
+      resolved = binName && rest.enabled !== false && !hasExecutable(binName) ? { ...rest, enabled: false } : rest;
+    }
+    merged.set(name, resolved);
   }
   return merged;
 }

@@ -6,14 +6,14 @@ import { kittoVersion } from '../lib/kitto-home.ts';
 const help = `Kitto — portable personal agent configuration
 
   kitto --version             Print the Kitto version
-  kitto setup [--agents pi,codex,dsh,agy] [--source PATH_OR_GIT_URL] [--ref BRANCH_OR_TAG]
-              [--dsh-profile PROFILE] [--install-agents] [--dry-run]
+  kitto setup [--agents pi,codex,dsh,agy,claude] [--source PATH_OR_GIT_URL] [--ref BRANCH_OR_TAG]
+              [--dsh-profile PROFILE] [--install-agents] [--dry-run] [--adopt]
               [--include-private|--no-include-private]
               [--dotfiles|--no-dotfiles]
               [--routing-boundary personal|company|custom|skip] [--routing-routes PROVIDER/MODEL,...]
   kitto route probe [--allow-network] [--pools UPSTREAM[:POOL],...] [--no-cache] [--json]
                                Collect zero-inference pool health and UTC pricing window evidence
-  kitto route resolve --input FILE | --role ROLE --tier T0|T1|T2 --host pi|codex|dsh|agy [--exclude-family FAMILY]
+  kitto route resolve --input FILE | --role ROLE --tier T0|T1|T2 --host pi|codex|dsh|agy|claude [--exclude-family FAMILY]
                                Resolve routes from probe evidence and local policy
   kitto route report-failure --pool POOL --upstream UPSTREAM [--model MODEL] --kind quota|rate_limit|outage|auth
                                Record a pool or model failure in the local health ledger
@@ -21,14 +21,14 @@ const help = `Kitto — portable personal agent configuration
                                Clear a recorded failure hold from the local health ledger
   kitto setup --break-lock            Continue after a provably abandoned lock (setup/update)
   kitto setup --recover [--dry-run]   Restore the last working Kitto code
-  kitto update [--check|--apply] [--rebuild] [--verbose] [--include-private|--no-include-private] [--dotfiles|--no-dotfiles]
+  kitto update [--check|--apply] [--rebuild] [--verbose] [--adopt] [--with-vault] [--include-private|--no-include-private] [--dotfiles|--no-dotfiles]
                                       Preview (the default; --check makes it explicit) or apply:
                                       fetch and fast-forward the source branch, rebuild and refresh
                                       the installed runtime copy when Kitto source code changed,
-                                      then deploy configuration, skills and MCP
-  kitto status                        Show deployed state, kitto-node launcher health and CodeGraph indexes
-  kitto sync [--apply] [--verbose] [--dotfiles|--no-dotfiles]
-                                      Preview or apply local configuration, skills, MCP, and optional dotfiles deployment
+                                      then deploy configuration, skills and MCP (and optionally sync the memory vault)
+  kitto status                        Show deployed state, kitto-node launcher health, memory vault staleness, external skills, and CodeGraph indexes
+  kitto sync [--apply] [--verbose] [--adopt] [--dotfiles|--no-dotfiles]
+                                      Preview or apply local configuration, skills, external skills, MCP, and optional dotfiles deployment
   kitto deps [--apply]                Check or install missing skill and MCP executables
   kitto versions [--online] [--json]  Inspect local (or online with --online) tool versions (JSON)
   kitto export [--apply]              Preview or export Pi configuration back to the source repository

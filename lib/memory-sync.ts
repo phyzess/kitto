@@ -37,6 +37,7 @@ export interface MemoryStatusOptions extends MemoryOptions {
   dir?: string;
   vault?: string;
   checkRemote?: boolean;
+  now?: number;
 }
 
 export interface MemoryResolveOptions extends MemoryOptions {
@@ -142,6 +143,9 @@ export interface MemoryStatus {
     conflicts: string[];
     ahead: number | null;
     behind: number | null;
+    lastCommitAt: string | null;
+    staleHours: number | null;
+    stale: boolean;
   };
   projectKey: string | null;
 }
@@ -154,8 +158,13 @@ export interface MemoryVaultSummary {
   ahead: number | null;
   behind: number | null;
   conflicts: number;
+  lastCommitAt: string | null;
+  staleHours: number | null;
+  stale: boolean;
   separationError?: string;
 }
+
+const VAULT_STALE_HOURS = 24;
 
 const DEFAULT_BRANCH = 'main';
 const CONFLICT_RE = /\.conflict-[^/]+$/;
@@ -893,11 +902,22 @@ function readProjectGitRemote(dir: string, env: NodeJS.ProcessEnv): string | nul
   return null;
 }
 
+const EPHEMERAL_WORKTREE_SEGMENT_RE = /^(?:swarm|kitto-(?:worktree|swarm))-[A-Za-z0-9._-]+$/u;
+
 export function resolveProjectKey(dir: string, env: NodeJS.ProcessEnv = process.env): string {
   const resolvedDir = resolve(dir);
   const baseDir = canonicalLocation(resolvedDir);
   const rawCommonDir = runProjectGit(baseDir, ['rev-parse', '--git-common-dir'], env);
   if (rawCommonDir === null || rawCommonDir.length === 0) {
+    if (
+      baseDir
+        .split('\\')
+        .join('/')
+        .split('/')
+        .some((segment) => EPHEMERAL_WORKTREE_SEGMENT_RE.test(segment))
+    ) {
+      return '_unscoped';
+    }
     const base = sanitizeProjectSlug(basename(baseDir), 'dir');
     const hash = sha256Hex(baseDir).slice(0, 12);
     return `dir-${base}-${hash}`;
@@ -939,12 +959,28 @@ export async function memoryStatus(options: MemoryStatusOptions = {}): Promise<M
   let conflicts: string[] = [];
   let ahead: number | null = null;
   let behind: number | null = null;
+  let lastCommitAt: string | null = null;
+  let staleHours: number | null = null;
+  let stale = false;
   if (initialized) {
     repo = runGit(vaultDir, ['remote', 'get-url', 'origin'], env).stdout || null;
     branch = runGit(vaultDir, ['symbolic-ref', '--short', 'HEAD'], env).stdout || null;
     head = runGit(vaultDir, ['rev-parse', 'HEAD'], env).stdout || null;
     dirty = pendingVaultFiles(vaultDir, env).length > 0;
     conflicts = await listVaultConflicts(vaultDir);
+    if (head) {
+      const commitDate = runGit(vaultDir, ['log', '-1', '--format=%cI', 'HEAD'], env).stdout || null;
+      if (commitDate) {
+        lastCommitAt = commitDate;
+        const commitMs = Date.parse(commitDate);
+        const nowMs = options.now ?? Date.now();
+        if (Number.isFinite(commitMs)) {
+          const hours = Math.max(0, (nowMs - commitMs) / 3_600_000);
+          staleHours = Math.round(hours * 10) / 10;
+          stale = staleHours > VAULT_STALE_HOURS;
+        }
+      }
+    }
     if (options.checkRemote && repo && branch) runGit(vaultDir, ['fetch', 'origin', branch], env);
     if (repo && branch && head) {
       const counts = runGit(vaultDir, ['rev-list', '--left-right', '--count', `HEAD...refs/remotes/origin/${branch}`], env);
@@ -965,7 +1001,7 @@ export async function memoryStatus(options: MemoryStatusOptions = {}): Promise<M
     exists,
     initialized,
     separationError,
-    git: { repo: repo ? redactUrl(repo) : null, branch, head, dirty, conflicts, ahead, behind },
+    git: { repo: repo ? redactUrl(repo) : null, branch, head, dirty, conflicts, ahead, behind, lastCommitAt, staleHours, stale },
     projectKey,
   };
 }
@@ -981,6 +1017,9 @@ export async function summarizeMemoryVault(options: MemoryStatusOptions = {}): P
       ahead: status.git.ahead,
       behind: status.git.behind,
       conflicts: status.git.conflicts.length,
+      lastCommitAt: status.git.lastCommitAt,
+      staleHours: status.git.staleHours,
+      stale: status.git.stale,
       ...(status.separationError ? { separationError: status.separationError } : {}),
     };
   } catch {
@@ -994,7 +1033,11 @@ export function formatMemoryVaultSummary(summary: MemoryVaultSummary): string {
   }
   const syncPart =
     summary.ahead !== null && summary.behind !== null ? `ahead ${summary.ahead}/behind ${summary.behind}` : 'ahead/behind n/a';
-  const base = `memory vault: initialized (${summary.dir}; ${summary.dirty ? 'dirty' : 'clean'}, ${syncPart}, conflicts ${summary.conflicts})`;
+  const stalePart =
+    summary.stale && summary.staleHours !== null
+      ? `; WARN: stale (${Math.floor(summary.staleHours)}h > ${VAULT_STALE_HOURS}h — run kitto memory sync --apply)`
+      : '';
+  const base = `memory vault: initialized (${summary.dir}; ${summary.dirty ? 'dirty' : 'clean'}, ${syncPart}, conflicts ${summary.conflicts})${stalePart}`;
   return summary.separationError ? `${base}; separation error: ${summary.separationError}` : base;
 }
 
@@ -1027,6 +1070,11 @@ export function formatMemoryStatus(status: MemoryStatus): string {
     `Conflicts: ${status.git.conflicts.length}`,
   ];
   if (status.git.repo) lines.push(`Remote: ${status.git.repo}`);
+  if (status.git.lastCommitAt) {
+    lines.push(
+      `LastCommit: ${status.git.lastCommitAt}${status.git.stale && status.git.staleHours !== null ? ` (WARN: stale ${Math.floor(status.git.staleHours)}h > ${VAULT_STALE_HOURS}h)` : ''}`,
+    );
+  }
   if (status.separationError) lines.push(`Separation error: ${status.separationError}`);
   return lines.join('\n');
 }

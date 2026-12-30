@@ -103,8 +103,10 @@ test('shared rules compose across all hosts, redeploy edits, export Pi addendum,
     mkdirSync(join(f.source, 'config', host), { recursive: true });
     writeFileSync(join(f.source, 'config', host, 'AGENTS.md'), text);
   }
+  mkdirSync(requireEnv(f.env, 'PI_CODING_AGENT_DIR'), { recursive: true });
   mkdirSync(requireEnv(f.env, 'CODEX_HOME'), { recursive: true });
   mkdirSync(requireEnv(f.env, 'DSH_HOME'), { recursive: true });
+  writeFileSync(join(requireEnv(f.env, 'PI_CODING_AGENT_DIR'), 'AGENTS.md'), 'Local Pi note\n');
   writeFileSync(join(requireEnv(f.env, 'CODEX_HOME'), 'AGENTS.md'), 'Local Codex note\n');
   writeFileSync(join(requireEnv(f.env, 'DSH_HOME'), 'AGENTS.md'), 'Local DSH note\n');
 
@@ -121,7 +123,7 @@ test('shared rules compose across all hosts, redeploy edits, export Pi addendum,
     assert.equal(text.split('<!-- kitto:host-addendum -->').length - 1, 1);
     assert.equal(text.split(addenda[host as keyof typeof addenda]).length - 1, 1);
   }
-  assert.doesNotMatch(readFileSync(files.pi, 'utf8'), /kitto:begin|kitto:end/);
+  assert.match(readFileSync(files.pi, 'utf8'), /^Local Pi note\n[\s\S]*<!-- kitto:begin -->[\s\S]*<!-- kitto:end -->/);
   assert.match(readFileSync(files.codex, 'utf8'), /^Local Codex note\n[\s\S]*<!-- kitto:begin -->[\s\S]*<!-- kitto:end -->/);
   assert.match(readFileSync(files.dsh, 'utf8'), /^Local DSH note\n[\s\S]*<!-- kitto:begin -->[\s\S]*<!-- kitto:end -->/);
 
@@ -129,10 +131,13 @@ test('shared rules compose across all hosts, redeploy edits, export Pi addendum,
   writeFileSync(commonPath, readFileSync(commonPath, 'utf8').replace('shared-marker', 'shared-marker-v2'));
   good(f.maintain('sync', '--apply'));
   for (const file of Object.values(files)) assert.match(readFileSync(file, 'utf8'), /shared-marker-v2/);
+  assert.match(readFileSync(files.pi, 'utf8'), /^Local Pi note\n/);
 
-  writeFileSync(files.pi, readFileSync(files.pi, 'utf8').replace('Pi addendum only', 'Pi addendum edited'));
+  writeFileSync(files.pi, `${readFileSync(files.pi, 'utf8').replace('Pi addendum only', 'Pi addendum edited')}\nTrailing user rule\n`);
   good(f.maintain('export', '--apply'));
   assert.equal(readFileSync(join(f.source, 'config/pi/AGENTS.md'), 'utf8'), 'Pi addendum edited\n');
+  good(f.maintain('sync', '--apply'));
+  assert.match(readFileSync(files.pi, 'utf8'), /^Local Pi note\n[\s\S]*<!-- kitto:end -->\n\nTrailing user rule\n$/);
   writeFileSync(files.pi, '# legacy full AGENTS\n');
   assert.match(f.maintain('export', '--apply').stderr, /host-specific section/);
 
@@ -304,4 +309,63 @@ test('skill conflicts, keepExistingSkills, owned sync/removal, foreign symlinks,
   delete f5.env.FAIL_HOST;
   good(f5.cli('setup'));
   assert.equal(readJson(join(requireEnv(f5.env, 'KITTO_HOME'), 'state.json')).ready, true);
+});
+
+test('graduated unowned skill conflict is non-fatal on ready installs and --adopt backs up before replacing', (t) => {
+  const f = fixture(t);
+  good(f.cli('setup', '--agents', 'pi,codex', '--source', f.source));
+
+  // Simulate a pre-existing local unmanaged skill graduating into Kitto source
+  const agentsSkills = join(requireEnv(f.env, 'PI_AGENTS_DIR'), 'skills');
+  const localGraduated = join(agentsSkills, 'graduated');
+  mkdirSync(localGraduated, { recursive: true });
+  writeFileSync(join(localGraduated, 'SKILL.md'), 'local unmanaged graduated skill\n');
+
+  const bundledGraduated = join(f.source, 'skills/graduated');
+  mkdirSync(bundledGraduated, { recursive: true });
+  writeFileSync(join(bundledGraduated, 'SKILL.md'), 'kitto bundled graduated skill\n');
+
+  const commonPath = join(f.source, 'config/instructions/common.md');
+  writeFileSync(commonPath, `${readFileSync(commonPath, 'utf8')}\n- unblocked-instruction-update\n`);
+
+  // kitto status must not crash on skill conflict
+  const st = f.maintain('status');
+  good(st);
+  assert.match(`${st.stdout}\n${st.stderr}`, /skill conflict: graduated \(shared\)/);
+
+  // kitto sync --apply must NOT deadlock instructions/other skills; preserves conflicting local skill
+  const syncRes = f.maintain('sync', '--apply');
+  good(syncRes);
+  assert.match(`${syncRes.stdout}\n${syncRes.stderr}`, /skill conflict: graduated \(shared\)/);
+  assert.equal(readFileSync(join(localGraduated, 'SKILL.md'), 'utf8'), 'local unmanaged graduated skill\n');
+  assert.match(readFileSync(join(requireEnv(f.env, 'PI_CODING_AGENT_DIR'), 'AGENTS.md'), 'utf8'), /unblocked-instruction-update/);
+  assert.match(readFileSync(join(requireEnv(f.env, 'CODEX_HOME'), 'AGENTS.md'), 'utf8'), /unblocked-instruction-update/);
+
+  // Preview with --adopt does not mutate disk
+  const preview = f.maintain('sync', '--adopt');
+  good(preview);
+  assert.match(preview.stdout, /skill adopt: graduated \(shared\) \(backup -> /);
+  assert.equal(readFileSync(join(localGraduated, 'SKILL.md'), 'utf8'), 'local unmanaged graduated skill\n');
+
+  // Apply with --adopt backs up local skill to KITTO_HOME/backups/skills/shared/graduated-* and deploys bundled copy
+  good(f.maintain('sync', '--apply', '--adopt'));
+  assert.equal(readFileSync(join(localGraduated, 'SKILL.md'), 'utf8'), 'kitto bundled graduated skill\n');
+  const backupRoot = join(requireEnv(f.env, 'KITTO_HOME'), 'backups/skills/shared');
+  const backups = readdirSync(backupRoot).filter((name) => name.startsWith('graduated-'));
+  assert.equal(backups.length, 1);
+  assert.equal(readFileSync(join(backupRoot, backups[0], 'SKILL.md'), 'utf8'), 'local unmanaged graduated skill\n');
+  assert.ok(skillNames(readJson(join(requireEnv(f.env, 'KITTO_HOME'), 'state.json')), 'shared', 'owned').includes('graduated'));
+
+  // Legacy un-bracketed Pi AGENTS.md upgrades cleanly to managed block without duplication
+  const fLegacy = fixture(t);
+  const piDir = requireEnv(fLegacy.env, 'PI_CODING_AGENT_DIR');
+  mkdirSync(piDir, { recursive: true });
+  const legacyCommon = readFileSync(join(fLegacy.source, 'config/instructions/common.md'), 'utf8').trim();
+  writeFileSync(join(piDir, 'AGENTS.md'), `${legacyCommon}\n\n<!-- kitto:host-addendum -->\n\nLegacy Pi addendum\n`);
+  good(fLegacy.cli('setup', '--agents', 'pi', '--source', fLegacy.source));
+  const upgraded = readFileSync(join(piDir, 'AGENTS.md'), 'utf8');
+  assert.equal(upgraded.split('<!-- kitto:begin -->').length - 1, 1);
+  assert.equal(upgraded.split('<!-- kitto:end -->').length - 1, 1);
+  assert.equal(upgraded.split('<!-- kitto:host-addendum -->').length - 1, 1);
+  assert.equal(upgraded.split(legacyCommon).length - 1, 1);
 });
