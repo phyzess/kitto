@@ -401,6 +401,8 @@ test('CLI --dry-run --json validates suite and emits dry-run plan without runnin
       evalScript,
       '--skill',
       'empirical-research',
+      '--base',
+      'HEAD',
       '--host',
       'pi',
       '--model',
@@ -416,6 +418,31 @@ test('CLI --dry-run --json validates suite and emits dry-run plan without runnin
   );
   assert.equal(sameFamilyCli.status, 2);
   assert.match(sameFamilyCli.stderr, /same-family/i);
+
+  // Cross-family guard must fail fast before resolving --base git refs (e.g. detached CI checkouts without local main).
+  const sameFamilyBadBaseCli = spawnSync(
+    process.execPath,
+    [
+      evalScript,
+      '--skill',
+      'empirical-research',
+      '--base',
+      'nonexistent-ref-xyz',
+      '--host',
+      'pi',
+      '--model',
+      'opencode-go/deepseek-v4.1-flash',
+      '--judge-host',
+      'pi',
+      '--judge-model',
+      'deepseek/deepseek-v4',
+      '--dry-run',
+      '--json',
+    ],
+    { cwd: repoRoot, encoding: 'utf8', timeout: 20_000 },
+  );
+  assert.equal(sameFamilyBadBaseCli.status, 2);
+  assert.match(sameFamilyBadBaseCli.stderr, /same-family/i);
 });
 
 test('end-to-end CLI execution with mock worker script runs real empirical-research probe.mjs, checks atime leak audit, cleans tmp, and emits SHIP', (t) => {

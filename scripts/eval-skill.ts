@@ -1262,20 +1262,14 @@ export function runEvaluation(options: ParsedEvalOptions, deps: EvalDeps = {}): 
   const probeAbs = resolve(suiteDirAbs, suite.probe);
   const fixtureFiles = listFilesRecursive(fixtureAbs);
 
-  const { resolved: resolvedArms, warnings } = resolveArms({
-    repoRoot,
-    skill: options.skill,
-    arms: options.arms,
-    base: options.base,
-    gitShow: deps.gitShow,
-    gitVerifyRef: deps.gitVerifyRef,
-  });
-
   const judgeEnabled = !options.noJudge;
   let judgeMeta: EvalReport['judge'] = { enabled: judgeEnabled, status: 'skipped' };
 
-  if (judgeEnabled && !options.dryRun) {
-    const workerHost = options.host!;
+  if (judgeEnabled && (!options.dryRun || options.host)) {
+    const workerHost = options.host;
+    if (!workerHost) {
+      fail('missing --host <pi|agy|codex|claude> (required unless --dry-run)', 2);
+    }
     const judgeHost = options.judgeHost ?? workerHost;
     const crossFamily = enforceJudgeCrossFamily({
       workerHost,
@@ -1295,27 +1289,16 @@ export function runEvaluation(options: ParsedEvalOptions, deps: EvalDeps = {}): 
       judgeFamily: crossFamily.judgeFamily,
       status: 'skipped',
     };
-  } else if (judgeEnabled && options.dryRun && options.host) {
-    const judgeHost = options.judgeHost ?? options.host;
-    const crossFamily = enforceJudgeCrossFamily({
-      workerHost: options.host,
-      workerModel: options.model,
-      judgeHost,
-      judgeModel: options.judgeModel,
-      env,
-    });
-    if (!crossFamily.ok) {
-      fail(crossFamily.error, 2);
-    }
-    judgeMeta = {
-      enabled: true,
-      host: judgeHost,
-      model: options.judgeModel,
-      workerFamily: crossFamily.workerFamily,
-      judgeFamily: crossFamily.judgeFamily,
-      status: 'skipped',
-    };
   }
+
+  const { resolved: resolvedArms, warnings } = resolveArms({
+    repoRoot,
+    skill: options.skill,
+    arms: options.arms,
+    base: options.base,
+    gitShow: deps.gitShow,
+    gitVerifyRef: deps.gitVerifyRef,
+  });
 
   if (options.dryRun) {
     const plannedArms: ArmSummary[] = resolvedArms.map((arm) => ({
