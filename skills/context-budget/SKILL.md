@@ -22,9 +22,10 @@ agent 账单的主导项是被反复重读的上下文，不是输出。优化�
 ~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/host-usage.ts --days 7
 ~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/host-usage.ts --hosts dsh --project ~/workspace --json
 ~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/host-usage.ts --days 7 --memory-stats
+~/.agents/bin/kitto-node ~/.agents/skills/context-budget/scripts/host-usage.ts --days 30 --skill-stats
 ```
 
-用 `--price MODEL=in,cache,out[,write]` 补价；加 `--memory-stats` 可按宿主统计 `hindsight.ts` / `mem-log.ts` 记忆检索调用次数与占比（`--json` 下附加顶层 `memoryStats` 字段，默认不传时输出结构不变）；订阅制按等效 API 价值读。详见 `host-usage.ts --help`。
+用 `--price MODEL=in,cache,out[,write]` 补价；加 `--memory-stats` 按宿主统计 `hindsight.ts` / `mem-log.ts` 记忆检索调用与占比（`--json` 附加 `memoryStats`）；加 `--skill-stats`（可选 `--skills-dir DIR`）只读审计已部署 skill 的真实加载频次、命中率与可回收 `description` 字节数（`--json` 附加 `skillStats`，默认不传时输出结构不变）；订阅制按等效 API 价值读。详见 `host-usage.ts --help`。
 
 ## Handoff 交接
 

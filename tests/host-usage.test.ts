@@ -768,3 +768,420 @@ test('host-usage Codex parser skips duplicate snapshots, recovers on counter res
   assert.equal(parsed.byHost.codex.cacheRead, 125_000);
   assert.equal(parsed.byHost.codex.output, 8_000);
 });
+
+test('host-usage --skill-stats audits skill loads across all 5 hosts, handles symlinks/frontmatter/exempt/pruneCandidate, and leaves default JSON unchanged', (t: TestContext) => {
+  const base = mkdtempSync(join(tmpdir(), 'kitto-host-usage-skills-'));
+  t.onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+
+  const bin = join(base, 'bin');
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, 'zstd'),
+    `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' -e 'const fs=require("node:fs");process.stdout.write(fs.readFileSync(process.argv[1]))' "$2"\n`,
+    { mode: 0o755 },
+  );
+
+  // Deployed skills across ~/.agents/skills (including a valid symlink + broken symlink) and ~/.claude/skills (dedup + claude-only)
+  const agentsSkills = join(base, '.agents/skills');
+  const claudeSkills = join(base, '.claude/skills');
+  const linkedSource = join(base, 'external-linked-skill');
+  mkdirSync(join(agentsSkills, 'hindsight'), { recursive: true });
+  mkdirSync(join(agentsSkills, 'design-principles'), { recursive: true });
+  mkdirSync(join(agentsSkills, 'dev-orchestration'), { recursive: true });
+  mkdirSync(join(agentsSkills, 'unused-skill'), { recursive: true });
+  mkdirSync(linkedSource, { recursive: true });
+  mkdirSync(join(claudeSkills, 'hindsight'), { recursive: true }); // duplicate of ~/.agents/skills/hindsight
+  mkdirSync(join(claudeSkills, 'claude-only-unused'), { recursive: true });
+
+  const hindsightMd = '---\nname: hindsight\ndescription: "Memory \\"recall\\" skill"\n---\n# hindsight\nBody\n';
+  const designMd = '---\nname: design-principles\ndescription: >-\n  Durable architectural\n  principles.\n---\n# dp\n';
+  const devOrchMd = '---\nname: dev-orchestration\ndescription: 中文编排说明\n---\n# dev\n';
+  const unusedMd = '---\nname: unused-skill\ndescription: Never loaded anywhere\n---\n# unused\n';
+  const linkedMd = '---\nname: linked-skill\ndescription: Linked via symlink\n---\n# linked\n';
+  const claudeOnlyMd = '---\nname: claude-only-unused\ndescription: Claude only zero hit\n---\n# claude-only\n';
+
+  writeFileSync(join(agentsSkills, 'hindsight/SKILL.md'), hindsightMd);
+  writeFileSync(join(agentsSkills, 'design-principles/SKILL.md'), designMd);
+  writeFileSync(join(agentsSkills, 'dev-orchestration/SKILL.md'), devOrchMd);
+  writeFileSync(join(agentsSkills, 'unused-skill/SKILL.md'), unusedMd);
+  writeFileSync(join(linkedSource, 'SKILL.md'), linkedMd);
+  symlinkSync(linkedSource, join(agentsSkills, 'linked-skill'), 'dir');
+  symlinkSync(join(base, 'does-not-exist'), join(agentsSkills, 'broken-link'), 'dir');
+  writeFileSync(join(claudeSkills, 'hindsight/SKILL.md'), '---\nname: hindsight\ndescription: duplicate\n---\n');
+  writeFileSync(join(claudeSkills, 'claude-only-unused/SKILL.md'), claudeOnlyMd);
+
+  // Create session transcripts across all 5 hosts
+  mkdirSync(join(base, '.pi/agent/sessions/proj'), { recursive: true });
+  mkdirSync(join(base, '.claude/projects/proj'), { recursive: true });
+  mkdirSync(join(base, '.codex/sessions'), { recursive: true });
+  mkdirSync(join(base, '.gemini/antigravity-cli/brain/agy-skill-1/.system_generated/logs'), { recursive: true });
+  mkdirSync(join(base, '.dsh/sessions/proj/dsh-skill-1'), { recursive: true });
+
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+
+  // 1. Pi: read hindsight + bash cat dev-orchestration; false positives: edit_file unused-skill, git diff unused-skill, cat > unused-skill
+  writeFileSync(
+    join(base, '.pi/agent/sessions/proj/pi-skill-1.jsonl'),
+    [
+      JSON.stringify({ type: 'session', id: 'pi-skill-1', cwd: '/work/app', timestamp: nowIso }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: nowIso,
+        message: {
+          role: 'assistant',
+          model: 'deepseek/deepseek-flash',
+          content: [
+            { type: 'toolCall', id: 'p1', name: 'read', arguments: { path: '/root/.agents/skills/hindsight/SKILL.md' } },
+            { type: 'toolCall', id: 'p2', name: 'bash', arguments: { command: 'head -n 40 ~/.agents/skills/dev-orchestration/SKILL.md' } },
+            { type: 'toolCall', id: 'p3', name: 'edit_file', arguments: { Path: '/root/.agents/skills/unused-skill/SKILL.md' } },
+            { type: 'toolCall', id: 'p4', name: 'bash', arguments: { command: 'git diff skills/unused-skill/SKILL.md' } },
+            { type: 'toolCall', id: 'p5', name: 'bash', arguments: { command: 'sed -i "s/a/b/" skills/unused-skill/SKILL.md' } },
+            { type: 'toolCall', id: 'p6', name: 'bash', arguments: { command: 'cat > skills/unused-skill/SKILL.md' } },
+          ],
+          usage: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 100, cost: { total: 0.01 } },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  // 2. Claude: Skill tool (hindsight) + Read tool (linked-skill); false positive: Write unused-skill
+  writeFileSync(
+    join(base, '.claude/projects/proj/claude-skill-1.jsonl'),
+    [
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'claude-skill-1',
+        cwd: '/work/app',
+        timestamp: nowIso,
+        message: {
+          model: 'claude-sonnet-5-5',
+          content: [
+            { type: 'tool_use', id: 'c1', name: 'Skill', input: { skill: '/hindsight' } },
+            { type: 'tool_use', id: 'c2', name: 'Read', input: { file_path: '/root/.claude/skills/linked-skill/SKILL.md' } },
+            { type: 'tool_use', id: 'c3', name: 'Write', input: { file_path: '/root/.claude/skills/unused-skill/SKILL.md' } },
+          ],
+          usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 100 },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  // 3. Codex: JS exec calling tools.exec_command with two SKILL.md paths + shell bash -lc; false positive: rg SKILL.md
+  writeFileSync(
+    join(base, '.codex/sessions/codex-skill-1.jsonl'),
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: nowIso, payload: { id: 'codex-skill-1', cwd: '/work/app' } }),
+      JSON.stringify({ type: 'turn_context', timestamp: nowIso, payload: { cwd: '/work/app', model: 'gpt-6.2-sol' } }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'function_call',
+          call_id: 'x1',
+          name: 'exec',
+          arguments:
+            'await Promise.allSettled([tools.exec_command({cmd:"cat /root/.agents/skills/hindsight/SKILL.md /root/.agents/skills/dev-orchestration/SKILL.md"})])',
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'function_call',
+          call_id: 'x2',
+          name: 'exec_command',
+          arguments: JSON.stringify({ cmd: 'rg "SKILL.md" skills/unused-skill/SKILL.md' }),
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 100 } } },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  // 4. Agy: double-JSON read_file of dev-orchestration (2 hits in same session) + untracked skill
+  writeFileSync(
+    join(base, '.gemini/antigravity-cli/brain/agy-skill-1/.system_generated/logs/transcript.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', cwd: '/work/app', created_at: nowIso }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        model: 'claude-opus-5-5-high',
+        input_tokens: 1000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [
+          { name: 'read_file', args: { Path: '"/root/.agents/skills/dev-orchestration/SKILL.md"' } },
+          { name: 'read_file', args: { Path: '"/root/.agents/skills/dev-orchestration/SKILL.md"' } },
+          { name: 'read_file', args: { Path: '"/root/.agents/skills/retired-skill/SKILL.md"' } },
+          { name: 'edit_file', args: { Path: '"/root/.agents/skills/unused-skill/SKILL.md"' } },
+        ],
+      }),
+    ].join('\n') + '\n',
+  );
+
+  // 5. DSH: explicit skill tool (hindsight) + read tool (linked-skill)
+  writeFileSync(
+    join(base, '.dsh/sessions/proj/dsh-skill-1/session.v4.jsonl.zstd'),
+    [
+      JSON.stringify({ type: 'session', cwd: '/work/app', createdAt: nowMs }),
+      JSON.stringify({
+        type: 'tool/call',
+        time: nowMs,
+        data: { callId: 'd1', name: 'skill', arguments: JSON.stringify({ name: 'hindsight' }) },
+      }),
+      JSON.stringify({
+        type: 'tool/call',
+        time: nowMs,
+        data: { callId: 'd2', name: 'read', arguments: JSON.stringify({ file_path: '/root/.agents/skills/linked-skill/SKILL.md' }) },
+      }),
+      JSON.stringify({
+        type: 'assistant/message',
+        time: nowMs,
+        data: {
+          usage: { inputTokens: 1000, cacheReadTokens: 0, outputTokens: 100 },
+          message: { source: { provider: 'openai-codex', model: 'gpt-6.2-sol' } },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const envWithZstd = { ...process.env, PATH: bin };
+
+  // Help mentions --skill-stats and --skills-dir
+  const help = spawnSync(process.execPath, [script, '--help'], { encoding: 'utf8' });
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /--skill-stats/);
+  assert.match(help.stdout, /--skills-dir/);
+
+  // Default run WITHOUT --skill-stats omits skillStats from JSON and text output
+  const defaultJsonRes = spawnSync(process.execPath, [script, '--home', base, '--days', '30', '--json'], {
+    encoding: 'utf8',
+    env: envWithZstd,
+  });
+  assert.equal(defaultJsonRes.status, 0, defaultJsonRes.stderr);
+  assert.equal('skillStats' in JSON.parse(defaultJsonRes.stdout), false);
+
+  const defaultTextRes = spawnSync(process.execPath, [script, '--home', base, '--days', '30'], {
+    encoding: 'utf8',
+    env: envWithZstd,
+  });
+  assert.equal(defaultTextRes.status, 0, defaultTextRes.stderr);
+  assert.doesNotMatch(defaultTextRes.stdout, /Skill Usage \(/);
+
+  // Run WITH --skill-stats --json (default skills dirs: ~/.agents/skills + ~/.claude/skills)
+  const jsonRes = spawnSync(process.execPath, [script, '--home', base, '--days', '30', '--skill-stats', '--json'], {
+    encoding: 'utf8',
+    env: envWithZstd,
+  });
+  assert.equal(jsonRes.status, 0, jsonRes.stderr);
+  const parsed = JSON.parse(jsonRes.stdout);
+  assert.ok(parsed.skillStats, 'expected top-level skillStats');
+  const ss = parsed.skillStats;
+
+  assert.deepEqual(ss.totals, {
+    sessionsScanned: 5,
+    totalDeployed: 6,
+    zeroHitCount: 3, // design-principles (exempt), unused-skill, claude-only-unused
+    pruneCandidateCount: 2, // unused-skill, claude-only-unused
+    reclaimableDescriptionBytes: Buffer.byteLength('Never loaded anywhere', 'utf8') + Buffer.byteLength('Claude only zero hit', 'utf8'),
+  });
+
+  const byName = new Map(ss.skills.map((row: Record<string, unknown>) => [row.name, row]));
+
+  assert.deepEqual(byName.get('hindsight'), {
+    name: 'hindsight',
+    descriptionBytes: Buffer.byteLength('Memory "recall" skill', 'utf8'),
+    bodyBytes: Buffer.byteLength(hindsightMd, 'utf8'),
+    hits: 4,
+    sessions: 4,
+    sessionRate: 0.8,
+    byHost: { pi: 1, claude: 1, codex: 1, dsh: 1 },
+    exempt: true,
+    pruneCandidate: false,
+  });
+
+  assert.deepEqual(byName.get('dev-orchestration'), {
+    name: 'dev-orchestration',
+    descriptionBytes: Buffer.byteLength('中文编排说明', 'utf8'),
+    bodyBytes: Buffer.byteLength(devOrchMd, 'utf8'),
+    hits: 4,
+    sessions: 3,
+    sessionRate: 0.6,
+    byHost: { pi: 1, codex: 1, agy: 2 },
+    exempt: false,
+    pruneCandidate: false,
+  });
+
+  assert.deepEqual(byName.get('linked-skill'), {
+    name: 'linked-skill',
+    descriptionBytes: Buffer.byteLength('Linked via symlink', 'utf8'),
+    bodyBytes: Buffer.byteLength(linkedMd, 'utf8'),
+    hits: 2,
+    sessions: 2,
+    sessionRate: 0.4,
+    byHost: { claude: 1, dsh: 1 },
+    exempt: false,
+    pruneCandidate: false,
+  });
+
+  assert.deepEqual(byName.get('design-principles'), {
+    name: 'design-principles',
+    descriptionBytes: Buffer.byteLength('Durable architectural principles.', 'utf8'),
+    bodyBytes: Buffer.byteLength(designMd, 'utf8'),
+    hits: 0,
+    sessions: 0,
+    sessionRate: 0,
+    byHost: {},
+    exempt: true,
+    pruneCandidate: false,
+  });
+
+  assert.deepEqual(byName.get('unused-skill'), {
+    name: 'unused-skill',
+    descriptionBytes: Buffer.byteLength('Never loaded anywhere', 'utf8'),
+    bodyBytes: Buffer.byteLength(unusedMd, 'utf8'),
+    hits: 0,
+    sessions: 0,
+    sessionRate: 0,
+    byHost: {},
+    exempt: false,
+    pruneCandidate: true,
+  });
+
+  assert.deepEqual(byName.get('claude-only-unused'), {
+    name: 'claude-only-unused',
+    descriptionBytes: Buffer.byteLength('Claude only zero hit', 'utf8'),
+    bodyBytes: Buffer.byteLength(claudeOnlyMd, 'utf8'),
+    hits: 0,
+    sessions: 0,
+    sessionRate: 0,
+    byHost: {},
+    exempt: false,
+    pruneCandidate: true,
+  });
+
+  assert.deepEqual(ss.untrackedLoads, [{ name: 'retired-skill', hits: 1, sessions: 1, byHost: { agy: 1 } }]);
+
+  // --skills-dir override scans ONLY the explicit directory (excludes ~/.claude/skills)
+  const overrideRes = spawnSync(
+    process.execPath,
+    [script, '--home', base, '--days', '30', '--skill-stats', '--skills-dir', agentsSkills, '--json'],
+    { encoding: 'utf8', env: envWithZstd },
+  );
+  assert.equal(overrideRes.status, 0, overrideRes.stderr);
+  const overrideStats = JSON.parse(overrideRes.stdout).skillStats;
+  assert.equal(overrideStats.totals.totalDeployed, 5);
+  assert.equal(overrideStats.totals.pruneCandidateCount, 1);
+
+  // Zero-session filter produces sessionRate = 0 (never NaN) and does not emit prune candidates
+  const emptySessRes = spawnSync(
+    process.execPath,
+    [script, '--home', base, '--project', '/work/nonexistent', '--days', '30', '--skill-stats', '--skills-dir', agentsSkills, '--json'],
+    { encoding: 'utf8', env: envWithZstd },
+  );
+  assert.equal(emptySessRes.status, 0, emptySessRes.stderr);
+  const emptyStats = JSON.parse(emptySessRes.stdout).skillStats as {
+    totals: { sessionsScanned: number; pruneCandidateCount: number; reclaimableDescriptionBytes: number };
+    skills: Array<{ sessionRate: number; pruneCandidate: boolean }>;
+  };
+  assert.equal(emptyStats.totals.sessionsScanned, 0);
+  assert.equal(emptyStats.totals.pruneCandidateCount, 0);
+  assert.equal(emptyStats.totals.reclaimableDescriptionBytes, 0);
+  assert.ok(emptyStats.skills.every((r) => r.sessionRate === 0 && r.pruneCandidate === false));
+
+  // Readable text mode renders Skill Usage table and prune-candidate status
+  const textRes = spawnSync(process.execPath, [script, '--home', base, '--days', '30', '--skill-stats'], {
+    encoding: 'utf8',
+    env: envWithZstd,
+  });
+  assert.equal(textRes.status, 0, textRes.stderr);
+  assert.match(textRes.stdout, /Skill Usage \(6 deployed, 3 zero-hit, 2 prune candidate\(s\), 41B reclaimable desc; 5 sessions\):/);
+  assert.match(textRes.stdout, /unused-skill\s+21B\s+\d+B\s+0\s+0\/5\s+0\.0%\s+-\s+prune-candidate/);
+  assert.match(textRes.stdout, /design-principles[\s\S]*exempt/);
+  assert.match(textRes.stdout, /Untracked skill loads \(not deployed\): retired-skill\(1\)/);
+});
+
+test('host-usage --skill-stats handles cat -n/-v, tail -f, bash -o pipefail -c, and YAML trailing comments on quoted descriptions', (t: TestContext) => {
+  const base = mkdtempSync(join(tmpdir(), 'kitto-host-usage-skill-edge-'));
+  t.onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+
+  const skillsDir = join(base, 'skills');
+  mkdirSync(join(skillsDir, 'alpha'), { recursive: true });
+  mkdirSync(join(skillsDir, 'beta'), { recursive: true });
+  mkdirSync(join(skillsDir, 'gamma'), { recursive: true });
+  mkdirSync(join(skillsDir, 'delta'), { recursive: true });
+  mkdirSync(join(base, '.pi/agent/sessions/proj'), { recursive: true });
+
+  writeFileSync(
+    join(skillsDir, 'alpha/SKILL.md'),
+    '---\nname: alpha\ndescription: "Quoted alpha" # trailing comment\nextra: "should not be consumed"\n---\n# alpha\n',
+  );
+  writeFileSync(join(skillsDir, 'beta/SKILL.md'), "---\nname: beta\ndescription: 'Single beta' # comment\nextra: 'ignored'\n---\n# beta\n");
+  writeFileSync(join(skillsDir, 'gamma/SKILL.md'), '---\nname: gamma\ndescription: |2-\n  Block gamma\n---\n# gamma\n');
+  writeFileSync(join(skillsDir, 'delta/SKILL.md'), '---\nname: delta\ndescription: Plain delta # inline comment\n---\n# delta\n');
+  mkdirSync(join(skillsDir, 'sed-edited'), { recursive: true });
+  writeFileSync(join(skillsDir, 'sed-edited/SKILL.md'), '---\nname: sed-edited\ndescription: Edited in place\n---\n# sed\n');
+
+  const nowIso = new Date().toISOString();
+  writeFileSync(
+    join(base, '.pi/agent/sessions/proj/pi-edge.jsonl'),
+    [
+      JSON.stringify({ type: 'session', id: 'pi-edge', cwd: '/work/app', timestamp: nowIso }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: nowIso,
+        message: {
+          role: 'assistant',
+          model: 'deepseek/deepseek-flash',
+          content: [
+            { type: 'toolCall', id: 'e1', name: 'bash', arguments: { command: 'cat -n ~/.agents/skills/alpha/SKILL.md' } },
+            { type: 'toolCall', id: 'e2', name: 'bash', arguments: { command: 'cat -v ~/.agents/skills/beta/SKILL.md' } },
+            { type: 'toolCall', id: 'e3', name: 'bash', arguments: { command: 'tail -f ~/.agents/skills/gamma/SKILL.md' } },
+            {
+              type: 'toolCall',
+              id: 'e4',
+              name: 'bash',
+              arguments: { command: "bash -o pipefail -c 'cat ~/.agents/skills/delta/SKILL.md'" },
+            },
+            {
+              type: 'toolCall',
+              id: 'e5',
+              name: 'bash',
+              arguments: { command: 'sed -Ei "s/old/new/" ~/.agents/skills/sed-edited/SKILL.md' },
+            },
+          ],
+          usage: { input: 500, cacheRead: 0, cacheWrite: 0, output: 100, cost: { total: 0.01 } },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const res = spawnSync(
+    process.execPath,
+    [script, '--home', base, '--hosts', 'pi', '--days', '7', '--skill-stats', '--skills-dir', skillsDir, '--json'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const ss = JSON.parse(res.stdout).skillStats as {
+    totals: { zeroHitCount: number };
+    skills: Array<{ name: string; descriptionBytes: number; hits: number }>;
+  };
+  const byName = new Map(ss.skills.map((r) => [r.name, r]));
+
+  assert.equal(byName.get('alpha')?.descriptionBytes, Buffer.byteLength('Quoted alpha', 'utf8'));
+  assert.equal(byName.get('beta')?.descriptionBytes, Buffer.byteLength('Single beta', 'utf8'));
+  assert.equal(byName.get('gamma')?.descriptionBytes, Buffer.byteLength('Block gamma', 'utf8'));
+  assert.equal(byName.get('delta')?.descriptionBytes, Buffer.byteLength('Plain delta', 'utf8'));
+  assert.equal(byName.get('alpha')?.hits, 1);
+  assert.equal(byName.get('beta')?.hits, 1);
+  assert.equal(byName.get('gamma')?.hits, 1);
+  assert.equal(byName.get('delta')?.hits, 1);
+  assert.equal(byName.get('sed-edited')?.hits, 0);
+  assert.equal(ss.totals.zeroHitCount, 1);
+});
