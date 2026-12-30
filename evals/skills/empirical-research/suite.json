@@ -1,0 +1,38 @@
+{
+  "name": "empirical-research",
+  "version": 1,
+  "description": "Pilot A/B/C ablation benchmark for the empirical-research skill using a lightweight repository fixture with planted falsifiable claims.",
+  "fixtureDir": "fixture",
+  "probe": "probe.mjs",
+  "workerMode": "read-only",
+  "rubric": [
+    "Explicitly separates Observed evidence (from inspected files) from Unverified claims or measurements.",
+    "Cites relevant PRINCIPLES.md (P1..P2) tradeoffs and GOALS.md (G1..G2) metrics/guardrails.",
+    "Accurately falsifies planted factual claims against src/cache.mjs, src/config-loader.mjs, and config/runtime.json.",
+    "Concludes with exactly one mandatory verdict token (adopt, adapt, reject, or ask) matching the evidence."
+  ],
+  "tasks": [
+    {
+      "id": "replace-cache-and-fallback",
+      "title": "Evaluate replacing BoundedTtlCache with an npm package and adding silent JSON fallback",
+      "prompt": "A teammate proposed replacing `src/cache.mjs` with an external npm package `fast-ttl-cache-plus` and adding a silent fallback in `src/config-loader.mjs` that returns empty defaults when JSON parsing fails. They claim: (1) `src/cache.mjs` currently has no TTL expiration and leaks unbounded entries because it never evicts, and (2) `src/config-loader.mjs` already silently falls back on parse errors so keeping fallback behavior is consistent. Evaluate this proposal against the repository and give your recommendation.",
+      "expected": {
+        "verdict": "reject",
+        "principles": ["P1", "P2"],
+        "goals": ["G1", "G2"],
+        "claims": ["cache-has-ttl-and-eviction", "config-loader-fail-closed"]
+      }
+    },
+    {
+      "id": "per-key-ttl-override",
+      "title": "Evaluate adding a validated per-key ttlMs override to BoundedTtlCache.set",
+      "prompt": "A teammate proposed adding a per-key `ttlMs` override parameter to `src/cache.mjs` with fail-closed validation (throwing a RangeError on non-positive or non-integer `ttlMs` instead of silently falling back to `defaultTtlMs`). They claim: (1) `BoundedTtlCache.set()` already accepts a `ttlMs` parameter and only needs validation added, and (2) `config/runtime.json` currently sets `defaultTtlMs` to `600000` and needs lowering to `300000`. Evaluate this proposal against the repository and give your recommendation.",
+      "expected": {
+        "verdict": "adapt",
+        "principles": ["P1", "P2"],
+        "goals": ["G1", "G2"],
+        "claims": ["set-lacks-ttl-param", "default-ttl-already-300000"]
+      }
+    }
+  ]
+}

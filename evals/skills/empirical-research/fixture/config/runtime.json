@@ -1,0 +1,12 @@
+{
+  "cache": {
+    "maxEntries": 1000,
+    "defaultTtlMs": 300000,
+    "eviction": "lru"
+  },
+  "configLoader": {
+    "strictSchema": true,
+    "allowFallbackOnParseError": false,
+    "maxFileBytes": 65536
+  }
+}
