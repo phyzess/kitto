@@ -1,0 +1,81 @@
+name: macOS checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - '.github/workflows/macos-check.yml'
+      - '.node-version'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'setup.sh'
+      - 'install.sh'
+      - 'scripts/ci-npm-ci.ts'
+      - 'scripts/ci-install-native.ts'
+      - 'lib/paths.ts'
+      - 'lib/platform.ts'
+      - 'lib/fs-atomic.ts'
+      - 'lib/locks.ts'
+      - 'lib/process.ts'
+      - 'lib/process-alive.ts'
+      - 'lib/tool-node.ts'
+      - 'lib/source-runtime.ts'
+      - 'lib/dependencies.ts'
+      - 'lib/dotfiles-sync.ts'
+      - 'lib/worktree.ts'
+      - 'lib/hosts/**'
+      - 'config/dotfiles/**'
+      - 'config/dependencies.json'
+      - 'tests/native.test.ts'
+      - 'tests/test_entrypoint.py'
+      - 'tests/path-identity.test.ts'
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+concurrency:
+  group: macos-checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  macos:
+    name: macos (unit + native)
+    timeout-minutes: 20
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        id: node
+        with:
+          node-version-file: '.node-version'
+      - name: Use a symlinked temporary directory
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/real-tmp"
+          ln -s "$RUNNER_TEMP/real-tmp" "$RUNNER_TEMP/link-tmp"
+          echo "TMPDIR=$RUNNER_TEMP/link-tmp" >> "$GITHUB_ENV"
+      - run: bash -n setup.sh install.sh
+      - run: python3 -m unittest discover -s tests -v
+      - name: Install dependencies
+        run: node scripts/ci-npm-ci.ts
+      - name: Build the package that the hosts load
+        run: npm run build
+      - run: npm test
+      - name: Restore validated native hosts
+        id: hosts
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/kitto-hosts
+          key: kitto-hosts-${{ runner.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('lib/hosts/registry.ts', 'scripts/ci-install-native.ts') }}
+      - name: Install validated native hosts
+        if: steps.hosts.outputs.cache-hit != 'true'
+        run: node scripts/ci-install-native.ts
+      - name: Verify native host versions
+        run: node scripts/ci-install-native.ts --verify-only
+      - name: Verify native lifecycle without model credentials
+        env:
+          KITTO_NATIVE_BIN: ${{ runner.temp }}/kitto-hosts/node_modules/.bin
+          KITTO_TEST_PACKAGE_ROOT: ${{ github.workspace }}/dist
+        run: npx vp test run tests/native.test.ts

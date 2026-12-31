@@ -10,13 +10,9 @@ permissions:
   contents: read
 jobs:
   test:
-    name: unit (${{ matrix.os }})
+    name: unit (ubuntu-latest)
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.0.3
         with:
@@ -43,13 +39,9 @@ jobs:
       - run: node scripts/check-repo.ts dist-determinism 3
       - run: npm test
   native:
-    name: native (hosts, ${{ matrix.os }})
+    name: native (hosts, ubuntu-latest)
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.0.3
         with:
