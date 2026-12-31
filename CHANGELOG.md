@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- CI (`.github/workflows/check.yml`, `.github/workflows/macos-check.yml`): keep `Configuration checks` fast and reliable on `ubuntu-latest` for every PR and `main` push, and split macOS verification into a single-runner `macOS checks` workflow (`macos (unit + native)`) triggered on `main`, off-peak daily schedule, `workflow_dispatch`, and macOS-sensitive PR path changes to avoid GitHub Actions Apple Silicon queue cancellations blocking unrelated PRs.
+
 - Mechanical Enforcement, Skill-Adoption Unblock, Pi Managed-Block Parity, Context Diet & Multi-Machine Sync (`lib/{kitto-sync,host-config,pi-adapter,pi-settings,mcp-common,external-skills,memory-sync,kitto}.ts`, `integration/agy-hooks/pre-tool-use.ts`, `skills/dev-orchestration/scripts/{family-guard,run-worker,review-diff}.ts`, `skills/{design-principles,project-goals,empirical-research}/SKILL.md`, `skills/hindsight/lib/project-key.ts`, `config/{external-skills.json,instructions/common.md,pi/mcp.json,pi/platform/linux/mcp.json}`, `scripts/check-repo.ts`, `rules/*.yml`):
   - Add non-fatal per-item skill graduation conflicts on ready installations and `--adopt` (backup to `$KITTO_HOME/backups/skills/` before replacing) across `setup`/`sync`/`update`/`status` so one unmanaged local skill cannot deadlock deployment.
   - Route Pi `~/.pi/agent/AGENTS.md` through `<!-- kitto:begin -->...<!-- kitto:end -->` managed-block parity (with clean upgrade from legacy un-bracketed files and outside-marker preservation across pull/status/export).
