@@ -4,7 +4,7 @@ import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:
 import type { Stats } from 'node:fs';
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import type { State } from '../types/kitto.d.ts';
 import { get, record, release } from './ownership.ts';
 import { kittoHome, packageRoot } from './kitto-home.ts';
@@ -16,6 +16,7 @@ export const LAUNCHER_NAME = 'kitto-node';
 export const CLI_ENTRY_NAME = 'kitto';
 const CLI_PATH_DIRS = [join('.local', 'bin'), 'bin'];
 const MISE_KEPT = ['MISE_DATA_DIR', 'MISE_CONFIG_DIR', 'MISE_CACHE_DIR', 'MISE_STATE_DIR'];
+const VERSION_DIR = /^v?\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?$/;
 export interface ToolNode {
   path: string;
   version: string;
@@ -88,9 +89,67 @@ export function nodeVersionAt(path: string, env: NodeJS.ProcessEnv = process.env
   return result.status === 0 ? readVersion(result.stdout) : null;
 }
 
-function miseEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function cleanMiseEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(env)) if (!key.startsWith('MISE_') || MISE_KEPT.includes(key)) clean[key] = value;
+  for (const [key, value] of Object.entries(env)) {
+    if (key.startsWith('__MISE_')) continue;
+    if (key.startsWith('MISE_') && !MISE_KEPT.includes(key)) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+function isExistingDirectory(value: string | undefined): value is string {
+  if (!value) return false;
+  try {
+    return statSync(value).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function globalToolCwd(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (isExistingDirectory(env.HOME)) return env.HOME;
+  const fallback = homedir();
+  return isExistingDirectory(fallback) ? fallback : undefined;
+}
+
+function versionedBinRoot(binDir: string): string | null {
+  const normalized = resolve(binDir);
+  if (process.platform === 'win32') {
+    return VERSION_DIR.test(basename(normalized)) ? dirname(normalized) : null;
+  }
+  if (basename(normalized) !== 'bin') return null;
+  const versionDir = dirname(normalized);
+  return VERSION_DIR.test(basename(versionDir)) ? dirname(versionDir) : null;
+}
+
+export function globalToolEnv(env: NodeJS.ProcessEnv = process.env, toolNodePath?: string): NodeJS.ProcessEnv {
+  const clean = cleanMiseEnv(env);
+  const resolvedNode =
+    toolNodePath && existsSync(toolNodePath) ? toolNodePath : existsSync(process.execPath) ? process.execPath : undefined;
+  if (!resolvedNode || !clean.PATH) return clean;
+  const toolBin = dirname(resolvedNode);
+  const toolRoot = versionedBinRoot(toolBin);
+  if (!toolRoot) return clean;
+  const entries = clean.PATH.split(delimiter);
+  let changed = false;
+  const next: string[] = [];
+  for (const entry of entries) {
+    if (!entry) {
+      next.push(entry);
+      continue;
+    }
+    const entryRoot = versionedBinRoot(entry);
+    if (entryRoot && sameDir(entryRoot, toolRoot)) {
+      if (!sameDir(entry, toolBin)) changed = true;
+      if (!next.some((existing) => existing && sameDir(existing, toolBin))) next.push(toolBin);
+      else changed = true;
+      continue;
+    }
+    next.push(entry);
+  }
+  if (changed) clean.PATH = next.join(delimiter);
   return clean;
 }
 
@@ -115,7 +174,7 @@ async function stableInstall(path: string): Promise<string> {
 }
 
 async function miseGlobalNode(env: NodeJS.ProcessEnv, home: string): Promise<string | undefined> {
-  const result = spawnSync('mise', ['which', 'node'], { encoding: 'utf8', timeout: 15_000, cwd: home, env: miseEnv(env) });
+  const result = spawnSync('mise', ['which', 'node'], { encoding: 'utf8', timeout: 15_000, cwd: home, env: cleanMiseEnv(env) });
   const found = result.status === 0 ? result.stdout.trim().split('\n').pop() : '';
   return found && found.startsWith('/') ? stableInstall(found) : undefined;
 }

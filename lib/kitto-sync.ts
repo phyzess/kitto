@@ -224,10 +224,12 @@ export async function configurationPlan(state: State, options: ConfigurationPlan
   const externalSkills = await planExternalSkills(state, { adopt: options.adopt, backupStamp });
   const instructions = await instructionPlan(state);
   const silent = () => {};
-  const mcp = state.agents.includes(HOST_SPECS.codex.name) ? await planCodexMcp(state, { log: silent }) : undefined;
+  const toolNode = await planToolNode(state);
+  const mcp = state.agents.includes(HOST_SPECS.codex.name)
+    ? await planCodexMcp(state, { log: silent, toolNodePath: toolNode.toolNode.path })
+    : undefined;
   const agyMcp = state.agents.includes(HOST_SPECS.agy.name) ? await planAgyMcp(state, { log: silent }) : undefined;
   const claudeMcp = state.agents.includes(HOST_SPECS.claude.name) ? await planClaudeMcp(state, { log: silent }) : undefined;
-  const toolNode = await planToolNode(state);
   const agyHooks = state.agents.includes(HOST_SPECS.agy.name)
     ? await planAgyHooks(state, { runtime: join(kittoHome(), 'runtime'), nodePath: toolNode.toolNode.path, log: silent })
     : undefined;

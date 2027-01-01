@@ -5,6 +5,7 @@ import { atomicJson, present } from '../fs-atomic.ts';
 import { kittoHome } from '../kitto-home.ts';
 import { sameLocation } from '../paths.ts';
 import { run as defaultRun } from '../process.ts';
+import { globalToolCwd, globalToolEnv } from '../tool-node.ts';
 import { hostAction } from './action.ts';
 import { nativeCli } from './native-cli.ts';
 import type { HostAction, PreviewOptions } from './action.ts';
@@ -82,21 +83,24 @@ export function createCodexAdapter({
                 },
               ],
             });
-            const env = { ...process.env, CODEX_HOME: state.codexHome };
-            run('codex', ['plugin', 'marketplace', 'add', home], { env });
-            run('codex', ['plugin', 'add', pluginId], { env });
+            const env = globalToolEnv({ ...process.env, CODEX_HOME: state.codexHome }, state.toolNode?.path);
+            const cwd = globalToolCwd(env);
+            run('codex', ['plugin', 'marketplace', 'add', home], { env, ...(cwd ? { cwd } : {}) });
+            run('codex', ['plugin', 'add', pluginId], { env, ...(cwd ? { cwd } : {}) });
           },
         },
       ),
     ],
     async planDetach(state: State) {
       if (!(await present(stateHome(state, 'codexHome')))) return [];
-      const env = { ...process.env, CODEX_HOME: state.codexHome };
-      const markets = JSON.parse(run('codex', ['plugin', 'marketplace', 'list', '--json'], { env, capture: true }));
+      const env = globalToolEnv({ ...process.env, CODEX_HOME: state.codexHome }, state.toolNode?.path);
+      const cwd = globalToolCwd(env);
+      const runOpts = { env, ...(cwd ? { cwd } : {}) };
+      const markets = JSON.parse(run('codex', ['plugin', 'marketplace', 'list', '--json'], { ...runOpts, capture: true }));
       const market = markets.marketplaces.find((item: { name: string; root: string }) => item.name === marketplaceName);
       if (market && !sameLocation(market.root, home))
         throw new Error('The phyzess-kitto marketplace now belongs to another location. Preserved.');
-      const plugins = JSON.parse(run('codex', ['plugin', 'list', '--json'], { env, capture: true }));
+      const plugins = JSON.parse(run('codex', ['plugin', 'list', '--json'], { ...runOpts, capture: true }));
       if (plugins.installed.some((item: PluginRow) => item.marketplaceName === marketplaceName && item.pluginId !== pluginId)) {
         throw new Error(
           'The Kitto marketplace contains other installed plugins. Preserved; detach them or move them to their own marketplace first.',
@@ -127,7 +131,7 @@ export function createCodexAdapter({
           hostAction('codex', 'unregister-plugin', `codex plugin remove ${pluginId}`, {
             phase: 'detach',
             apply: async () => {
-              run('codex', ['plugin', 'remove', pluginId], { env });
+              run('codex', ['plugin', 'remove', pluginId], runOpts);
             },
           }),
         );
@@ -137,7 +141,7 @@ export function createCodexAdapter({
           hostAction('codex', 'unregister-marketplace', `codex plugin marketplace remove ${marketplaceName}`, {
             phase: 'detach',
             apply: async () => {
-              run('codex', ['plugin', 'marketplace', 'remove', marketplaceName], { env });
+              run('codex', ['plugin', 'marketplace', 'remove', marketplaceName], runOpts);
             },
           }),
         );

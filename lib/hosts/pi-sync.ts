@@ -39,6 +39,7 @@ export function syncCommand(state: State, command: PiCommand, apply = false, opt
     dryRun: !apply && command !== 'status',
     verbose: options.verbose,
     manageAgents: command !== 'pull',
+    toolNodePath: state.toolNode?.path,
     ownedPackages: ownedPiPackages(state),
     onPackages: (specs: PiPackageSpec[]) => recordPiPackages(state, specs),
     onLock: (lock: string) => ownedLocks.add(lock),

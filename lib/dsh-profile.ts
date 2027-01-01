@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { globalToolCwd, globalToolEnv } from './tool-node.ts';
 
 export type DesktopProbeKind = 'uninitialized' | 'unknown' | 'timeout' | 'unavailable' | 'npm-cli' | 'desktop-cli';
 
@@ -77,11 +78,14 @@ export function probeDesktopProfile({
     copyFileSync(manifest, join(scratchProfile, 'package.json'));
     const compatibility = join(profileDir, 'compatibility.json');
     if (existsSync(compatibility)) copyFileSync(compatibility, join(scratchProfile, 'compatibility.json'));
+    const probeEnv = globalToolEnv({ ...env, DSH_HOME: scratch });
+    const probeCwd = globalToolCwd(probeEnv);
     const result = spawnSync('dsh', ['plugin', '--profile', desktopProfile, 'version-exemptions'], {
       encoding: 'utf8',
       timeout: timeoutMs,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...env, DSH_HOME: scratch },
+      env: probeEnv,
+      ...(probeCwd ? { cwd: probeCwd } : {}),
     });
     if (
       (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' ||

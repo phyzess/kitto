@@ -28,6 +28,8 @@ import {
   applyLauncherRemoval,
   cliEntryStatus,
   engineFloor,
+  globalToolCwd,
+  globalToolEnv,
   launcherPath,
   pathNodeVersion,
   planLauncherRemoval,
@@ -721,7 +723,11 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     throw new Error(`No agent detected. Select --agents ${HOST_NAMES.join(',')}; add --install-agents to install missing CLIs.`);
   const dshProfile = validateDshProfile(options['dsh-profile'] ?? old.dshProfile ?? 'web');
   if (options['dsh-profile'] && !agents.includes(HOST_SPECS.dsh.name)) throw new Error('--dsh-profile requires DSH.');
-  const installPnpm = agents.includes(HOST_SPECS.dsh.name) && !isDesktopProfile(dshProfile) && !available('pnpm');
+  const pnpmAvailable = () => {
+    const env = globalToolEnv(process.env, old.toolNode?.path);
+    return available('pnpm', env, globalToolCwd(env));
+  };
+  const installPnpm = agents.includes(HOST_SPECS.dsh.name) && !isDesktopProfile(dshProfile) && !pnpmAvailable();
   if (installPnpm && !options['install-agents'])
     throw new Error('DSH native plugin operations require pnpm on PATH. Add --install-agents to install the missing prerequisite.');
   if (installPnpm) console.log('Install missing DSH prerequisite: pnpm');
@@ -871,8 +877,10 @@ export async function setup(options: KittoOptions = {}): Promise<void> {
     if ((await readState()) !== baseline) throw new Error('Kitto installation changed during setup. Run the same command again.');
     if (baseline) await loadKittoState(home);
     if (installPnpm) {
-      run('npm', ['install', '--global', 'pnpm']);
-      if (!available('pnpm'))
+      const env = globalToolEnv(process.env, old.toolNode?.path);
+      const cwd = globalToolCwd(env);
+      run('npm', ['install', '--global', 'pnpm'], { env, ...(cwd ? { cwd } : {}) });
+      if (!pnpmAvailable())
         throw new Error('pnpm was installed but cannot run. Check PATH and allow pnpm native-binary install scripts, then rerun setup.');
     }
     installMissingHosts(checkedAgents);
