@@ -14,6 +14,7 @@ import {
   type ConfigObject,
 } from './mcp-common.ts';
 import { forgetPending as forgetPendingEntry, get, list as ledgerList, markPending, promote, recordedHash, release } from './ownership.ts';
+import { globalToolCwd, globalToolEnv } from './tool-node.ts';
 import type { HostName, State } from '../types/kitto.d.ts';
 
 export type Transport = { type: 'stdio'; command: string; args: string[] } | { type: 'http'; url: string; bearerTokenEnvVar?: string };
@@ -42,6 +43,7 @@ export interface CodexRunOptions {
   env?: NodeJS.ProcessEnv;
   timeout?: number;
   cwd?: string;
+  toolNodePath?: string;
 }
 
 export type CodexRun = (args: string[], options?: CodexRunOptions) => string;
@@ -64,6 +66,7 @@ export interface CodexMcpOptions {
   readSource?: ReadSource;
   list?: ListLive;
   readOnly?: boolean;
+  toolNodePath?: string;
 }
 
 interface PlanContext {
@@ -427,8 +430,10 @@ export function buildRemovalPlan({ owned = {}, pending = {}, live = [], details 
   return { operations, stale, stalePending };
 }
 
-export function defaultCodexRun(args: string[], { env = process.env, timeout = 30_000, cwd }: CodexRunOptions = {}): string {
-  const result = spawnSync('codex', args, { encoding: 'utf8', env, timeout, cwd });
+export function defaultCodexRun(args: string[], { env = process.env, timeout = 30_000, cwd, toolNodePath }: CodexRunOptions = {}): string {
+  const runEnv = globalToolEnv(env, toolNodePath);
+  const runCwd = cwd ?? globalToolCwd(runEnv);
+  const result = spawnSync('codex', args, { encoding: 'utf8', env: runEnv, timeout, ...(runCwd ? { cwd: runCwd } : {}) });
   if (result.error || result.status !== 0) {
     const detail = result.error?.message || result.stderr?.trim() || `exit ${result.status}`;
     throw new Error(`codex ${args.slice(0, 2).join(' ')} failed: ${detail}`);
@@ -465,8 +470,8 @@ export function getCodexMcp(
   return parsed;
 }
 
-function codexEnvironment(state: State): NodeJS.ProcessEnv {
-  return { ...process.env, CODEX_HOME: state.codexHome };
+function codexEnvironment(state: State, toolNodePath: string | undefined = state.toolNode?.path): NodeJS.ProcessEnv {
+  return globalToolEnv({ ...process.env, CODEX_HOME: state.codexHome }, toolNodePath);
 }
 
 function liveDetails({
@@ -549,11 +554,17 @@ function addArguments(name: string, transport: Transport): string[] {
   ];
 }
 
+const defaultRunFor =
+  (state: State, toolNodePath: string | undefined = state.toolNode?.path): CodexRun =>
+  (args, options) =>
+    defaultCodexRun(args, { ...options, toolNodePath: options?.toolNodePath ?? toolNodePath });
+
 export async function planCodexMcp(
   state: State,
   {
-    run = defaultCodexRun,
-    env = codexEnvironment(state),
+    toolNodePath = state.toolNode?.path,
+    run = defaultRunFor(state, toolNodePath),
+    env = codexEnvironment(state, toolNodePath),
     home = state.codexHome,
     platform = process.platform,
     log = console.log,
@@ -601,7 +612,7 @@ const forgetPending = (state: State, name: string) => forgetPendingEntry(state, 
 export async function applyCodexMcp(
   state: State,
   {
-    run = defaultCodexRun,
+    run = defaultRunFor(state),
     env = codexEnvironment(state),
     home = state.codexHome,
     platform = process.platform,
@@ -735,7 +746,7 @@ export async function removeCodexMcp(
   state: State,
   {
     apply = false,
-    run = defaultCodexRun,
+    run = defaultRunFor(state),
     env = codexEnvironment(state),
     home = state.codexHome,
     save = async () => {},

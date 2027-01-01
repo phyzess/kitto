@@ -4,6 +4,7 @@ import { kittoHome } from '../kitto-home.ts';
 import { sameLocation } from '../paths.ts';
 import { present, readJson } from '../fs-atomic.ts';
 import { run as defaultRun } from '../process.ts';
+import { globalToolCwd, globalToolEnv } from '../tool-node.ts';
 import { hostAction } from './action.ts';
 import { nativeCli } from './native-cli.ts';
 import { syncCommand } from './pi-sync.ts';
@@ -26,7 +27,11 @@ export function createPiAdapter({
   verbose = true,
 }: PiAdapterDeps = {}): PiAdapter {
   const runtime = join(home, 'runtime');
-  const piEnv = (state: State) => ({ ...process.env, PI_CODING_AGENT_DIR: state.piHome });
+  const piRunOptions = (state: State) => {
+    const env = globalToolEnv({ ...process.env, PI_CODING_AGENT_DIR: state.piHome }, state.toolNode?.path);
+    const cwd = globalToolCwd(env);
+    return { env, ...(cwd ? { cwd } : {}) };
+  };
   return {
     ...nativeCli('pi'),
     status: (state: State) => sync(state, 'status'),
@@ -46,7 +51,7 @@ export function createPiAdapter({
       hostAction('pi', 'register-package', `pi install ${runtime}`, {
         phase: 'connect',
         apply: async () => {
-          run('pi', ['install', runtime], { env: piEnv(state) });
+          run('pi', ['install', runtime], piRunOptions(state));
         },
       }),
     ],
@@ -63,7 +68,7 @@ export function createPiAdapter({
           hostAction('pi', 'unregister-package', `pi remove ${runtime}`, {
             phase: 'detach',
             apply: async () => {
-              run('pi', ['remove', runtime], { env: piEnv(state) });
+              run('pi', ['remove', runtime], piRunOptions(state));
             },
           }),
         );

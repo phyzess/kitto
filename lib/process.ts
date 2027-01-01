@@ -28,5 +28,5 @@ export const GIT_NETWORK_TIMEOUT_MS = 300_000;
 export const gitTimeoutMs = (args: string[]): number => (NETWORK_GIT.has(args[0] ?? '') ? GIT_NETWORK_TIMEOUT_MS : GIT_TIMEOUT_MS);
 export const git = (source: string, args: string[]): string =>
   run('git', ['-C', source, ...args], { capture: true, timeout: gitTimeoutMs(args) });
-export const available = (name: string, env: NodeJS.ProcessEnv = process.env): boolean =>
-  spawnSync(name, ['--version'], { stdio: 'ignore', timeout: 8000, env }).status === 0;
+export const available = (name: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): boolean =>
+  spawnSync(name, ['--version'], { stdio: 'ignore', timeout: 8000, env, ...(cwd ? { cwd } : {}) }).status === 0;

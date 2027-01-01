@@ -1,10 +1,11 @@
 import { test, type TestContext } from 'vitest';
 import assert from 'node:assert/strict';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sameLocation } from '../lib/paths.ts';
 import {
   applyCodexMcp,
   defaultCodexRun,
@@ -720,4 +721,93 @@ test('legacy unowned pinned npx MCP entries in codex migrate cleanly while custo
   assert.equal(f.codexState().mcpServers.custom.transport.command, 'my-custom-bin');
   assert.equal((await f.plan(state)).operations.find((o) => o.name === 'context7')?.action, 'same');
   assert.equal((await f.plan(state)).operations.find((o) => o.name === 'codegraph')?.action, 'same');
+});
+
+test('defaultCodexRun and planCodexMcp survive project mise.toml shims and mise-activated sibling Node PATH', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'kitto-codex-mise-'));
+  t.onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+  const realBase = join(base, 'real'),
+    temp = join(base, 'link');
+  mkdirSync(realBase);
+  symlinkSync(realBase, temp);
+
+  const home = join(temp, 'home'),
+    project = join(temp, 'project'),
+    shims = join(temp, 'shims'),
+    codexHome = join(temp, 'codex'),
+    source = join(temp, 'source');
+  for (const dir of [home, project, shims, codexHome, join(source, 'config/pi')]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(project, 'mise.toml'), '[tools]\nnode = "24.15.0"\n');
+  writeFileSync(join(source, 'config/pi/mcp.json'), JSON.stringify({ mcpServers: { alpha: { command: 'alpha-mcp', args: [] } } }));
+
+  // Case 1: mise shim fails whenever cwd contains mise.toml or transient MISE_* vars are present
+  const shimLog = join(temp, 'shim.log');
+  writeFileSync(
+    join(shims, 'codex'),
+    `#!/bin/sh
+if [ -f "$PWD/mise.toml" ] || [ -n "$MISE_NODE_VERSION" ] || [ -n "$__MISE_DIFF" ]; then
+  echo "mise ERROR codex is not provided by the active node@24.15.0 (set by $PWD/mise.toml)" >&2
+  exit 1
+fi
+printf '%s\\n' "$PWD" > ${JSON.stringify(shimLog)}
+echo '[]'
+`,
+    { mode: 0o755 },
+  );
+  const previousCwd = process.cwd();
+  try {
+    process.chdir(project);
+    const out = defaultCodexRun(['mcp', 'list', '--json'], {
+      env: {
+        HOME: home,
+        PATH: `${shims}:/usr/bin:/bin`,
+        CODEX_HOME: codexHome,
+        MISE_NODE_VERSION: '24.15.0',
+        __MISE_DIFF: 'project-diff',
+      },
+    });
+    assert.equal(out, '[]');
+    assert.ok(sameLocation(readFileSync(shimLog, 'utf8').trim(), home));
+  } finally {
+    process.chdir(previousCwd);
+  }
+
+  // Case 2: mise activate replaced node@26/bin with node@24.15.0/bin (no codex in 24.15.0, codex in 26)
+  const installs = join(temp, 'installs/node'),
+    node24Bin = join(installs, '24.15.0/bin'),
+    node26Bin = join(installs, '26.15.1/bin');
+  mkdirSync(node24Bin, { recursive: true });
+  mkdirSync(node26Bin, { recursive: true });
+  symlinkSync('./26.15.1', join(installs, '26'));
+  writeFileSync(join(node24Bin, 'node'), '#!/bin/sh\necho v24.15.0\n', { mode: 0o755 });
+  writeFileSync(join(node26Bin, 'node'), '#!/bin/sh\necho v26.15.1\n', { mode: 0o755 });
+  writeFileSync(join(node26Bin, 'codex'), '#!/bin/sh\necho "[]"\n', { mode: 0o755 });
+  const toolNode26 = join(installs, '26/bin/node');
+
+  const savedPath = process.env.PATH;
+  const savedHome = process.env.HOME;
+  const savedMiseNode = process.env.MISE_NODE_VERSION;
+  try {
+    process.env.PATH = `${node24Bin}:/usr/bin:/bin`;
+    process.env.HOME = home;
+    process.env.MISE_NODE_VERSION = '24.15.0';
+    const state: State = {
+      schema: 2,
+      source,
+      codexHome,
+      agents: ['codex'],
+      toolNode: { path: toolNode26, version: '26.15.1', source: 'mise' },
+    };
+    const ops = await planCodexMcp(state, { platform: 'linux', log: () => {} });
+    assert.deepEqual(
+      ops.map((op) => `${op.action}:${op.name}`),
+      ['add:alpha'],
+    );
+  } finally {
+    process.env.PATH = savedPath;
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    if (savedMiseNode === undefined) delete process.env.MISE_NODE_VERSION;
+    else process.env.MISE_NODE_VERSION = savedMiseNode;
+  }
 });

@@ -1,5 +1,6 @@
 import { HOST_SPECS } from './registry.ts';
 import { run } from '../process.ts';
+import { globalToolCwd, globalToolEnv } from '../tool-node.ts';
 import { meetsBaseline } from '../version-order.ts';
 import { adapterFor, selectedAdapters } from './index.ts';
 import type { HostName, HostReport, State } from '../../types/kitto.d.ts';
@@ -47,7 +48,9 @@ export function installMissingHosts(agents: HostName[]): void {
     if (spec.installer === 'native') {
       throw new Error(`${name} is installed natively; Kitto cannot install it through npm.`);
     }
-    run('npm', ['install', '--global', spec.package]);
+    const env = globalToolEnv();
+    const cwd = globalToolCwd(env);
+    run('npm', ['install', '--global', spec.package], { env, ...(cwd ? { cwd } : {}) });
     const report = adapter.inspect();
     if (report.status !== 'found') {
       throw new Error(

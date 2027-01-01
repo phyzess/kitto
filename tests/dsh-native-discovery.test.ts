@@ -70,6 +70,8 @@ test('a verified mise shim uses the selected installation, never modules next to
     join(env.PATH, 'mise'),
     `#!/bin/sh
 [ "$1 $2" = "which dsh" ] || exit 9
+[ "$PWD" = '${home}' ] || { echo "wrong cwd: $PWD" >&2; exit 8; }
+[ -z "$MISE_NODE_VERSION" ] && [ -z "$__MISE_DIFF" ] || { echo "dirty mise env" >&2; exit 7; }
 printf '%s\\n' '${entry}'
 `,
     0o700,
@@ -77,7 +79,11 @@ printf '%s\\n' '${entry}'
   const shims = join(home, 's');
   await mkdir(shims);
   await symlink(mise, join(shims, 'dsh'));
-  const result = run(yamlProbe, { PATH: [shims, env.PATH].join(delimiter) });
+  const result = run(yamlProbe, {
+    PATH: [shims, env.PATH].join(delimiter),
+    MISE_NODE_VERSION: '24.15.0',
+    __MISE_DIFF: 'project-diff',
+  });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), 'selected');
 });

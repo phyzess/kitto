@@ -19,6 +19,7 @@ import { sameLocation } from './paths.ts';
 import { listSharedPackages } from './pi-settings.ts';
 import { stateHome } from './state-homes.ts';
 import { compareVersions, readVersion } from './version-order.ts';
+import { globalToolCwd, globalToolEnv } from './tool-node.ts';
 import type { HostName, State } from '../types/kitto.d.ts';
 
 export type CapabilityCategory = 'hosts' | 'pi-packages' | 'mcp' | 'deps' | 'tools' | 'skills';
@@ -93,10 +94,13 @@ export function nativeHostUpdateCommand(name: HostName): string[] | undefined {
 export function probeHostCli(name: HostName): HostCliProbe {
   const probe = name === 'codex' ? mkdtempSync(join(tmpdir(), 'kitto-codex-upgrade-')) : null;
   try {
+    const env = globalToolEnv(probe ? { ...process.env, CODEX_HOME: probe } : process.env);
+    const cwd = globalToolCwd(env);
     const result = spawnSync(name, ['--version'], {
       encoding: 'utf8',
       timeout: 8000,
-      env: probe ? { ...process.env, CODEX_HOME: probe } : process.env,
+      env,
+      ...(cwd ? { cwd } : {}),
     });
     if ((result.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return { status: 'missing' };
     if (result.error) return { status: 'unreadable', detail: result.error.message };

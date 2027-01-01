@@ -11,6 +11,7 @@ import { kittoHome } from './kitto-home.ts';
 import { configurationPlan, deploy } from './kitto-sync.ts';
 import { locked } from './locks.ts';
 import { loadKittoState } from './state-io.ts';
+import { globalToolCwd, globalToolEnv } from './tool-node.ts';
 import { isExactPin } from './version-order.ts';
 import type { HostName, State } from '../types/kitto.d.ts';
 
@@ -171,9 +172,17 @@ export function renderUpgradePlan(
   }
 }
 
-function defaultRunCommand(command: string[]): void {
+function defaultRunCommand(command: string[], toolNodePath?: string): void {
   const [name, ...args] = command;
-  const result = spawnSync(name, args, { stdio: ['inherit', 'inherit', 'pipe'], encoding: 'utf8', timeout: 600_000 });
+  const env = globalToolEnv(process.env, toolNodePath);
+  const cwd = globalToolCwd(env);
+  const result = spawnSync(name, args, {
+    stdio: ['inherit', 'inherit', 'pipe'],
+    encoding: 'utf8',
+    timeout: 600_000,
+    env,
+    ...(cwd ? { cwd } : {}),
+  });
   const stderr = (result.stderr ?? '').trim();
   if (result.error) {
     if ((result.error as NodeJS.ErrnoException).code === 'ENOENT' && name === 'npm') {
@@ -193,7 +202,7 @@ function defaultRunCommand(command: string[]): void {
 
 export async function applyUpgrade(state: State, plan: UpgradePlan, deps: ApplyUpgradeDeps = {}): Promise<ApplyUpgradeResult> {
   const home = deps.home ?? kittoHome();
-  const runCommand = deps.runCommand ?? defaultRunCommand;
+  const runCommand = deps.runCommand ?? ((command: string[]) => defaultRunCommand(command, state.toolNode?.path));
   const probeCli = deps.probeCli ?? probeHostCli;
   const verbose = deps.verbose === true;
   const log = deps.log ?? console.log;

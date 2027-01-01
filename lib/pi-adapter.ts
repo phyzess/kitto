@@ -19,6 +19,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { executable } from './dependencies.ts';
 import { processAlive } from './process-alive.ts';
 import { platformOverlay } from './platform.ts';
+import { globalToolCwd, globalToolEnv } from './tool-node.ts';
 import { packageKey, type PiPackageSpec } from './package-key.ts';
 import {
   type ConfigObject,
@@ -128,6 +129,7 @@ export interface PiAdapterOptions {
   platform?: string;
   env?: NodeJS.ProcessEnv;
   home?: string;
+  toolNodePath?: string;
   isAlive?: (pid: number) => boolean | undefined;
   onLock?: (lock: string) => void;
   onUnlock?: (lock: string) => void;
@@ -146,6 +148,7 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
     platform = process.platform,
     env = process.env,
     home = homedir(),
+    toolNodePath,
     isAlive = processAlive,
     onLock,
     onUnlock,
@@ -160,7 +163,8 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
   const commonAgents = join(root, 'config/instructions/common.md');
   const piAgents = join(root, 'config/pi/AGENTS.md');
   const platformKey = platformName(platform);
-  const childEnv = { ...env, PI_CODING_AGENT_DIR: piHome, PI_AGENTS_DIR: agentsHome };
+  const childEnv = globalToolEnv({ ...env, PI_CODING_AGENT_DIR: piHome, PI_AGENTS_DIR: agentsHome }, toolNodePath);
+  const childCwd = globalToolCwd(childEnv);
   const temp = mkdtempSync(join(tmpdir(), 'kitto-pi-'));
   let lock: string | null = null;
 
@@ -226,13 +230,14 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
 
   const stepPackages = () => {
     if (verbose) info('pi 扩展包');
-    if (!executable('pi')) {
+    if (!executable('pi', childEnv)) {
       hasPullMutation = true;
       warn('pi 未安装，跳过（先装 @earendil-works/pi-coding-agent）');
       return;
     }
     const packages = listSharedPackages(join(root, 'config/pi/settings.json'), join(local, 'packages.skip.txt'));
-    const installedOutput = spawnSync('pi', ['list'], { encoding: 'utf8', env: childEnv }).stdout ?? '';
+    const installedOutput =
+      spawnSync('pi', ['list'], { encoding: 'utf8', env: childEnv, ...(childCwd ? { cwd: childCwd } : {}) }).stdout ?? '';
     const installedKeys = new Set(
       installedOutput
         .split(/\r?\n/)
@@ -249,7 +254,7 @@ export function piAdapter(command: PiCommand, options: PiAdapterOptions): void {
       hasPullMutation = true;
       info(`pi install ${item}`);
       run(`pi install ${item}`, () => {
-        const result = spawnSync('pi', ['install', item], { stdio: 'inherit', env: childEnv });
+        const result = spawnSync('pi', ['install', item], { stdio: 'inherit', env: childEnv, ...(childCwd ? { cwd: childCwd } : {}) });
         if (result.error || result.status !== 0) {
           fail(`pi install ${item} 失败`);
           throw new Error(`pi install ${item} failed`);

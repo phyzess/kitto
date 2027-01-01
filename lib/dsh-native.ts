@@ -4,6 +4,7 @@ import { access, readFile, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { cleanMiseEnv, globalToolCwd, globalToolEnv } from './tool-node.ts';
 
 export interface DshInstallation {
   dir: string;
@@ -33,8 +34,8 @@ async function executable(path: string) {
   }
 }
 
-async function onPath(name: string) {
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+async function onPath(name: string, pathValue: string | undefined = process.env.PATH) {
+  for (const dir of (pathValue ?? '').split(delimiter)) {
     const path = resolve(dir, name);
     const info = await executable(path);
     if (info) return { path, info };
@@ -99,16 +100,20 @@ async function assertRuntimeMatches(selected: DshInstallation) {
 }
 
 export async function dshExecutable() {
-  const launcher = await onPath('dsh');
+  const toolEnv = globalToolEnv(process.env);
+  const launcher = await onPath('dsh', toolEnv.PATH);
   if (!launcher) throw new DshNotInstalledError();
-  const mise = await onPath('mise');
+  const mise = await onPath('mise', toolEnv.PATH);
   let entry: string = launcher.path;
   if (mise && mise.info.dev === launcher.info.dev && mise.info.ino === launcher.info.ino) {
+    const miseCwd = globalToolCwd(toolEnv);
     const result = spawnSync(mise.path, ['which', 'dsh'], {
       encoding: 'utf8',
       timeout: 8000,
       maxBuffer: 65536,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: cleanMiseEnv(process.env),
+      ...(miseCwd ? { cwd: miseCwd } : {}),
     });
     entry = result.stdout?.trim();
     if (result.error || result.status !== 0 || !entry || !isAbsolute(entry) || /[\r\n\0]/.test(entry)) {

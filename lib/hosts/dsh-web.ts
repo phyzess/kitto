@@ -5,6 +5,7 @@ import { kittoHome } from '../kitto-home.ts';
 import { removeDshMcp, syncDshMcp } from '../mcp-sync.ts';
 import { sameLocation } from '../paths.ts';
 import { available, run as defaultRun } from '../process.ts';
+import { globalToolCwd, globalToolEnv } from '../tool-node.ts';
 import { hostAction } from './action.ts';
 import { nativeCli } from './native-cli.ts';
 import type { HostAction, PreviewOptions } from './action.ts';
@@ -28,7 +29,10 @@ export function createDshWebAdapter({
   run = defaultRun,
   syncMcp = syncDshMcp,
   removeMcp = removeDshMcp,
-  hasPnpm = () => available('pnpm'),
+  hasPnpm = () => {
+    const env = globalToolEnv();
+    return available('pnpm', env, globalToolCwd(env));
+  },
   inspect = undefined,
 }: DshWebAdapterDeps = {}): HostAdapter {
   const runtime = join(home, 'runtime');
@@ -67,8 +71,11 @@ export function createDshWebAdapter({
             return;
           }
           await mkdir(stateHome(state, 'dshHome'), { recursive: true });
+          const env = globalToolEnv({ ...process.env, DSH_HOME: state.dshHome, DSH_AGENTS_HOME: state.agentsHome }, state.toolNode?.path);
+          const cwd = globalToolCwd(env);
           run('dsh', ['plugin', '--profile', profileOf(state), 'add', runtime], {
-            env: { ...process.env, DSH_HOME: state.dshHome, DSH_AGENTS_HOME: state.agentsHome },
+            env,
+            ...(cwd ? { cwd } : {}),
           });
         },
       }),
@@ -104,8 +111,11 @@ export function createDshWebAdapter({
           },
           apply: async () => {
             if (!(await bundleRegistered())) return;
+            const env = globalToolEnv({ ...process.env, DSH_HOME: state.dshHome }, state.toolNode?.path);
+            const cwd = globalToolCwd(env);
             run('dsh', ['plugin', '--profile', profileOf(state), 'remove', '@phyzess/kitto'], {
-              env: { ...process.env, DSH_HOME: state.dshHome },
+              env,
+              ...(cwd ? { cwd } : {}),
             });
           },
         }),

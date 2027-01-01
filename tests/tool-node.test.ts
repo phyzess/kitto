@@ -11,7 +11,10 @@ import type { State } from '../types/kitto.d.ts';
 import {
   applyLauncherRemoval,
   applyToolNode,
+  cleanMiseEnv,
   cliEntryStatus,
+  globalToolCwd,
+  globalToolEnv,
   launcherContent,
   planLauncherRemoval,
   launcherPath,
@@ -215,4 +218,66 @@ test('skill text commands use the launcher and CLI entries plan, preserve foreig
     foreignState.cli?.entries.map((e) => e.path),
     [join(agentsHome, 'bin', 'kitto')],
   );
+});
+
+test('globalToolEnv strips transient mise vars, swaps sibling Node bin in place without shadowing, and globalToolCwd prefers existing HOME', (t) => {
+  const temp = scratch(t),
+    home = join(temp, 'home'),
+    installs = join(temp, 'installs/node'),
+    frontBin = join(temp, 'front-bin'),
+    shims = join(temp, 'shims');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(frontBin, { recursive: true });
+  mkdirSync(shims, { recursive: true });
+  const node24 = join(installs, '24.15.0/bin/node');
+  const node26 = join(installs, '26.15.1/bin/node');
+  stubNode(node24, '24.15.0');
+  stubNode(node26, '26.15.1');
+  symlinkSync('./26.15.1', join(installs, '26'));
+  const stableNode26 = join(installs, '26/bin/node');
+
+  const cleaned = cleanMiseEnv({
+    PATH: '/usr/bin',
+    MISE_NODE_VERSION: '24.15.0',
+    MISE_ENV: 'dev',
+    MISE_SHELL: 'zsh',
+    __MISE_DIFF: 'encoded',
+    __MISE_SESSION: 'session',
+    MISE_DATA_DIR: join(temp, 'data'),
+    MISE_CONFIG_DIR: join(temp, 'config'),
+    MISE_CACHE_DIR: join(temp, 'cache'),
+    MISE_STATE_DIR: join(temp, 'state'),
+  });
+  assert.deepEqual(cleaned, {
+    PATH: '/usr/bin',
+    MISE_DATA_DIR: join(temp, 'data'),
+    MISE_CONFIG_DIR: join(temp, 'config'),
+    MISE_CACHE_DIR: join(temp, 'cache'),
+    MISE_STATE_DIR: join(temp, 'state'),
+  });
+
+  // Swaps sibling node@24.15.0/bin in place with node@26/bin without shadowing frontBin
+  const swapped = globalToolEnv(
+    {
+      HOME: home,
+      PATH: [frontBin, dirname(node24), shims].join(':'),
+      MISE_NODE_VERSION: '24.15.0',
+      __MISE_DIFF: 'x',
+      CODEX_HOME: join(temp, 'codex'),
+    },
+    stableNode26,
+  );
+  assert.equal(swapped.MISE_NODE_VERSION, undefined);
+  assert.equal(swapped.__MISE_DIFF, undefined);
+  assert.equal(swapped.CODEX_HOME, join(temp, 'codex'));
+  assert.deepEqual(swapped.PATH?.split(':'), [frontBin, dirname(stableNode26), shims]);
+
+  // Isolated PATH without a sibling Node dir stays untouched (never leaks host toolNode binaries)
+  const isolated = globalToolEnv({ PATH: frontBin }, stableNode26);
+  assert.equal(isolated.PATH, frontBin);
+
+  // globalToolCwd uses existing env.HOME and degrades safely when env.HOME does not exist
+  assert.ok(sameLocation(globalToolCwd({ HOME: home })!, home));
+  const fallbackCwd = globalToolCwd({ HOME: join(temp, 'missing-home') });
+  assert.ok(fallbackCwd && existsSync(fallbackCwd));
 });

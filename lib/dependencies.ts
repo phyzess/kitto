@@ -52,8 +52,8 @@ export async function optionalJson(path: string, fallback: any = {}): Promise<an
   }
 }
 
-export function executable(name: string): string | undefined {
-  const paths = name.includes('/') ? [resolve(name)] : (process.env.PATH || '').split(delimiter).map((dir) => resolve(dir, name));
+export function executable(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const paths = name.includes('/') ? [resolve(name)] : (env.PATH || '').split(delimiter).map((dir) => resolve(dir, name));
   return paths.find((path) => {
     try {
       accessSync(path, constants.X_OK);
